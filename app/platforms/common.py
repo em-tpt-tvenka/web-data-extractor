@@ -213,10 +213,20 @@ def _tokenize_words(text) -> set[str]:
 
 
 def _required_model_tokens(search) -> set[str]:
-    """Significant tokens from the requested product (+ brand, if given), minus
-    filler words. keywords/exclude_keywords are deliberately left out: they
-    broaden or narrow a search rather than identify the model itself."""
-    tokens = _tokenize_words(search.product) | _tokenize_words(getattr(search, "brand", None))
+    """Significant tokens from the requested product name, EXCLUDING the
+    brand's own word(s) wherever they appear - whether only in search.brand,
+    or (just as often in practice) redundantly retyped into search.product
+    too, e.g. product="Samsung Galaxy A36 5G". A brand's own storefront
+    listing routinely omits its own name from the product title (confirmed
+    live: Samsung's own "Galaxy A36 5G" product page never says "Samsung"
+    anywhere in product_name), so requiring that token produced false
+    negatives that filtered out genuinely-matching products. Model
+    disambiguation doesn't need a brand check anyway - tokens like
+    "a36"/"5g" are specific enough on their own that a different brand
+    coincidentally sharing them is vanishingly unlikely. keywords/
+    exclude_keywords are deliberately left out too: they broaden or narrow a
+    search rather than identify the model itself."""
+    tokens = _tokenize_words(search.product) - _tokenize_words(getattr(search, "brand", None))
     return {t for t in tokens if t not in _GENERIC_QUERY_WORDS and len(t) > 1}
 
 

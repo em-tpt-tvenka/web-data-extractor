@@ -59,6 +59,8 @@ class EngineConfig:
     # own /buy/ pages (new tab per variant, same browser context) when a real
     # URL for that SKU is known -- see ``SamsungEngine._build_variant_details``.
     variant_detail_concurrency: int = 3
+    search_retries: int = 3            # retries of a failed/timed-out aisearch navigation
+    search_retry_backoff: float = 3.0  # seconds, doubled per retry
 
 
 class SamsungEngine:
@@ -166,24 +168,40 @@ class SamsungEngine:
         try:
             search_url = f"{base}/aisearch/?searchvalue={quote_plus(cfg.search_text)}"
             _log.info("event=search url=%s", search_url[:110])
-            try:
-                await page.goto(search_url, wait_until="domcontentloaded", timeout=cfg.nav_timeout_ms)
-                await page.wait_for_timeout(2500)
-                await self._dismiss(page)
-                for _ in range(3):
-                    await page.evaluate("window.scrollBy(0, 800)")
-                    await page.wait_for_timeout(900)
-                html = await self._html(page)
-                self.pages_processed += 1
-                # if not _BLOCK_RE.search(html):
-                #     for u in parsing.search_result_urls(html, page.url, base):
-                urls = parsing.search_result_urls(html, page.url, base)
-                for u in urls:
+            # A single transient nav failure (timeout, QUIC error, ...) must not
+            # fall straight through to the much weaker sitemap-ranking fallback
+            # below: confirmed live that one timed-out aisearch request on a
+            # real "Samsung Galaxy A36 5G" job left the whole run with only a
+            # "Certified Re-newed" sitemap match to work with, instead of the
+            # real listing aisearch would have found. Mirrors the same
+            # retry-on-transient-failure fix already applied to Flipkart's
+            # search loader this session.
+            backoff = cfg.search_retry_backoff
+            for attempt in range(cfg.search_retries):
+                try:
+                    await page.goto(search_url, wait_until="domcontentloaded", timeout=cfg.nav_timeout_ms)
+                    await page.wait_for_timeout(2500)
+                    await self._dismiss(page)
+                    for _ in range(3):
+                        await page.evaluate("window.scrollBy(0, 800)")
+                        await page.wait_for_timeout(900)
+                    html = await self._html(page)
+                    self.pages_processed += 1
+                    # if not _BLOCK_RE.search(html):
+                    #     for u in parsing.search_result_urls(html, page.url, base):
+                    urls = parsing.search_result_urls(html, page.url, base)
+                    for u in urls:
                         add(u)
                         if cfg.max_products > 0 and len(found) >= cfg.max_products:
                             break
-            except Exception as exc:
-                _log.warning("event=search_failed error=%s", exc)
+                    break
+                except Exception as exc:
+                    _log.warning("event=search_failed attempt=%d/%d error=%s",
+                                attempt + 1, cfg.search_retries, exc)
+                    if attempt + 1 >= cfg.search_retries:
+                        break
+                    await asyncio.sleep(backoff)
+                    backoff *= 2
             _log.info("event=search_urls count=%d", len(found))
         finally:
             try:
