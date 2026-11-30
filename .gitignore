@@ -14,6 +14,7 @@ venv/
 # Local runtime data (keep the directory layout, ignore contents)
 local_data/exports/*
 local_data/debug/*
+local_data/reports/*
 local_data/chrome_scraper_profile/
 local_data/chrome_amazon_profile/
 local_data/profiles/
