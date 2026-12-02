@@ -26,7 +26,7 @@ class Settings(BaseSettings):
     celery_broker_url: str = "redis://localhost:6380/0"
     celery_result_backend: str = "redis://localhost:6380/1"
 
-    browser_headless: bool = False
+    browser_headless: bool = True
     browser_channel: str = "chrome"
     # Optional outbound proxy for every scraper browser, e.g.
     #   proxy_url=http://user:pass@us-proxy-host:port

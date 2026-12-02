@@ -68,8 +68,11 @@ Celery does **not** hot-reload — restart the worker after changing code.
 **Alternative (no worker/Redis):** set `job_executor=inline` in `.env` and jobs
 run in-process via asyncio under `uvicorn`. Handy for quick local testing.
 
-The scrapers open a real browser. To watch it, set `browser_headless=false` in
-`.env` (default). Set `true` for headless runs.
+The scrapers run headless by default (no visible browser window). To watch a
+run, set `browser_headless=false` in `.env`. Note: Alibaba and Amazon raise a
+`BlockedError` instead of hanging if a CAPTCHA appears while headless, since
+nobody can solve it without a visible window — rerun with `browser_headless=false`
+to clear it manually, then headless runs resume normally (warm profile).
 
 ## 6. Endpoints
 
