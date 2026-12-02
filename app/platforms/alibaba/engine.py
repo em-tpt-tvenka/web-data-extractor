@@ -11,6 +11,7 @@ import urllib.parse
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Callable
 
 from playwright.async_api import Page, async_playwright
 from playwright_stealth import Stealth
@@ -119,6 +120,12 @@ class EngineConfig:
     nav_timeout_ms: int = 90_000
     captcha_wait_seconds: int = 300
     debug_dir: str | None = None
+    # Request-level filter (price overlap, verified/country/type of supplier,
+    # MOQ, ...). Alibaba ignores the search URL refinements, so without this
+    # the first max_products cards were scraped and then all dropped by the
+    # adapter, leaving an empty export. Evaluated on detailData before the
+    # review crawl; max_products counts only products that pass.
+    accept: Callable[[dict], bool] | None = None
 
 def _build_search_url(cfg: EngineConfig, page: int) -> str:
     params: dict[str, str] = {
@@ -404,6 +411,31 @@ class AlibabaEngine:
         self._nav_lock = asyncio.Lock()
         self._last_nav = 0.0
         self.reviews_incomplete = 0  # products whose extracted reviews < the reported count
+        self.rejected_by_filters = 0  # products dropped by cfg.accept during the crawl
+
+    @staticmethod
+    def _detail_verification(supplier: dict, seller: dict | None) -> str | None:
+        """Verified-supplier status from the detail page. The card badge (the
+        ``.searchx-verified-icon`` "Verified" mark) corresponds to
+        ``seller.accountIsGoldPlusSupplier`` -- NOT companyHasPassAssessment,
+        which is narrower. The card-side CSS match misses it on most cards.
+        None when the detail page did not expose the flag."""
+        gold_plus = (seller or {}).get("accountIsGoldPlusSupplier")
+        if not isinstance(gold_plus, bool):
+            return None
+        if gold_plus:
+            return "Verified"
+        return "Gold Supplier" if supplier.get("gold_supplier") else "Standard"
+
+    def _preview(self, m: dict, rv: dict) -> dict:
+        """The model as the adapter's filter will see it once ``rv`` is merged,
+        without mutating ``m`` (used for the early reject)."""
+        sup = dict(m.get("supplier_details") or {})
+        status = self._detail_verification(sup, rv.get("seller"))
+        if status:
+            sup["verification_status"] = status
+        return {**m, "supplier_details": sup, "seller_native": rv.get("seller"),
+                "product_ex": rv.get("product_ex")}
 
     def _review_pages(self, cap: int | None = None):
         """Further review pages a source may load. Always collects until the
@@ -1110,7 +1142,8 @@ class AlibabaEngine:
             await asyncio.sleep(0.4)
         return None
 
-    async def _fetch_reviews(self, ctx, href: str) -> dict:
+    async def _fetch_reviews(self, ctx, href: str,
+                             precheck: Callable[[dict], bool] | None = None) -> dict:
         """Product detail page: supplier / product data (``window.detailData``)
         and both review sources. Fatal errors (blocked, browser closed)
         propagate; any other error returns what was collected so far with an
@@ -1173,6 +1206,12 @@ class AlibabaEngine:
                 if _is_closed_error(e):
                     raise BrowserClosedError("browser was closed") from e
                 _log.warning("event=seller_extract_failed error=%s", e)
+
+            # Seller/price data is in hand: drop a product the request filters
+            # reject before the (slow) review tabs and store-feedback crawl.
+            if precheck is not None and result.get("seller") is not None and not precheck(result):
+                result["rejected"] = True
+                return result
 
             try:
                 result["product_coupon"] = await page.evaluate(scripts.COUPON_JS)
@@ -1415,12 +1454,14 @@ class AlibabaEngine:
                             # keep the page for layout diagnosis).
                             await self._save_debug(page, f"search_page{page_num}")
 
-                        if cfg.max_products > 0 and models:
-                            remaining = cfg.max_products - total
-                            models = models[:remaining] if remaining > 0 else []
-
-                        if cfg.fetch_reviews and models:
-                            await self._fetch_reviews_for(ctx, models)
+                        remaining = cfg.max_products - total if cfg.max_products > 0 else 0
+                        if cfg.accept is not None and models:
+                            models = await self._fill_quota(ctx, models, remaining)
+                        else:
+                            if cfg.max_products > 0 and models:
+                                models = models[:remaining] if remaining > 0 else []
+                            if cfg.fetch_reviews and models:
+                                await self._fetch_reviews_for(ctx, models)
                     except _FATAL as exc:
                         self._abort(exc, f"search page {page_num}")
                     except Exception as exc:
@@ -1479,6 +1520,9 @@ class AlibabaEngine:
                     block["reviews"] = [r for r in block["reviews"] if r.get("verified_purchase")]
         m["reviews"]["detailed_reviews"] = rv
         m["seller_native"] = rv.get("seller")
+        status = self._detail_verification(m["supplier_details"], rv.get("seller"))
+        if status:
+            m["supplier_details"]["verification_status"] = status
         m["store_review_summary"] = rv.get("store_review_summary")
         m["product_ex"] = rv.get("product_ex")
         if (m["product_ex"] is not None and not m["product_ex"].get("price_tiers")
@@ -1539,6 +1583,35 @@ class AlibabaEngine:
                   len(desc.get("highlights") or []), desc.get("source"), n_reviews,
                   (pd.get("product_name") or "")[:60])
 
+    async def _fill_quota(self, ctx, candidates: list[dict], remaining: int) -> list[dict]:
+        """Work through this page's cards in batches until ``remaining``
+        products pass ``cfg.accept`` (0 = no limit) or the page runs out, so a
+        filtered-out card is replaced by the next one instead of using up the
+        quota. Card-only products (detail page failed/skipped) are judged on
+        the card data, as the adapter would."""
+        accept = self.cfg.accept
+        kept: list[dict] = []
+        queue = list(candidates)
+        while queue and not self.aborted:
+            need = (remaining - len(kept)) if remaining > 0 else len(queue)
+            if need <= 0:
+                break
+            batch, queue = queue[:need], queue[need:]
+            if self.cfg.fetch_reviews:
+                await self._fetch_reviews_for(ctx, batch)
+            for m in batch:
+                if m.get("detail_status") == "rejected_by_filters":
+                    self.rejected_by_filters += 1
+                elif accept(m):
+                    kept.append(m)
+                else:
+                    self.rejected_by_filters += 1
+                    _log.info("event=product_rejected product_id=%s detail_status=%s",
+                              m["product_details"]["product_id"], m.get("detail_status"))
+        _log.info("event=quota_fill kept=%d rejected_total=%d unvisited=%d",
+                  len(kept), self.rejected_by_filters, len(queue))
+        return kept
+
     async def _fetch_reviews_for(self, ctx, models: list[dict]) -> None:
         """Detail page for every model. A product whose detail page fails is
         kept with its search-card data and reported in ``failures``; a fatal
@@ -1554,8 +1627,11 @@ class AlibabaEngine:
                     m["detail_status"] = "skipped_run_stopped"
                     self._card_only_summary(m)
                     return
+                accept = self.cfg.accept
+                precheck = (lambda rv: accept(self._preview(m, rv))) if accept else None
                 try:
-                    rv = await self._fetch_reviews(ctx, m["product_details"]["product_detail_url"])
+                    rv = await self._fetch_reviews(ctx, m["product_details"]["product_detail_url"],
+                                                   precheck=precheck)
                 except Exception as exc:
                     fatal = isinstance(exc, _FATAL) or _is_closed_error(exc)
                     if fatal:
@@ -1565,6 +1641,16 @@ class AlibabaEngine:
                     m["detail_status"] = "failed"
                     self._card_only_summary(m)
                     self.failures.append({"product_id": pid, "error": str(exc)[:300]})
+                    return
+                if rv.get("rejected"):
+                    m["detail_status"] = "rejected_by_filters"
+                    preview = self._preview(m, rv)
+                    _log.info("event=product_rejected product_id=%s verification=%s country=%s "
+                              "business_type=%r title=%r", pid,
+                              preview["supplier_details"].get("verification_status"),
+                              (rv.get("seller") or {}).get("companyRegisterCountry"),
+                              (rv.get("seller") or {}).get("companyBusinessType"),
+                              (m["product_details"].get("product_name") or "")[:60])
                     return
                 self._apply_detail(m, rv)
                 if rv.get("error"):

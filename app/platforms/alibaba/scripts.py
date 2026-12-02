@@ -149,7 +149,7 @@ SELLER_JS = """
      'companyVideoUrl','supplierOnTimeDeliveryRate','responseTimeText',
      'subDomain','localCompanyJoinYears','feedbackUrl',
      'supplierReorderRate','reorderRate','repeatPurchaseRate','repeatBuyerRate',
-     'buyerRepeatRate'].forEach(k => {
+     'buyerRepeatRate','accountIsGoldPlusSupplier','companyHasPassAssessment'].forEach(k => {
         if (s[k] !== undefined && s[k] !== null) out.seller[k] = s[k];
     });
     if (!out.seller.feedbackUrl && s.subDomain)

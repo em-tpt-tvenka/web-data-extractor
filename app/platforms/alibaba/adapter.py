@@ -42,12 +42,18 @@ class AlibabaAdapter(PlatformAdapter):
     async def scrape(
         self, request: ScrapeJobRequest, options: AlibabaOptions, run_id: str
     ) -> ScrapeResult:
-        engine = AlibabaEngine(self._engine_config(request, options))
+        # Per-run tally (the adapter is a shared singleton: never keep run state on self).
+        reject_counts: dict[str, int] = {}
+        engine = AlibabaEngine(self._engine_config(request, options, reject_counts))
         models = await engine.run()
         kept = [m for m in models if self._passes_filters(m, request, options)]
         _log.info("event=scrape_done extracted=%d kept_after_filters=%d pages=%d failures=%d",
                   len(models), len(kept), engine.pages_processed, len(engine.failures))
         warnings = [f"{f['product_id']}: {f['error']}" for f in engine.failures]
+        if not kept and reject_counts:
+            warnings.append("no product matched the request filters; rejected by reason: "
+                            + ", ".join(f"{k}={v}" for k, v in sorted(reject_counts.items(), key=lambda kv: -kv[1]))
+                            + " (widen the filters or raise max_pages)")
         if engine.aborted:
             warnings.append(f"run stopped early ({engine.aborted}); partial results kept")
         skipped = sum(1 for m in models if m.get("detail_status") == "skipped_run_stopped")
@@ -63,12 +69,13 @@ class AlibabaAdapter(PlatformAdapter):
         return ScrapeResult(
             raw_products=kept,
             warnings=warnings,
-            run_meta=self._run_meta(request, options, engine, models, kept),
+            run_meta=self._run_meta(request, options, engine, models, kept, reject_counts),
         )
 
     def _run_meta(
         self, request: ScrapeJobRequest, options: AlibabaOptions,
         engine: AlibabaEngine, models: list, kept: list,
+        reject_counts: dict[str, int] | None = None,
     ) -> dict:
         opts = request.scraping_options
         filters = request.filters
@@ -105,6 +112,8 @@ class AlibabaAdapter(PlatformAdapter):
                 "search_pages_processed": engine.pages_processed,
                 "product_failures": engine.failures,
                 "search_cards_skipped": engine.skipped,
+                "rejected_by_filters_during_crawl": engine.rejected_by_filters,
+                "rejected_by_reason": reject_counts or {},
                 "detail_pages": detail_status,
                 "stopped_early_reason": engine.aborted,
                 "review_pages_per_source": "all",
@@ -153,7 +162,8 @@ class AlibabaAdapter(PlatformAdapter):
         return records
 
     def _engine_config(
-        self, request: ScrapeJobRequest, options: AlibabaOptions
+        self, request: ScrapeJobRequest, options: AlibabaOptions,
+        reject_counts: dict[str, int] | None = None,
     ) -> EngineConfig:
         search = request.search
         terms = [search.product]
@@ -189,6 +199,10 @@ class AlibabaAdapter(PlatformAdapter):
             nav_timeout_ms=settings.nav_timeout_ms,
             captcha_wait_seconds=settings.captcha_wait_seconds,
             debug_dir=settings.debug_dir,
+            # Filter during the crawl so max_products counts only products that
+            # will actually be kept and persisted (Alibaba ignores the URL
+            # refinements, so the first cards are often all off-filter).
+            accept=self._accept_logged(request, options, reject_counts),
         )
 
     @staticmethod
@@ -207,6 +221,35 @@ class AlibabaAdapter(PlatformAdapter):
     def _passes_filters(
         self, model: dict, request: ScrapeJobRequest, options: AlibabaOptions
     ) -> bool:
+        return self._reject_reason(model, request, options) is None
+
+    def _accept_logged(self, request: ScrapeJobRequest, options: AlibabaOptions,
+                       reject_counts: dict[str, int] | None = None):
+        """Filter for the engine that also logs WHY a product was dropped, so
+        an empty run can be diagnosed from the worker log."""
+        def accept(model: dict) -> bool:
+            reason = self._reject_reason(model, request, options)
+            if reason is not None:
+                pd = model.get("product_details") or {}
+                _log.info("event=filter_reject product_id=%s reason=%s detail=%s",
+                          pd.get("product_id"), reason, self._reason_detail(model, reason, request))
+            if reason is not None and reject_counts is not None:
+                reject_counts[reason] = reject_counts.get(reason, 0) + 1
+            return reason is None
+        return accept
+
+    def _reason_detail(self, model: dict, reason: str, request: ScrapeJobRequest):
+        if reason.startswith("price"):
+            return self._price_bounds(model, request.filters.currency)
+        seller = model.get("seller_native") or {}
+        supplier = model.get("supplier_details") or {}
+        return {"verification": supplier.get("verification_status"),
+                "country": seller.get("companyRegisterCountry") or supplier.get("country"),
+                "business_type": seller.get("companyBusinessType")}
+
+    def _reject_reason(
+        self, model: dict, request: ScrapeJobRequest, options: AlibabaOptions
+    ) -> str | None:
         seller = model.get("seller_native") or {}
         supplier = model.get("supplier_details") or {}
         f = request.filters
@@ -219,31 +262,31 @@ class AlibabaAdapter(PlatformAdapter):
             if bounds is not None:
                 lo, hi = bounds
                 if f.max_price is not None and lo > float(f.max_price):
-                    return False
+                    return "price_above_max"
                 if f.min_price is not None and hi < float(f.min_price):
-                    return False
+                    return "price_below_min"
 
         if options.verified_supplier_only:
             if supplier.get("verification_status") != "Verified":
-                return False
+                return "not_verified_supplier"
 
         # Applied at source; drop only on explicit evidence from the product
         # page that the supplier does not offer Trade Assurance.
         if options.trade_assurance_only and seller.get("tradeAssurance") is False:
-            return False
+            return "no_trade_assurance"
 
         if options.supplier_country:
             raw_country = seller.get("companyRegisterCountry") or supplier.get("country")
             country = country_code(raw_country)
             wanted = {country_code(c) for c in options.supplier_country} - {None}
             if country is None or country not in wanted:
-                return False
+                return "supplier_country"
 
         if options.supplier_type is not SupplierType.all:
             business_type = (seller.get("companyBusinessType") or "").lower()
             needle = "manufacturer" if options.supplier_type is SupplierType.manufacturer else "trading"
             if needle not in business_type:
-                return False
+                return "supplier_type"
 
         if options.max_order_quantity is not None:
             ex = model.get("product_ex") or {}
@@ -251,12 +294,12 @@ class AlibabaAdapter(PlatformAdapter):
             if moq_value is None:
                 moq_value = parse_moq(model["product_details"].get("moq")).get("moq_value")
             if moq_value is not None and moq_value > options.max_order_quantity:
-                return False
+                return "moq_above_max"
 
         product_name = model.get("product_name")
         if not matches_requested_model(product_name, request.search):
-            return False  # a different model than the one requested
+            return "different_model"  # a different model than the one requested
         if is_accessory_listing(product_name, request.search):
-            return False  # case/charger/screen-guard listing, not the product itself
+            return "accessory_listing"  # case/charger/screen-guard listing, not the product itself
 
-        return True
+        return None
