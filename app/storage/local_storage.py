@@ -13,6 +13,7 @@ from pydantic import BaseModel
 
 from app.core.config import settings
 from app.core.logging import get_logger
+from app.processing.collection_splitter import split_records
 from app.schemas.record import SocialMentionRecord
 
 _log = get_logger("local_storage")
@@ -67,7 +68,14 @@ _PRIORITY_COLUMNS: list[str] = [
     "commercial.price.discount_percentage",
     "metrics.rating.value",
     "metrics.review_count",
+    "metrics.engagement.views",
+    "metrics.engagement.likes",
+    "metrics.engagement.comments",
     "commercial.availability.status",
+    "entities.user.display_name",
+    "entities.user.username",
+    "entities.user.profile_url",
+    "entities.user.follower_count",
     "author.display_name",
     "content.text",
     "source.source_url",
@@ -143,10 +151,14 @@ class LocalStorage:
         if settings.export_json:
             # A single JSON file per job: the full normalized records (the
             # "full-record array" reference format) with embedded reviews.
-            # The DB still writes products/retailers/reviews to their own tables
-            # via the splitter; this on-disk export keeps the complete records.
+            # The DB still writes products/retailers/reviews/social_users to
+            # their own tables via the splitter; when social-platform users are
+            # present we also export a dedicated *_users.json file.
             try:
                 paths["json"] = self._write_json(target / f"{stem}.json", dicts)
+                social_users = split_records(dicts).get("social_users") or []
+                if social_users:
+                    paths["users_json"] = self._write_json(target / f"{stem}_users.json", social_users)
             except Exception as exc:
                 _log.error("event=export_json_failed platform=%s run_id=%s error=%s",
                            platform, run_id, exc)

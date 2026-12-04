@@ -22,6 +22,32 @@ _EXAMPLES = {
         "summary": "Amazon product + review scrape",
         "value": _AMAZON_REQUEST_EXAMPLE,
     },
+    "youtube": {
+        "summary": "YouTube videos + comments + likes scrape",
+        "value": {
+            "platform": "youtube",
+            "search": {
+                "product": "Galaxy S26 Ultra",
+                "brand": "Samsung",
+                "keywords": ["review"],
+                "marketplace": "youtube.com",
+                "language": "en",
+            },
+            "scraping_options": {
+                "max_products": 10,
+                "max_pages": 1,
+                "date_range": {"type": "last_1_year"},
+            },
+            "platform_options": {
+                "youtube": {
+                    "max_videos": 10,
+                    "max_comments_per_video": 100,
+                    "order": "relevance",
+                    "include_replies": True,
+                }
+            },
+        },
+    },
 }
 
 @router.post("/jobs", response_model=JobCreatedResponse, status_code=status.HTTP_202_ACCEPTED)

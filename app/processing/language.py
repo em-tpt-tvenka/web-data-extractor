@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
 
 from langdetect import DetectorFactory, LangDetectException, detect
 
@@ -59,6 +60,11 @@ def _workers() -> int:
 def _pool(workers: int) -> ProcessPoolExecutor:
     global _POOL
     if _POOL is None:
+        # Ensure spawned Windows worker processes (e.g. under celery.exe) can import `app`.
+        root = str(Path(__file__).resolve().parents[2])
+        cur = os.environ.get("PYTHONPATH", "")
+        if root not in cur.split(os.pathsep):
+            os.environ["PYTHONPATH"] = f"{root}{os.pathsep}{cur}" if cur else root
         _POOL = ProcessPoolExecutor(max_workers=workers)
     return _POOL
 

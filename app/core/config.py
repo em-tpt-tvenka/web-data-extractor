@@ -152,6 +152,17 @@ class Settings(BaseSettings):
     openrouter_model: str = "meta-llama/llama-3.1-8b-instruct:free"
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
 
+    # ── YouTube Data API v3 (social media videos & comments) ──────────────
+    youtube_api_key: str | None = None
+    youtube_api_base_url: str = "https://www.googleapis.com/youtube/v3"
+    youtube_api_timeout_seconds: int = 30
+    youtube_enrichment_enabled: bool = True
+    youtube_max_videos: int = 10
+    youtube_max_comments_per_video: int = 100
+    youtube_order: str = "relevance"
+    youtube_region_code: str | None = None
+    youtube_include_replies: bool = True
+
     def profile_for(self, platform: str) -> str:
         return str(Path(self.profile_base_dir) / platform)
 

@@ -4,7 +4,23 @@ import hashlib
 try:
     from uuid import uuid7  # Python 3.14+
 except ImportError:  # older Pythons: same UUIDv7 from the uuid6 package
-    from uuid6 import uuid7
+    try:
+        from uuid6 import uuid7
+    except ImportError:
+        import time
+        import uuid
+
+        def uuid7() -> uuid.UUID:
+            """
+            RFC 9562 UUIDv7 fallback using standard library time and uuid.
+            """
+            ns = time.time_ns()
+            timestamp_ms = ns // 1_000_000
+            rand_bytes = bytearray(uuid.uuid4().bytes)
+            rand_bytes[0:6] = timestamp_ms.to_bytes(6, byteorder="big")
+            rand_bytes[6] = (rand_bytes[6] & 0x0F) | 0x70
+            rand_bytes[8] = (rand_bytes[8] & 0x3F) | 0x80
+            return uuid.UUID(bytes=bytes(rand_bytes))
 
 from app.core.exceptions import PlatformNotSupportedError
 
@@ -16,6 +32,7 @@ PLATFORM_CODES: dict[str, str] = {
     "ebay": "eby",
     "flipkart": "flp",
     "samsung": "sms",
+    "youtube": "ytb",
 }
 
 def platform_code(platform: str) -> str:
