@@ -14,6 +14,7 @@ class Platform(str, Enum):
     samsung = "samsung"
     bestbuy = "bestbuy"
     walmart = "walmart"
+    twitter = "twitter"
 
 class SortBy(str, Enum):
     relevance = "relevance"
@@ -47,7 +48,7 @@ class SearchParams(BaseModel):
     product: str = Field(min_length=1)
     brand: str | None = None
     keywords: list[str] = Field(default_factory=list)
-    marketplace: str = Field(min_length=1)
+    marketplace: str = Field(default="")
     language: str | None = None
 
 class CommonFilters(BaseModel):
@@ -148,6 +149,47 @@ _AMAZON_REQUEST_EXAMPLE = {
 }
 
 
+_TWITTER_REQUEST_EXAMPLE = {
+    "platform": "twitter",
+    "search": {
+        "product": "smartphone",
+        "brand": "Samsung",
+        "keywords": ["Galaxy S24", "review", "price"],
+        "marketplace": "x.com",
+        "language": "en",
+    },
+    "filters": {
+        "min_price": 200,
+        "max_price": 2000,
+        "currency": "USD",
+        "exclude_keywords": ["giveaway", "case", "cover"],
+    },
+    "scraping_options": {
+        "max_products": 20,
+        "max_pages": 3,
+        "sort_by": "relevance",
+        "date_range": {"type": "last_1_year", "start_date": None, "end_date": None},
+    },
+    "platform_options": {
+        "twitter": {
+            "include_product_urls": True,
+            "include_images": True,
+            "include_videos": True,
+            "include_engagement": True,
+            "include_comments": True,
+            "include_product_specs": True,
+            "perform_sentiment_analysis": True,
+            "detect_influencer": True,
+            "remove_duplicates": True,
+            "scrape_account_details": True,
+            "target_accounts": [],
+            "max_comments_per_post": 20,
+            "electronics_only": True,
+        }
+    },
+}
+
+
 class ScrapeJobRequest(BaseModel):
     platform: Platform
     search: SearchParams
@@ -162,6 +204,16 @@ class ScrapeJobRequest(BaseModel):
             "GET /api/v1/platforms/{platform}/config-schema."
         ),
     )
+
+    @model_validator(mode="after")
+    def _validate_marketplace_for_platform(self) -> ScrapeJobRequest:
+        mp = (self.search.marketplace or "").strip()
+        if self.platform is Platform.twitter:
+            if not mp:
+                self.search.marketplace = "x.com"
+        elif not mp:
+            raise ValueError("search.marketplace is required (must be at least 1 character)")
+        return self
 
     @field_validator("platform_options")
     @classmethod

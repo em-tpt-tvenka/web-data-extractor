@@ -7,6 +7,7 @@ from app.platforms.base import PlatformAdapter
 from app.platforms.bestbuy.adapter import BestBuyAdapter
 from app.platforms.flipkart.adapter import FlipkartAdapter
 from app.platforms.samsung.adapter import SamsungAdapter
+from app.platforms.twitter.adapter import TwitterAdapter
 from app.platforms.walmart.adapter import WalmartAdapter
 
 _ADAPTERS: dict[str, PlatformAdapter] = {
@@ -18,6 +19,7 @@ _ADAPTERS: dict[str, PlatformAdapter] = {
         SamsungAdapter(),
         BestBuyAdapter(),
         WalmartAdapter(),
+        TwitterAdapter(),
     )
 }
 

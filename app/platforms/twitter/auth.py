@@ -1,0 +1,298 @@
+"""Dummy Twitter/X account session management.
+
+Twitter/X gates search (`/search`), replies, and full timelines behind an
+authenticated session. This module supports authenticating with a dedicated
+dummy X account in three compliant ways (never bypassing CAPTCHAs or anti-bot
+challenges):
+
+1. Persistent Chrome profile (`settings.twitter_profile_dir`, default
+   `local_data/profiles/twitter`): sign in or create the dummy account once
+   in a visible browser via `python -m app.platforms.twitter.auth` (or by
+   running a job with `browser_headless=false`), and reuse the warm session.
+2. Session cookies (`TWITTER_AUTH_TOKEN` + `TWITTER_CT0` in `.env`).
+3. Dummy account credentials (`TWITTER_USERNAME`, `TWITTER_PASSWORD`, optional
+   `TWITTER_EMAIL` in `.env`) filled into X's standard `/i/flow/login` form.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import re
+
+from playwright.async_api import BrowserContext, Page, async_playwright
+
+from app.core.config import settings
+from app.core.exceptions import ScrapingError
+from app.core.logging import get_logger
+from app.platforms.browser_launch import with_chrome_fallback
+
+_log = get_logger("twitter.auth")
+
+_CHALLENGE_RE = re.compile(
+    r"arkose|captcha|are you a human|verify your identity|suspicious|unusual login",
+    re.I,
+)
+
+
+async def has_auth_cookies(ctx: BrowserContext, base_url: str = "https://x.com") -> bool:
+    try:
+        cookies = await ctx.cookies([base_url, "https://twitter.com"])
+    except Exception:
+        return False
+    names = {c.get("name") for c in cookies if c.get("value")}
+    return "auth_token" in names
+
+
+async def inject_session_cookies(
+    ctx: BrowserContext,
+    *,
+    auth_token: str | None,
+    ct0: str | None,
+) -> bool:
+    if not auth_token or not ct0:
+        return False
+    cookies = []
+    for domain in (".x.com", ".twitter.com"):
+        cookies.append({
+            "name": "auth_token",
+            "value": auth_token.strip(),
+            "domain": domain,
+            "path": "/",
+            "httpOnly": True,
+            "secure": True,
+            "sameSite": "None",
+        })
+        cookies.append({
+            "name": "ct0",
+            "value": ct0.strip(),
+            "domain": domain,
+            "path": "/",
+            "httpOnly": False,
+            "secure": True,
+            "sameSite": "Lax",
+        })
+    await ctx.add_cookies(cookies)
+    _log.info("event=twitter_cookies_injected count=%d", len(cookies))
+    return True
+
+
+async def is_logged_in(page: Page, ctx: BrowserContext | None = None) -> bool:
+    url = (page.url or "").lower()
+    if "/i/flow/login" in url or "/login" in url:
+        return False
+    if ctx is not None and await has_auth_cookies(ctx):
+        try:
+            marker = await page.locator(
+                '[data-testid="SideNav_AccountSwitcher_Button"], '
+                '[data-testid="AppTabBar_Home_Link"]'
+            ).count()
+            if marker > 0:
+                return True
+        except Exception:
+            pass
+        # If auth_token cookie exists and we are not on a login redirect, treat as authenticated.
+        return "/i/flow/" not in url
+    return False
+
+
+async def _wait_for_manual_auth(
+    page: Page,
+    ctx: BrowserContext,
+    *,
+    timeout_seconds: int,
+    reason: str,
+) -> bool:
+    _log.warning(
+        "event=twitter_manual_auth_wait reason=%s timeout_s=%d "
+        "message=Complete dummy account sign-in/verification in the browser window",
+        reason,
+        timeout_seconds,
+    )
+    deadline = asyncio.get_event_loop().time() + max(timeout_seconds, 10)
+    while asyncio.get_event_loop().time() < deadline:
+        if await is_logged_in(page, ctx):
+            _log.info("event=twitter_manual_auth_success")
+            return True
+        await asyncio.sleep(2.0)
+    return False
+
+
+async def login_with_credentials(
+    ctx: BrowserContext,
+    page: Page,
+    *,
+    base_url: str,
+    username: str,
+    password: str,
+    email: str | None = None,
+    headless: bool = True,
+    captcha_wait_seconds: int = 300,
+) -> bool:
+    """Sign into X using dummy account credentials on `/i/flow/login`."""
+    login_url = f"{base_url.rstrip('/')}/i/flow/login"
+    _log.info("event=twitter_credential_login_start username=%s", username)
+    await page.goto(login_url, wait_until="domcontentloaded")
+    await page.wait_for_timeout(2000)
+
+    user_input = page.locator('input[autocomplete="username"], input[name="text"]').first
+    await user_input.wait_for(state="visible", timeout=20_000)
+    await user_input.fill(username)
+    await user_input.press("Enter")
+    await page.wait_for_timeout(2000)
+
+    # X sometimes prompts for email/phone confirmation before password.
+    challenge_input = page.locator('input[data-testid="ocfEnterTextTextInput"]').first
+    try:
+        if await challenge_input.is_visible(timeout=2500):
+            confirm_value = (email or username).strip()
+            await challenge_input.fill(confirm_value)
+            await challenge_input.press("Enter")
+            await page.wait_for_timeout(2000)
+    except Exception:
+        pass
+
+    pass_input = page.locator('input[name="password"], input[autocomplete="current-password"]').first
+    try:
+        await pass_input.wait_for(state="visible", timeout=15_000)
+    except Exception:
+        body = ""
+        try:
+            body = await page.inner_text("body")
+        except Exception:
+            pass
+        if _CHALLENGE_RE.search(body):
+            if headless:
+                raise ScrapingError(
+                    "Twitter login triggered a verification/CAPTCHA challenge in headless mode. "
+                    "Re-run with browser_headless=false or run `python -m app.platforms.twitter.auth` "
+                    "to complete dummy account sign-in once in the persistent profile."
+                )
+            return await _wait_for_manual_auth(
+                page, ctx, timeout_seconds=captcha_wait_seconds, reason="login_challenge"
+            )
+        return False
+
+    await pass_input.fill(password)
+    await pass_input.press("Enter")
+    await page.wait_for_timeout(3500)
+
+    if await is_logged_in(page, ctx):
+        _log.info("event=twitter_credential_login_success")
+        return True
+
+    body = ""
+    try:
+        body = await page.inner_text("body")
+    except Exception:
+        pass
+    if _CHALLENGE_RE.search(body) or "/account/access" in (page.url or "").lower():
+        if headless:
+            raise ScrapingError(
+                "Twitter dummy account requires interactive verification/CAPTCHA. "
+                "Run `python -m app.platforms.twitter.auth` with a visible browser to sign in once."
+            )
+        return await _wait_for_manual_auth(
+            page, ctx, timeout_seconds=captcha_wait_seconds, reason="post_password_challenge"
+        )
+    return await is_logged_in(page, ctx)
+
+
+async def ensure_authenticated(
+    ctx: BrowserContext,
+    page: Page,
+    *,
+    base_url: str = "https://x.com",
+    username: str | None = None,
+    password: str | None = None,
+    email: str | None = None,
+    auth_token: str | None = None,
+    ct0: str | None = None,
+    headless: bool = True,
+    captcha_wait_seconds: int = 300,
+) -> bool:
+    """Ensure the browser context has an authenticated dummy Twitter session."""
+    if auth_token and ct0:
+        await inject_session_cookies(ctx, auth_token=auth_token, ct0=ct0)
+
+    if await has_auth_cookies(ctx, base_url):
+        try:
+            await page.goto(f"{base_url.rstrip('/')}/home", wait_until="domcontentloaded")
+            await page.wait_for_timeout(2000)
+            if await is_logged_in(page, ctx):
+                _log.info("event=twitter_session_reused")
+                return True
+        except Exception as exc:
+            _log.warning("event=twitter_session_check_failed error=%s", exc)
+
+    if username and password:
+        ok = await login_with_credentials(
+            ctx,
+            page,
+            base_url=base_url,
+            username=username,
+            password=password,
+            email=email,
+            headless=headless,
+            captcha_wait_seconds=captcha_wait_seconds,
+        )
+        if ok:
+            return True
+
+    if not headless:
+        await page.goto(f"{base_url.rstrip('/')}/i/flow/login", wait_until="domcontentloaded")
+        return await _wait_for_manual_auth(
+            page, ctx, timeout_seconds=captcha_wait_seconds, reason="no_active_session"
+        )
+
+    _log.warning("event=twitter_unauthenticated_headless")
+    return False
+
+
+async def _interactive_setup(*, signup: bool = False) -> None:
+    profile_dir = settings.twitter_profile_dir or settings.profile_for("twitter")
+    base_url = settings.twitter_base_url.rstrip("/")
+    target = f"{base_url}/i/flow/signup" if signup else f"{base_url}/i/flow/login"
+    launch_args = ["--disable-blink-features=AutomationControlled", "--start-maximized"]
+
+    async with async_playwright() as pw:
+        async def _do_launch():
+            return await pw.chromium.launch_persistent_context(
+                profile_dir,
+                channel=settings.browser_channel,
+                chromium_sandbox=True,
+                headless=False,
+                args=launch_args,
+                viewport={"width": 1440, "height": 900},
+            )
+
+        ctx = await with_chrome_fallback(
+            _do_launch,
+            platform="twitter",
+            pw=pw,
+            profile_dir=profile_dir,
+            headless=False,
+            viewport={"width": 1440, "height": 900},
+            extra_args=launch_args,
+        )
+        try:
+            page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+            await page.goto(target, wait_until="domcontentloaded")
+            print(
+                f"Opened {target} in persistent profile '{profile_dir}'.\n"
+                "Create or sign into your dummy Twitter/X account in the browser window.\n"
+                f"Waiting up to {settings.captcha_wait_seconds}s for authentication..."
+            )
+            ok = await _wait_for_manual_auth(
+                page, ctx, timeout_seconds=settings.captcha_wait_seconds, reason="cli_setup"
+            )
+            print("Session saved!" if ok else "Timed out waiting for login.")
+        finally:
+            await ctx.close()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Setup persistent dummy Twitter/X browser session.")
+    parser.add_argument("--signup", action="store_true", help="Open X account signup flow instead of login.")
+    args = parser.parse_args()
+    asyncio.run(_interactive_setup(signup=args.signup))

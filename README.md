@@ -2,7 +2,8 @@
 
 A platform-pluggable web data extraction service for scraping product data,
 offers, and reviews across e-commerce platforms (Amazon, Alibaba, Best Buy,
-Walmart), with normalization, history tracking, and analytics.
+Walmart), plus social posts from Twitter/X, with normalization, history tracking,
+and analytics.
 
 ## Project structure
 
@@ -14,7 +15,7 @@ app/
   schemas/                 # Pydantic models (record + offer/product/review/history blocks, scraping)
   orchestrator/            # job manager, run engine, identity assignment, result aggregation
   platforms/               # per-platform scrapers + base/registry/categories/common/browser
-    alibaba/ amazon/ flipkart/ samsung/ walmart/ bestbuy/
+    alibaba/ amazon/ flipkart/ samsung/ walmart/ bestbuy/ twitter/
   processing/              # normalize, validate, deduplicate, quality-check, language detect
   storage/                 # database, repositories (jobs/records/provisioning), local export
   workers/                 # Celery app + background task
@@ -83,6 +84,15 @@ with asyncio; no Redis or worker is required.
 
 Registered platforms are listed at `GET /api/v1/platforms`; each platform's
 `platform_options` are described at `GET /api/v1/platforms/{platform}/config-schema`.
+
+### Twitter/X
+
+- `search.marketplace` accepts `x.com` or `twitter.com` (defaults to `x.com`).
+- Twitter/X requires an authenticated browser profile. Run
+  `python -m app.platforms.twitter.auth` once to sign in interactively.
+- The adapter collects posts, author names, post dates, media, product links, and
+  engagement counts. Unsupported requested features are listed in job
+  `execution_meta.warnings`.
 
 ### Amazon
 
