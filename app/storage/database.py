@@ -23,6 +23,8 @@ def get_db() -> AsyncIOMotorDatabase:
     return get_client()[settings.mongo_db]
 
 async def ensure_indexes() -> None:
+    if not settings.use_mongodb:
+        return
     db = get_db()
     await db.jobs.create_index("job_id", unique=True)
     await db.records.create_index("tenant.tenant_id")

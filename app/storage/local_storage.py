@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import csv
 import json
 import re
 import types
@@ -83,6 +84,32 @@ def _ordered_columns(schema_columns: list[str]) -> list[str]:
 # Computed once: the canonical Excel column order for every exported record.
 _RECORD_COLUMNS: list[str] = _ordered_columns(_schema_columns(SocialMentionRecord))
 
+# Platforms whose records carry useful extra (non-schema) fields - sentiment,
+# content types, influencer tier... - that get their own spreadsheet columns.
+_EXTRA_FIELD_PLATFORMS = {"instagram"}
+
+
+def _extra_columns(dicts: list[dict]) -> list[str]:
+    """Dotted paths present in the data but not in the schema columns
+    (nested dicts only; lists stay one JSON cell)."""
+    known = set(_RECORD_COLUMNS)
+    found: dict[str, None] = {}
+
+    def walk(node: dict, prefix: str) -> None:
+        for k, v in node.items():
+            path = f"{prefix}.{k}" if prefix else k
+            if path in known:
+                continue
+            if isinstance(v, dict) and v:
+                walk(v, path)
+            elif not any(path.startswith(c + ".") for c in known):
+                found.setdefault(path, None)
+
+    for d in dicts:
+        walk(d, "")
+    return list(found)
+
+
 def _get_by_path(data: dict, dotted: str) -> Any:
     current: Any = data
     for part in dotted.split("."):
@@ -125,9 +152,18 @@ class LocalStorage:
         run_id: str,
         records: list[SocialMentionRecord],
         label: str | None = None,
+        *,
+        json_file: bool | None = None,
+        excel: bool | None = None,
+        csv_file: bool | None = None,
     ) -> dict[str, str]:
+        """Write the job's records to local files. Each format can be chosen per
+        job; None falls back to settings (export_json / export_excel; CSV off)."""
         paths: dict[str, str] = {}
-        if not (settings.export_json or settings.export_excel):
+        want_json = settings.export_json if json_file is None else json_file
+        want_excel = settings.export_excel if excel is None else excel
+        want_csv = bool(csv_file)
+        if not (want_json or want_excel or want_csv):
             return paths
 
         target = self.platform_dir(platform)
@@ -139,8 +175,9 @@ class LocalStorage:
         stem = "_".join(p for p in parts if p)
 
         dicts = [r.to_mongo() for r in records]
+        columns = _RECORD_COLUMNS + (_extra_columns(dicts) if platform in _EXTRA_FIELD_PLATFORMS else [])
 
-        if settings.export_json:
+        if want_json:
             # A single JSON file per job: the full normalized records (the
             # "full-record array" reference format) with embedded reviews.
             # The DB still writes products/retailers/reviews to their own tables
@@ -151,11 +188,18 @@ class LocalStorage:
                 _log.error("event=export_json_failed platform=%s run_id=%s error=%s",
                            platform, run_id, exc)
 
-        if settings.export_excel:
+        if want_excel:
             try:
-                paths["excel"] = self._write_excel(target / f"{stem}.xlsx", dicts)
+                paths["excel"] = self._write_excel(target / f"{stem}.xlsx", dicts, columns)
             except Exception as exc:
                 _log.error("event=export_excel_failed platform=%s run_id=%s error=%s",
+                           platform, run_id, exc)
+
+        if want_csv:
+            try:
+                paths["csv"] = self._write_csv(target / f"{stem}.csv", dicts, columns)
+            except Exception as exc:
+                _log.error("event=export_csv_failed platform=%s run_id=%s error=%s",
                            platform, run_id, exc)
 
         if paths:
@@ -170,8 +214,24 @@ class LocalStorage:
         return str(path)
 
     @staticmethod
-    def _write_excel(path: Path, dicts: list[dict]) -> str:
-        columns = _RECORD_COLUMNS
+    def _write_csv(path: Path, dicts: list[dict], columns: list[str] | None = None) -> str:
+        """Same columns as the Excel sheet. utf-8-sig so Excel shows emoji /
+        non-Latin text correctly; nested values are JSON strings."""
+        columns = columns or _RECORD_COLUMNS
+        with path.open("w", encoding="utf-8-sig", newline="") as fh:
+            writer = csv.writer(fh)
+            writer.writerow(["product_name", *columns])
+            for data in dicts:
+                row = [_product_name(data), *(_get_by_path(data, col) for col in columns)]
+                writer.writerow(["" if v is None else
+                                 (v if isinstance(v, (str, int, float, bool))
+                                  else json.dumps(v, ensure_ascii=False, default=str))
+                                 for v in row])
+        return str(path)
+
+    @staticmethod
+    def _write_excel(path: Path, dicts: list[dict], columns: list[str] | None = None) -> str:
+        columns = columns or _RECORD_COLUMNS
         wb = Workbook(write_only=True)
         ws = wb.create_sheet(title="records")
         ws.freeze_panes = "A2"  # keep the header row visible while scrolling

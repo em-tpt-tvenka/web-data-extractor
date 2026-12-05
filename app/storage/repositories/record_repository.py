@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pymongo import UpdateOne
 
+from app.core.config import settings
 from app.schemas.record import SocialMentionRecord
 from app.storage.database import get_db
 
@@ -11,10 +12,11 @@ class RecordRepository:
         return get_db().records
 
     async def existing_ids_by_source(
-        self, tenant_id: str, platform: str, source_item_ids: list[str]
+        self, tenant_id: str, platform: str, source_item_ids: list[str], *, enabled: bool | None = None
     ) -> dict[str, str]:
+        """``enabled`` overrides settings.use_mongodb for one job."""
         ids = [s for s in set(source_item_ids) if s]
-        if not ids:
+        if not ids or not (settings.use_mongodb if enabled is None else enabled):
             return {}
         cursor = self._col.find(
             {
@@ -29,9 +31,9 @@ class RecordRepository:
             out[doc["source"]["source_item_id"]] = doc["_id"]
         return out
 
-    async def upsert_many(self, records: list[SocialMentionRecord]) -> int:
-        if not records:
-            return 0
+    async def upsert_many(self, records: list[SocialMentionRecord], *, enabled: bool | None = None) -> int:
+        if not records or not (settings.use_mongodb if enabled is None else enabled):
+            return 0  # local-only mode: records are saved by the JSON/Excel export
         ops = []
         for record in records:
             doc = record.to_mongo()

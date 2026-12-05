@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import sys
+import threading
 from datetime import datetime, timezone
 
 from pydantic import ValidationError
@@ -97,9 +99,26 @@ class JobManager:
 
     @staticmethod
     def _dispatch_inline(job_id: str) -> None:
+        if sys.platform == "win32":
+            # uvicorn --reload (and some hosts) run a SelectorEventLoop on Windows,
+            # which cannot start subprocesses, so Playwright fails to launch Chrome
+            # (NotImplementedError, empty message). Run the job on its own
+            # Proactor loop in a worker thread; this also keeps the API responsive.
+            threading.Thread(target=JobManager._run_in_proactor_thread, args=(job_id,),
+                             name=f"job-{job_id}", daemon=True).start()
+            return
         task = asyncio.create_task(JobManager._run_inline(job_id))
         _INLINE_TASKS.add(task)
         task.add_done_callback(_INLINE_TASKS.discard)
+
+    @staticmethod
+    def _run_in_proactor_thread(job_id: str) -> None:
+        loop = asyncio.ProactorEventLoop()  # type: ignore[attr-defined]  # Windows only
+        try:
+            asyncio.set_event_loop(loop)
+            loop.run_until_complete(JobManager._run_inline(job_id))
+        finally:
+            loop.close()
 
     @staticmethod
     async def _run_inline(job_id: str) -> None:
