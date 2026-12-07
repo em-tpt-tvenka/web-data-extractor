@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from collections import OrderedDict
 from concurrent.futures import ProcessPoolExecutor
 
 from langdetect import DetectorFactory, LangDetectException, detect
@@ -12,7 +13,10 @@ _MIN_CHARS = 3
 _NORMALIZE = {"zh-cn": "zh", "zh-tw": "zh"}
 
 
-_CACHE: dict[str, str | None] = {}
+# Bounded LRU cache: evicts the least-recently-used entry instead of
+# clearing everything once it fills, so frequently-reused text (a common
+# short review phrase) isn't re-detected from scratch on every large job.
+_CACHE: "OrderedDict[str, str | None]" = OrderedDict()
 _CACHE_MAX = 100_000
 _POOL: ProcessPoolExecutor | None = None
 PARALLEL_THRESHOLD = 300
@@ -27,8 +31,12 @@ def _detect_uncached(text: str) -> str | None:
 
 
 def _remember(text: str, code: str | None) -> None:
+    if text in _CACHE:
+        _CACHE.move_to_end(text)
+        _CACHE[text] = code
+        return
     if len(_CACHE) >= _CACHE_MAX:
-        _CACHE.clear()
+        _CACHE.popitem(last=False)  # evict the least-recently-used entry only
     _CACHE[text] = code
 
 
@@ -39,6 +47,7 @@ def detect_language(text: str | None) -> str | None:
     if len(stripped) < _MIN_CHARS:
         return None
     if stripped in _CACHE:
+        _CACHE.move_to_end(stripped)  # mark as recently used
         return _CACHE[stripped]
     code = _detect_uncached(stripped)
     _remember(stripped, code)

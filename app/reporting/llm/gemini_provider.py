@@ -55,7 +55,8 @@ class GeminiProvider(BaseLLMProvider):
         data = await post_json(
             url,
             payload=body,
-            params={"key": self.api_key},
+            # Header, not ?key=, so the API key never ends up in an httpx request-URL log line.
+            headers={"x-goog-api-key": self.api_key},
             timeout=settings.llm_timeout,
             retries=settings.llm_max_retries,
         )

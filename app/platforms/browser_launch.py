@@ -35,11 +35,6 @@ from app.core.logging import get_logger
 
 _log = get_logger("browser_launch")
 
-# Chrome CLI flags that are meaningless / invalid once Chrome is already
-# running (they only apply at process start-up) are passed through as-is;
-# this list is just the launch args platforms already use for Playwright and
-# is not filtered, since Chrome ignores unknown/duplicate flags harmlessly.
-
 
 def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:

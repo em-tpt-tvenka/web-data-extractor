@@ -11,10 +11,11 @@ from urllib.parse import quote_plus
 from playwright.async_api import Page, async_playwright
 
 from app.core.logging import get_logger
-from app.platforms import common
+from app.platforms import access_challenge, common
 from app.platforms.browser import proxy_settings, random_user_agent
 from app.platforms.browser_launch import with_chrome_fallback
 from app.platforms.flipkart import parsing, scripts
+from app.schemas.scraping import SearchParams
 
 _log = get_logger("flipkart.engine")
 
@@ -44,12 +45,11 @@ Object.defineProperty(navigator, 'languages', { get: () => ['en-IN','en'] });
 window.chrome = { runtime: {} };
 """
 
-_BLOCK_RE = re.compile(r"captcha|access denied|are you a human|unusual traffic", re.I)
+# Access-challenge detection is centralized in app.platforms.access_challenge.
 
 # Bounds for the sibling-link variant crawl (see _crawl_variant_details):
-# generous enough for a real 4-colour x 2-storage (8 SKU) product with room
-# to spare, while guaranteeing a product with an unusually large combination
-# matrix can't turn one product into an unbounded crawl.
+# generous for a real product's combination matrix, while capping a runaway
+# one.
 _VARIANT_MAX_DEPTH = 3
 _VARIANT_MAX_TOTAL = 24
 
@@ -62,6 +62,10 @@ class EngineConfig:
     min_price: float | None = None
     max_price: float | None = None
     exclude_keywords: list[str] = field(default_factory=list)
+    # Needed for the model-match/accessory-listing checks, run right after
+    # product-detail extraction so a rejected product skips the review scrape.
+    # None skips the check here; the adapter's post-scrape filter still applies.
+    search: SearchParams | None = None
     max_pages: int = 1
     max_products: int = 20
     include_sponsored: bool = False
@@ -75,11 +79,14 @@ class EngineConfig:
     review_window_start: date | None = None
     review_retries: int = 3           # retries of a page Flipkart redirected to /login
     review_retry_backoff: float = 4.0  # seconds, doubled per retry
-    # Flipkart has no existing per-run product concurrency knob to reuse here:
-    # products are already scraped strictly sequentially, one browser tab at a
-    # time (see run()). This only bounds how many of ONE product's OTHER real
-    # variants (independent per-variant scraping) are visited in parallel, in
-    # new tabs of the SAME browser context.
+    search_page_retries: int = 3      # retries of a failed/blocked search-results page
+    # The 4 review sort orders are independent listings, each on its own tab,
+    # up to this many running at once. Kept low and configurable since raising
+    # it raises the request rate Flipkart sees.
+    review_sort_concurrency: int = 2
+    # Products are scraped strictly sequentially (see run()); this only bounds
+    # how many of ONE product's other real variants are visited in parallel,
+    # in new tabs of the same browser context.
     variant_detail_concurrency: int = 2
     headless: bool = False
     browser_channel: str = "chrome"
@@ -94,6 +101,36 @@ class FlipkartEngine:
         self.pages_processed = 0
         self.reviews_incomplete = 0
         self.review_listings_failed = 0
+        self.hooks = None  # optional incremental-storage/resume hooks, see app.storage.incremental
+        self.emit_filter = None  # adapter post-filter: products it would drop are not stored
+
+    async def _already_completed(self, product_id: str) -> bool:
+        """Resume: a product an earlier run finished (recently) is not
+        scraped again; its data is already stored. Mirrors Amazon's
+        AmazonEngine._already_completed exactly."""
+        if self.hooks is None:
+            return False
+        try:
+            done = await self.hooks.product_completed("flipkart", product_id)
+        except Exception as exc:
+            _log.warning("event=resume_check_failed product_id=%s error=%s", product_id, exc)
+            return False
+        if done:
+            _log.info("event=product_skipped_completed product_id=%s", product_id)
+        return bool(done)
+
+    async def _emit(self, model: dict) -> None:
+        """Hand a finished product to incremental storage; never fails the
+        run. Mirrors Amazon's AmazonEngine._emit exactly."""
+        if self.hooks is None:
+            return
+        try:
+            if self.emit_filter is not None and not self.emit_filter(model):
+                return
+            await self.hooks.product_scraped("flipkart", model)
+        except Exception as exc:
+            _log.warning("event=incremental_store_failed product_id=%s error=%s",
+                         model.get("product_id") or model.get("item_id"), exc)
 
     async def run(self) -> list[dict]:
         cfg = self.cfg
@@ -141,12 +178,16 @@ class FlipkartEngine:
                 for item in items:
                     if cfg.max_products > 0 and len(models) >= cfg.max_products:
                         break
+                    item_id = item.get("product_id") or item.get("item_id")
+                    if await self._already_completed(item_id):
+                        continue
                     page = await ctx.new_page()
                     try:
-                        data = await self._scrape_product(page, item)
+                        data = await self._scrape_product(ctx, page, item)
                         if data:
                             data["variant_details"] = await self._scrape_all_variant_details(ctx, data)
                             models.append(data)
+                            await self._emit(data)
                             _log.info("event=product_done id=%s reviews=%d variants=%d",
                                       data.get("product_id") or data.get("item_id"),
                                       len(data.get("reviews", [])), len(data["variant_details"]))
@@ -186,7 +227,7 @@ class FlipkartEngine:
             params += f"&p%5B%5D=facets.price_range.to%3D{int(self.cfg.max_price)}"
         return f"{base}/search?{params}"
 
-    async def _load_search_page(self, page, url: str, attempts: int = 3) -> tuple[list, bool]:
+    async def _load_search_page(self, page, url: str, attempts: int | None = None) -> tuple[list, bool]:
         """Load one search-results page with retries. A one-off navigation
         error or bot-check challenge must not silently zero out the whole
         job: confirmed live that a single failed/blocked attempt on page 1
@@ -196,6 +237,7 @@ class FlipkartEngine:
         failure, not a real "no results" or a code regression. Returns
         (results, blocked); blocked=True only once every attempt either
         errored or hit the block-page check."""
+        attempts = attempts if attempts is not None else self.cfg.search_page_retries
         for attempt in range(1, attempts + 1):
             try:
                 await page.goto(url, wait_until="domcontentloaded", timeout=self.cfg.nav_timeout_ms)
@@ -203,7 +245,7 @@ class FlipkartEngine:
                 await self._dismiss_login(page)
                 await self._scroll_page(page)
                 body = await self._inner_text(page)
-                if _BLOCK_RE.search(body):
+                if access_challenge.classify_text(body).blocked:
                     _log.warning("event=search_page_blocked attempt=%d/%d url=%s", attempt, attempts, url[:110])
                     await page.wait_for_timeout(2500 * attempt)
                     continue
@@ -276,7 +318,7 @@ class FlipkartEngine:
         await page.wait_for_timeout(600)
 
         text = await self._inner_text(page)
-        if _BLOCK_RE.search(text):
+        if access_challenge.classify_text(text).blocked:
             _log.warning("event=product_blocked url=%s", url[:90])
             return None
 
@@ -304,12 +346,8 @@ class FlipkartEngine:
         data["description"] = prod.get("description")
 
         # Strip the "Digital plans with this product" upsell block (Google One,
-        # Air fryer coupons, etc.) before any price/offer regex runs on the
-        # page text - confirmed live that its own "Extra ₹X Off on 1st
-        # quarter" text otherwise gets misread as the PRODUCT's
-        # extra_discount_amount, and it sits between the real offers section
-        # and "Similar Products", so leaving it in also risks bleeding into
-        # section-scoped extraction if an expected end-marker is ever absent.
+        # Air fryer coupons, etc.) before any price/offer regex runs - its own
+        # "Extra off" text otherwise gets misread as the product's own discount.
         clean_text = text.split("Digital plans with this product")[0]
 
         data["price"] = self._build_price(await self._ev(page, scripts.JS_PRICES, {}) or {}, clean_text, offer)
@@ -334,24 +372,43 @@ class FlipkartEngine:
         data["images"] = imgs
         data["videos"] = vids
         data["variants"] = await self._ev(page, scripts.JS_VARIANTS, {}) or {}
-        # Internal only (never surfaced to callers of to_records/the API) -
-        # feeds _scrape_all_variant_details's sibling-link crawl; captured
-        # here, on this exact page/navigation, so every visited SKU (parent
-        # and every variant) supplies its own further siblings the same way.
+        # Internal only (never surfaced via to_records/the API): feeds
+        # _scrape_all_variant_details's sibling-link crawl.
         data["sibling_links"] = await self._ev(page, scripts.JS_SIBLING_LINKS, []) or []
         return data
 
-    async def _scrape_product(self, page: Page, item: dict) -> dict | None:
+    def _passes_filters(self, data: dict) -> bool:
+        """Model-match / accessory-listing check, run right after product-
+        detail extraction and before the (expensive) review scrape -- moved
+        here from the adapter's post-scrape filter so a product that will
+        ultimately be rejected never pays for a full 4-sort-order review
+        crawl first. Price/exclude-keyword filtering already happens earlier
+        still, at discovery time in _search(). Mirrors the adapter's own
+        _passes_filters exactly, which still runs afterwards as a defensive
+        fallback (e.g. for direct engine use with no search configured)."""
+        cfg = self.cfg
+        if cfg.search is None:
+            return True
+        product_name = data.get("product_name")
+        if not common.matches_requested_model(product_name, cfg.search):
+            return False  # a different model/generation than the one requested
+        if common.is_accessory_listing(product_name, cfg.search):
+            return False  # case/charger/screen-guard listing, not the product itself
+        return True
+
+    async def _scrape_product(self, ctx, page: Page, item: dict) -> dict | None:
         cfg = self.cfg
         data = await self._scrape_product_page(page, item)
         if data is None:
+            return None
+        if not self._passes_filters(data):
             return None
 
         data["review_summary"] = {}
         data["reviews"] = []
         if cfg.fetch_reviews:
             try:
-                summary, reviews = await self._scrape_reviews(page, data["url"])
+                summary, reviews = await self._scrape_reviews(ctx, page, data["url"])
                 data["review_summary"] = summary
                 data["reviews"] = reviews
             except Exception as exc:
@@ -408,11 +465,8 @@ class FlipkartEngine:
                                                                      "is_sponsored": False})
                     if parsed is None:
                         raise RuntimeError("blocked or not a product page")
-                    # The variant's own specification table is the most
-                    # reliable attribute source (real values read straight off
-                    # that SKU's own page) - merged in alongside whatever the
-                    # sibling link already told us; never overwritten with a
-                    # guess, only supplemented with real evidence.
+                    # The variant's own spec table is the most reliable
+                    # attribute source; merge it in alongside the sibling link.
                     own_attrs = parsing.attributes_from_specs(parsed.get("specifications_flat") or {})
                     merged = {**attrs, **own_attrs}
                     base["attributes"] = merged
@@ -530,9 +584,7 @@ class FlipkartEngine:
         if not discount and selling and mrp and mrp > selling:
             discount = f"{round((mrp - selling) / mrp * 100)}%"
         # Flipkart's own "Buy at ₹X / Lowest price for you" callout - the best
-        # price achievable after applying all available offers together, not
-        # a separately-badged "special deal" (there's no such label on the
-        # page; that was just this field's earlier, misleading name).
+        # price achievable after applying all available offers together.
         wow = re.search(r"Buy at\s*₹\s*([\d,]+)", text)
         fee = re.search(r"\+\s*₹\s*([\d,]+)\s*Protect Promise Fee", text, re.I)
         extra = re.search(r"Extra\s*₹\s*([\d,]+)\s*off", text, re.I)
@@ -580,22 +632,16 @@ class FlipkartEngine:
             "emi_offers": parsing.group_offers(emi_blk, r"^₹[\d,]+/m", min_segments=2),
             "instant_loan_offers": parsing.group_offers(loan_blk, r"^₹[\d,]+/m", min_segments=2),
             # Dedup + drop section/button chrome ("Exchange offer" header,
-            # "Apply"/"Change pincode..." buttons) the same way bank offers
-            # needed it - confirmed live the block can repeat its own amount
-            # line twice around that chrome (e.g. "Not available at this
-            # Pincode | Up to X | Change pincode to exchange item | Exchange
-            # offer | Up to X").
+            # "Apply"/"Change pincode..." buttons): the block can repeat its
+            # own amount line around that chrome.
             "exchange_offer": " | ".join(dict.fromkeys(
                 l.strip() for l in exch_blk.splitlines()
                 if l.strip() and l.strip().lower() not in
                 ("apply", "exchange offer", "change pincode to exchange item", "know more")
             )),
-            # Each real benefit starts with "Unlock ..." - splitting on that
-            # (rather than on blank lines, which this block doesn't have)
-            # gives group_offers' own dedup a real boundary to work with;
-            # confirmed live the page can render the same benefit tile twice,
-            # which previously surfaced as one offer string with the same
-            # sentence repeated back to back.
+            # Each real benefit starts with "Unlock ..."; splitting on that
+            # gives group_offers' own dedup a real boundary (the page can
+            # render the same benefit tile twice).
             "additional_benefits": parsing.group_offers(
                 parsing.section(text, r"^Additional benefits on this purchase\s*$", [r"^Delivery details"]),
                 r"^Unlock\b"),
@@ -670,15 +716,10 @@ class FlipkartEngine:
             if not specs:
                 specs = text_specs
             else:
-                # The structural (JS_SPECS_TABLES) result above never reaches
-                # a legal/manufacturer-info block Flipkart renders in a
-                # separate modal dialog (opened by _expand_sections clicking
-                # "Manufacturer Info") - confirmed live: that modal has no
-                # content sibling adjacent to its own header to walk into.
-                # The text-based extraction reliably captures it instead, so
-                # merge in any section the structural pass did not already
-                # find for itself - supplementing, never overwriting a
-                # section the structural pass already populated.
+                # The structural pass never reaches the legal/manufacturer-info
+                # block (it's in a separate modal with no adjacent content
+                # sibling); the text-based extraction captures it instead, so
+                # merge in whatever section the structural pass didn't find.
                 for name, rows in text_specs.items():
                     if name not in specs:
                         specs[name] = rows
@@ -688,7 +729,7 @@ class FlipkartEngine:
             "specifications_parsed_from": source,
         }
 
-    async def _scrape_reviews(self, page: Page, product_url: str):
+    async def _scrape_reviews(self, ctx, page: Page, product_url: str):
         review_url = parsing.build_review_url(product_url)
         await self._load_review_page(page, review_url)
         text = await self._inner_text(page)
@@ -697,78 +738,121 @@ class FlipkartEngine:
         summary["aspect_ratings"] = await self._scrape_aspects(page)
         summary["review_url"] = review_url
 
-        return await self._scrape_all_reviews(page, review_url, summary)
+        return await self._scrape_all_reviews(ctx, review_url, summary)
 
-    async def _scrape_all_reviews(self, page: Page, review_url: str, summary: dict):
-        """Every review Flipkart lists: each sort order (the requested one
-        first) is loaded page by page until its last page; reviews are
-        de-duplicated across listings. Stops early only when the reported
-        review count is reached or Flipkart blocks the session."""
+    async def _scrape_one_sort_order(self, page: Page, review_url: str, sort: str,
+                                     total: int | None, seen: set, kept: list) -> dict:
+        """One sort order's full pagination, to its last page. Runs on its own
+        tab so the 4 sort orders can be dispatched concurrently (see
+        _scrape_all_reviews); ``seen``/``kept`` are shared across all of them
+        by design -- every mutation here is plain synchronous set/list
+        bookkeeping with no ``await`` in between a check and its matching
+        write, so concurrent tasks interleaving at their own ``await`` points
+        can never race on it (asyncio tasks never truly run at the same
+        instant). This is exactly the same per-page logic the sequential
+        version used, unchanged, just no longer sharing one tab across sorts."""
+        cfg = self.cfg
+        base = parsing.review_listing_url(review_url, sort)
+        info = {"sort": sort, "pages": 0, "found": 0, "new": 0, "stop": None, "failed": False, "blocked": False}
+        for p in itertools.count(1):
+            if total is not None and len(seen) >= total:
+                info["stop"] = info["stop"] or "collected all reported reviews"
+                break
+            url = parsing.with_page(base, p)
+            page_text = await self._open_review_page(page, url)
+            if page_text is None:
+                info["failed"], info["stop"] = True, f"redirected to login on page {p}"
+                self.review_listings_failed += 1
+                break
+            if access_challenge.classify_text(page_text).blocked:
+                info["blocked"], info["stop"] = True, f"blocked on page {p}"
+                break
+            got = parsing.parse_reviews(page_text)
+            if not got:
+                await page.wait_for_timeout(3000)
+                got = parsing.parse_reviews(await self._inner_text(page))
+            if not got:
+                info["stop"] = f"last page {p - 1}"
+                break
+            info["pages"] = p
+            await self._attach_review_media(page, got)
+            for r in got:
+                k = parsing.review_key(r)
+                info["found"] += 1
+                if k in seen:
+                    continue
+                seen.add(k)
+                info["new"] += 1
+                if cfg.verified_purchase_only and not r.get("verified_purchase"):
+                    continue
+                kept.append(r)
+            if total is not None and len(seen) >= total:
+                info["stop"] = "collected all reported reviews"
+                break
+            # Early-stop by date: only safe on MOST_RECENT (newest-first);
+            # other sorts are not date-ordered and must run to their natural
+            # end to avoid missing a recent review buried after an old one.
+            if sort == "recent" and cfg.review_window_start is not None:
+                page_dates = [date.fromisoformat(r["posted_date"]) for r in got
+                             if r.get("posted_date")]
+                if page_dates and all(d < cfg.review_window_start for d in page_dates):
+                    info["stop"] = f"reached date window (newest-first, page {p})"
+                    break
+            await asyncio.sleep(random.uniform(1.0, 2.0))
+        _log.info("event=review_listing_done sort=%s pages=%d found=%d new=%d total_unique=%d stop=%s",
+                  sort, info["pages"], info["found"], info["new"], len(seen), info["stop"])
+        return info
+
+    async def _scrape_all_reviews(self, ctx, review_url: str, summary: dict):
+        """Every review Flipkart lists: the 4 sort orders (the requested one
+        first) are each loaded page by page until their last page, on their
+        own tab, up to ``review_sort_concurrency`` running at once; reviews
+        are de-duplicated across listings. Stops starting any further sort
+        order once the reported review count is already reached or the
+        session gets blocked -- a sort order already in flight when that
+        happens is still allowed to finish (or fail) on its own rather than
+        being cut off, so a successful listing's results are never lost to a
+        sibling's block."""
         cfg = self.cfg
         total = summary.get("total_reviews")
         sorts = [cfg.review_sort] + [s for s in parsing.REVIEW_SORT_ORDERS if s != cfg.review_sort]
         seen: set = set()          # every review found (before verified filter)
         kept: list = []
-        listings: list[dict] = []
-        pages_done = 0
         blocked = False
-        stop_reason = "all sort orders loaded to their last page"
+        sem = asyncio.Semaphore(max(1, cfg.review_sort_concurrency))
 
-        for sort in sorts:
-            if total is not None and len(seen) >= total:
-                stop_reason = "collected all reported reviews"
-                break
-            base = parsing.review_listing_url(review_url, sort)
-            info = {"sort": sort, "pages": 0, "found": 0, "new": 0, "stop": None, "failed": False}
-            listings.append(info)
-            for p in itertools.count(1):
-                url = parsing.with_page(base, p)
-                page_text = await self._open_review_page(page, url)
-                if page_text is None:
-                    info["failed"], info["stop"] = True, f"redirected to login on page {p}"
-                    self.review_listings_failed += 1
-                    break
-                if _BLOCK_RE.search(page_text):
-                    blocked, info["stop"] = True, f"blocked on page {p}"
-                    break
-                got = parsing.parse_reviews(page_text)
-                if not got:
-                    await page.wait_for_timeout(3000)
-                    got = parsing.parse_reviews(await self._inner_text(page))
-                if not got:
-                    info["stop"] = f"last page {p - 1}"
-                    break
-                info["pages"] = p
-                pages_done += 1
-                await self._attach_review_media(page, got)
-                for r in got:
-                    k = parsing.review_key(r)
-                    info["found"] += 1
-                    if k in seen:
-                        continue
-                    seen.add(k)
-                    info["new"] += 1
-                    if cfg.verified_purchase_only and not r.get("verified_purchase"):
-                        continue
-                    kept.append(r)
-                if total is not None and len(seen) >= total:
-                    info["stop"] = "collected all reported reviews"
-                    break
-                # Early-stop by date: only safe on MOST_RECENT (newest-first);
-                # other sorts are not date-ordered and must run to their natural
-                # end to avoid missing a recent review buried after an old one.
-                if sort == "recent" and cfg.review_window_start is not None:
-                    page_dates = [date.fromisoformat(r["posted_date"]) for r in got
-                                 if r.get("posted_date")]
-                    if page_dates and all(d < cfg.review_window_start for d in page_dates):
-                        info["stop"] = f"reached date window (newest-first, page {p})"
-                        break
-                await asyncio.sleep(random.uniform(1.0, 2.0))
-            _log.info("event=review_listing_done sort=%s pages=%d found=%d new=%d total_unique=%d stop=%s",
-                      sort, info["pages"], info["found"], info["new"], len(seen), info["stop"])
-            if blocked:
-                stop_reason = info["stop"]
-                break
+        async def run_sort(sort: str) -> dict | None:
+            nonlocal blocked
+            if blocked or (total is not None and len(seen) >= total):
+                return None  # nothing more to gain; never even opens a tab
+            async with sem:
+                if blocked or (total is not None and len(seen) >= total):
+                    return None  # re-check: may have changed while waiting for a slot
+                tab = await ctx.new_page()
+                try:
+                    info = await self._scrape_one_sort_order(tab, review_url, sort, total, seen, kept)
+                except Exception as exc:
+                    _log.warning("event=review_sort_order_failed sort=%s error=%s", sort, exc)
+                    return {"sort": sort, "pages": 0, "found": 0, "new": 0,
+                            "stop": f"error: {exc.__class__.__name__}: {str(exc)[:150]}",
+                            "failed": True, "blocked": False}
+                finally:
+                    try:
+                        await tab.close()
+                    except Exception:
+                        pass
+                if info.get("blocked"):
+                    blocked = True
+                return info
+
+        listings = [info for info in await asyncio.gather(*(run_sort(s) for s in sorts)) if info is not None]
+        pages_done = sum(l["pages"] for l in listings)
+        if blocked:
+            stop_reason = next((l["stop"] for l in listings if l.get("blocked")), "blocked")
+        elif total is not None and len(seen) >= total:
+            stop_reason = "collected all reported reviews"
+        else:
+            stop_reason = "all sort orders loaded to their last page"
 
         coverage = parsing.review_coverage(total, len(seen), listings, blocked)
         if coverage["complete"] is False:

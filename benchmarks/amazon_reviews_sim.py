@@ -17,8 +17,7 @@ from app.platforms.amazon.options import resolve_marketplace
 SCENARIOS = {  # name: (products, reviews per product)
     "small": (10, 100), "medium": (50, 500), "large": (100, 1000), "very_large": (100, 5000),
 }
-# Fitted on 138 live review listings (B0GV1L119H + B0D78Y3KRP runs): a listing costs
-
+# Fitted on live review-listing timings.
 PAGE_LOAD_S, SHOW_MORE_S, PRODUCT_PAGE_S = 4.27, 2.52, 15.0
 LISTING_FAILURE_RATE = 0.01  # transient listing failures injected (retries exhausted)
 _STARS = {"five_star": 5, "four_star": 4, "three_star": 3, "two_star": 2, "one_star": 1}

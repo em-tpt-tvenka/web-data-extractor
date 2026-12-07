@@ -879,21 +879,13 @@ _UNTRACKED_STOCK = 9_999_999
 
 
 # ── independent per-SKU extraction ──────────────────────────────────────────
-# Live investigation (Nov 2026, two real multi-attribute listings - a phone
-# case with colour + "compatible model", and a search for an apparel listing
-# that found none live at the time): Alibaba's own window.detailData has NO
-# per-SKU price field anywhere (skuInfoMap entries are only {"id": sku_id});
-# the page's price is a single quantity-order-tier ladder
-# (product.price.productLadderPrices) for the WHOLE listing. Clicking a
-# different colour/spec swatch does not change the displayed price and fires
-# no SKU- or price-specific network request (only generic page/chat/
-# recommendation widgets were observed). So, unlike Amazon, there is no
-# per-SKU price to capture and none is fabricated here. What genuinely DOES
-# vary per SKU, and is already present on the one page already scraped (no
-# extra request needed): each SKU's own stock (inventory.repoSkuInventory /
-# skuInventory, keyed by the same sku id skuInfoMap gives - see scripts.py's
-# sku_stock_map) and, for an IMAGE-type attribute (e.g. colour), that value's
-# own swatch image.
+# Alibaba has no per-SKU price: window.detailData's price is one quantity-tier
+# ladder for the whole listing, and switching a colour/spec swatch never
+# changes it. Unlike Amazon, there's no per-SKU price to capture here, so none
+# is fabricated. What does vary per SKU -- and is already on the scraped page,
+# no extra request needed -- is each SKU's own stock (skuInventory, keyed by
+# the id skuInfoMap gives; see scripts.py's sku_stock_map) and, for an
+# image-type attribute like colour, that value's own swatch image.
 
 def sku_availability(stock) -> dict:
     """Per-SKU stock status, same scale/semantics as availability() above but

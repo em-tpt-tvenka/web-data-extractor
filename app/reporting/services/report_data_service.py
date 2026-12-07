@@ -103,10 +103,8 @@ class ReportDataService:
             brand = self._brand_of(product, rv, wanted_brands)
             category = product.get("category")
 
-            # Brand filter.
             if wanted_brands_lc and (brand or "").lower() not in wanted_brands_lc:
                 continue
-            # Category filter.
             if wanted_cats_lc and (category or "").lower() not in wanted_cats_lc:
                 continue
 

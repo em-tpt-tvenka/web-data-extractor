@@ -16,6 +16,12 @@ _log = get_logger("collections_repository")
 
 PRODUCTS, REVIEWS, RETAILERS = "products", "reviews", "retailers"
 
+# A product/retailer scraped repeatedly over a long operational lifetime
+# would otherwise grow this array forever; it's provenance/audit-trail only
+# (reporting reads the `reviews` collection's own `source_record_id`
+# instead), so capping it is safe.
+_SOURCE_RECORD_IDS_CAP = 1000
+
 _INDEXES = {
     PRODUCTS: [
         ([("platform", ASCENDING), ("product_id", ASCENDING)], {"unique": True, "name": "uq_platform_product"}),
@@ -54,7 +60,10 @@ def _upsert_op(doc: dict, now: str) -> UpdateOne:
     on_insert["first_seen_at"] = now
     update = {"$set": set_fields, "$setOnInsert": on_insert}
     if record_ids:
-        update["$addToSet"] = {"source_record_ids": {"$each": record_ids}}
+        # $push + $slice keeps only the most recent N instead of growing unbounded.
+        update["$push"] = {
+            "source_record_ids": {"$each": record_ids, "$slice": -_SOURCE_RECORD_IDS_CAP}
+        }
     return UpdateOne({"_id": _id}, update, upsert=True)
 
 
@@ -78,19 +87,30 @@ class CollectionsRepository:
         self._indexed_dbs.add(key)
 
     async def _bulk_upsert(self, collection: str, docs: list[dict]) -> dict:
+        """Returns counts with unambiguous, MongoDB-standard semantics
+        (STORE-8): ``upserted`` (new documents inserted), ``matched``
+        (existing documents the filter found, whether or not any field
+        actually changed), ``modified`` (of those matched, how many had a
+        field actually change). Previously this returned ``matched`` under
+        the key ``updated``, inconsistent with
+        ``record_repository.upsert_many``'s own count (which uses
+        ``modified``) -- the same job could show ``records_written: 0`` next
+        to a ``collections_saved`` count that looked nonzero for the exact
+        same batch, simply because the two meant different things."""
         if not docs:
-            return {"inserted": 0, "updated": 0, "errors": 0}
+            return {"upserted": 0, "matched": 0, "modified": 0, "errors": 0}
         now = _now()
         try:
             res = await self._db[collection].bulk_write([_upsert_op(d, now) for d in docs], ordered=False)
-            return {"inserted": res.upserted_count or 0, "updated": res.matched_count or 0, "errors": 0}
+            return {"upserted": res.upserted_count or 0, "matched": res.matched_count or 0,
+                    "modified": res.modified_count or 0, "errors": 0}
         except BulkWriteError as exc:
             details = exc.details or {}
             errors = details.get("writeErrors") or []
             _log.error("event=collection_bulk_partial collection=%s errors=%d first=%s",
                        collection, len(errors), (errors[0].get("errmsg") if errors else None))
-            return {"inserted": details.get("nUpserted", 0), "updated": details.get("nMatched", 0),
-                    "errors": len(errors)}
+            return {"upserted": details.get("nUpserted", 0), "matched": details.get("nMatched", 0),
+                    "modified": details.get("nModified", 0), "errors": len(errors)}
 
     async def save_product(self, products: dict | list[dict]) -> dict:
         return await self._bulk_upsert(PRODUCTS, products if isinstance(products, list) else [products])

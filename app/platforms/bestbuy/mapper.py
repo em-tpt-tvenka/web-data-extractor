@@ -12,9 +12,10 @@ from app.platforms.common import (
     canonical_ids,
     detect_spec_conflicts,
     effective_prices,
+    media_items as _media_items,
     parse_offer_amount,
 )
-from app.processing.language import detect_language
+from app.processing.language import detect_language, detect_languages
 from app.schemas.record import (
     AuthorBlock,
     AvailabilityBlock,
@@ -28,7 +29,6 @@ from app.schemas.record import (
     EntitiesBlock,
     LifecycleBlock,
     LocationBlock,
-    MediaItem,
     MetricsBlock,
     MoneyAmount,
     PriceBlock,
@@ -79,12 +79,6 @@ def _provenance(run_id: str) -> ProvenanceBlock:
         connector_version=CONNECTOR_VERSION, normalizer_version=NORMALIZER_VERSION,
         ingestion_timestamp=_now_iso(),
     )
-
-
-def _media_items(images, videos) -> list[MediaItem]:
-    items = [MediaItem(media_type="image", url=u) for u in (images or []) if u]
-    items += [MediaItem(media_type="video", url=u) for u in (videos or []) if u]
-    return items
 
 
 def _find_spec(specs: dict, *names):
@@ -142,22 +136,38 @@ class _ProductContext:
         self.delivery = model.get("delivery") or {}
         self.trade_in = model.get("trade_in") or {}
         self.stock_quantity = model.get("stock_quantity")
+        self.seller = model.get("seller") or {}
 
     def entities(self) -> EntitiesBlock:
         brands = [BrandEntity(brand_name=self.brand)] if self.brand else []
-        # Best Buy currently exposes only the single-SKU regex-extracted
-        # color/capacity (no variants/colors/storage list yet), so the
-        # resulting variant_key is necessarily less rich than Amazon's until
-        # variant support is implemented for this platform.
+        # Best Buy only exposes the single-SKU regex-extracted color/capacity
+        # (no variant list yet), so variant_key is less rich than Amazon's.
         capacity_dict = self.capacity.model_dump() if self.capacity else None
         canonical_product_id, variant_key = canonical_ids(
             self.brand, self.subject, capacity_dict, self.color)
+        # Best Buy is a marketplace: third-party sellers fulfil listings
+        # alongside first-party Best Buy stock, so the retailer record
+        # identifies the actual seller rather than always naming "Best Buy".
+        seller_id, seller_name = self.seller.get("seller_id"), self.seller.get("name")
+        third_party_name = seller_name if seller_name and seller_name != "Best Buy" else None
+        # Prefer the numeric JSON-LD seller id; the DOM-text fallback only
+        # yields a name, so derive a stable id from it instead.
+        retailer_id = seller_id or (("bby-" + _hash(third_party_name.strip().lower())[:16])
+                                    if third_party_name else None) or "RETAILER_BESTBUY"
         return EntitiesBlock(
             brands=brands,
             products=[ProductEntity(product_id=self.product_id, product_name=self.subject,
                                     sku=self.product_id, model_number=self.model_number, product_url=self.product_url,
                                     canonical_product_id=canonical_product_id, variant_key=variant_key)],
-            retailer=RetailerEntity(retailer_id="RETAILER_BESTBUY", retailer_name="Best Buy"),
+            retailer=RetailerEntity(
+                retailer_id=retailer_id,
+                retailer_name=seller_name or "Best Buy",
+                marketplace="bestbuy.com",
+                marketplace_name="Best Buy",
+                seller_id=seller_id,
+                seller_name=seller_name,
+                seller_url=self.seller.get("url"),
+            ),
         )
 
     def product_attributes(self) -> ProductAttributesBlock:
@@ -196,9 +206,8 @@ class _ProductContext:
             disc_pct = round(disc_amt / original * 100, 2)
         is_promo = bool(disc_amt)
 
-        # Price range: use the REAL selling prices of every known variant
-        # (same fix as Flipkart) - only when variant_details is actually
-        # populated; otherwise keep the old no-range fallback unchanged.
+        # Price range from the real selling prices of known variants, only
+        # when variant_details is actually populated.
         variant_prices = [
             v for vd in (self.model.get("variant_details") or [])
             if (v := ((vd.get("commercial") or {}).get("price") or {}).get("selling_price")) is not None
@@ -237,11 +246,9 @@ class _ProductContext:
         if self.trade_in.get("trade_in_value_estimate") is not None:
             offers_detail["trade_in_value_estimate"] = self.trade_in["trade_in_value_estimate"]
 
-        # Bank offers / no-cost EMI are not applicable to Best Buy (confirmed by
-        # earlier audits), so bank_offer_amount and coupon_amount are left None
-        # rather than guessed. Trade-in/exchange is the one offer type Best Buy
-        # genuinely has - only wired through when the on-page trade-in text
-        # carries an actual parseable numeric amount.
+        # Bank offers / no-cost EMI don't apply to Best Buy, so those amounts
+        # stay None. Trade-in/exchange is the one offer type it genuinely
+        # has, wired through only when the trade-in text has a parseable amount.
         exchange_amount = parse_offer_amount(self.trade_in.get("trade_in_text"), base_price=selling)
         ep = effective_prices(selling, self.currency, bank_offer_amount=None,
                               coupon_amount=None, exchange_amount=exchange_amount)
@@ -283,15 +290,23 @@ class _ProductContext:
         )
 
 
-def _review_record(ctx: _ProductContext, review: dict, request: ScrapeJobRequest, run_id: str) -> SocialMentionRecord:
+def _review_record(
+    ctx: _ProductContext, review: dict, request: ScrapeJobRequest, run_id: str,
+    language: str | None = None,
+) -> SocialMentionRecord:
     text = (review.get("review_text") or "").strip() or None
     title = (review.get("title") or "").strip() or None
     reviewer = (review.get("reviewer_name") or "").strip() or None
     posted = review.get("posted_date")
-    language = detect_language(text or title)
     rating = review.get("rating")
     original = review.get("review_id")
-    source_item_id = str(original) if original else "gen:" + _hash("review", reviewer or "", posted or "", (text or "")[:80])
+    # Hash product_id + the full review text (same scheme Amazon/Alibaba/
+    # Samsung use) so reviews can't collide into the same generated id, either
+    # by a shared truncated prefix or across different products. Existing ids
+    # from the older, weaker formula aren't rewritten in place - see
+    # app/tools/audit_generated_review_ids.py to find affected rows.
+    source_item_id = str(original) if original else "gen:" + _hash(
+        ctx.product_id, "review", reviewer or "", posted or "", text or "")
     content_hash = identifiers.content_hash(ctx.product_id, "review", text or "", reviewer or "", posted or "")
     record_id = identifiers.record_id(PLATFORM)
 
@@ -372,9 +387,10 @@ def _listing_record(ctx: _ProductContext, request: ScrapeJobRequest, run_id: str
 
 def build_records(model: dict, request: ScrapeJobRequest, run_id: str) -> list[SocialMentionRecord]:
     ctx = _ProductContext(model)
-    records: list[SocialMentionRecord] = []
+    records: list[SocialMentionRecord] = [_listing_record(ctx, request, run_id)]
     window = resolve_window(request.scraping_options.date_range)
 
+    kept_reviews = []
     for review in model.get("reviews", []) or []:
         posted = review.get("posted_date")
         pd = None
@@ -383,13 +399,16 @@ def build_records(model: dict, request: ScrapeJobRequest, run_id: str) -> list[S
                 pd = date.fromisoformat(posted)
             except ValueError:
                 pd = None
-        if not in_window(pd, window):
-            continue
+        if in_window(pd, window):
+            kept_reviews.append(review)
+
+    languages = detect_languages(
+        [(r.get("review_text") or "").strip() or (r.get("title") or "").strip() or None for r in kept_reviews]
+    )
+    for review, language in zip(kept_reviews, languages):
         try:
-            records.append(_review_record(ctx, review, request, run_id))
+            records.append(_review_record(ctx, review, request, run_id, language=language))
         except Exception as exc:
             _log.warning("event=review_map_failed product=%s error=%s", ctx.product_id, exc)
 
-    if not records:
-        records.append(_listing_record(ctx, request, run_id))
     return records

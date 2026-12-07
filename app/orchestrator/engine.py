@@ -7,7 +7,8 @@ from app.core.config import settings
 from app.core.exceptions import ScrapingError
 from app.core.logging import get_logger
 from app.core.periods import report_scope_ids
-from app.orchestrator import result_aggregator
+from app.orchestrator import platform_locks, result_aggregator
+from app.orchestrator.job_manager import cancel_requested, clear_cancel_requested
 from app.platforms.base import ScrapeResult
 from app.platforms.registry import get_adapter
 from app.processing import normalizer, quality_checker
@@ -26,6 +27,26 @@ _log = get_logger("orchestrator")
 def _now() -> datetime:
     return datetime.now(timezone.utc)
 
+# Phrases a platform engine uses when it deliberately refused to send any
+# request because doing so would only extend an active rate-limit block (e.g.
+# Amazon's RateLimitCooldown/ThrottledError). Auto-retry must never fire for
+# these -- it would do exactly the harm the error is raised to prevent.
+_NON_RETRYABLE_MARKERS = (
+    "to avoid extending", "rate-limited", "cooldown", "run again after",
+)
+
+
+def _is_non_retryable(exc: Exception) -> bool:
+    text = str(exc).lower()
+    return any(marker in text for marker in _NON_RETRYABLE_MARKERS)
+
+
+class _JobCancelled(Exception):
+    """Internal control-flow signal only -- raised at a safe processing
+    boundary when cancellation was requested, caught in run_job before the
+    normal retry/backoff handling ever sees it."""
+
+
 class Orchestrator:
     def __init__(self) -> None:
         self.jobs = JobRepository()
@@ -34,67 +55,165 @@ class Orchestrator:
         self.provisioning = ProvisioningRepository()
         self.collections = CollectionsRepository()
 
+    async def _safe_mark_status(self, job_id: str, status: JobStatus, **extra) -> None:
+        """mark_status that never raises. A status *write* can fail for the
+        same transient reason (e.g. a DB outage) that triggered this call in
+        the first place; letting that escape would crash the retry loop
+        itself and silently orphan the job at whatever status it last
+        reached -- exactly the bug this guards against.
+
+        A terminal write (completed/failed) is nobody else's responsibility
+        to retry -- once run_job's own loop gives up, this is the last chance
+        to record the outcome -- so it gets its own short retry-with-backoff
+        before being logged and dropped."""
+        attempts = 5 if status in (JobStatus.completed, JobStatus.failed) else 1
+        wait = 5.0
+        for attempt in range(1, attempts + 1):
+            try:
+                await self.jobs.mark_status(job_id, status, **extra)
+                return
+            except Exception:
+                if attempt >= attempts:
+                    _log.exception("event=mark_status_failed job_id=%s status=%s attempts=%d",
+                                   job_id, status.value, attempts)
+                    return
+                _log.warning("event=mark_status_retry job_id=%s status=%s attempt=%d/%d wait=%.0fs",
+                            job_id, status.value, attempt, attempts, wait)
+                await asyncio.sleep(wait)
+                wait = min(wait * 2, 60.0)
+
     async def run_job(self, job_id: str) -> None:
-        job = await self.jobs.get(job_id)
+        try:
+            job = await self.jobs.get(job_id)
+        except Exception as exc:
+            # A transient read failure here (e.g. a DB outage) must not skip
+            # the job outright -- fall through into the retry loop below,
+            # which will re-fetch and handle it the same way any other
+            # transient failure is handled.
+            _log.warning("event=job_lookup_failed job_id=%s error=%s", job_id, exc)
+            job = "unknown"
         if job is None:
             _log.warning("event=job_missing job_id=%s", job_id)
             return
 
-        await self.jobs.mark_status(job_id, JobStatus.running, started_at=_now())
-        try:
-            request = ScrapeJobRequest.model_validate(job["request"])
-            adapter = get_adapter(request.platform.value)
-            options = adapter.validate_options(request.options_for_platform())
+        await self._safe_mark_status(job_id, JobStatus.running, started_at=_now())
 
-            store = await self._incremental_store(adapter, request, job_id)
+        max_attempts = 1 + max(0, settings.job_auto_retry_max)
+        retry_history: list[dict] = []
+        for attempt in range(1, max_attempts + 1):
+            # Checked between every retry attempt, including before the
+            # first -- a safe boundary since no work for this attempt has
+            # started yet.
+            if cancel_requested(job_id):
+                clear_cancel_requested(job_id)
+                _log.info("event=job_cancelled job_id=%s attempt=%d/%d", job_id, attempt, max_attempts)
+                await self._safe_mark_status(job_id, JobStatus.cancelled, finished_at=_now(),
+                                             error="cancelled by request")
+                return
             try:
+                await self._run_job_once(job_id)
+                return
+            except _JobCancelled:
+                clear_cancel_requested(job_id)
+                _log.info("event=job_cancelled job_id=%s attempt=%d/%d", job_id, attempt, max_attempts)
+                await self._safe_mark_status(job_id, JobStatus.cancelled, finished_at=_now(),
+                                             error="cancelled by request")
+                return
+            except Exception as exc:
+                _log.exception("event=job_attempt_failed job_id=%s attempt=%d/%d", job_id, attempt, max_attempts)
+                retry_history.append({"attempt": attempt, "error": str(exc)[:300]})
+                non_retryable = _is_non_retryable(exc)
+                if non_retryable or attempt >= max_attempts:
+                    await self._safe_mark_status(
+                        job_id, JobStatus.failed, finished_at=_now(), error=str(exc),
+                        execution_meta={"auto_retry": {"attempts": attempt, "history": retry_history,
+                                                        "gave_up_reason": "non_retryable" if non_retryable
+                                                        else "max_attempts_reached"}},
+                    )
+                    return
+                wait = settings.job_auto_retry_backoff_seconds * (2 ** (attempt - 1))
+                _log.warning("event=job_auto_retry job_id=%s attempt=%d/%d wait=%.0fs error=%s",
+                             job_id, attempt, max_attempts, wait, exc)
+                await self._safe_mark_status(job_id, JobStatus.running,
+                                             execution_meta={"auto_retry": {"attempts": attempt,
+                                                                            "history": retry_history}})
+                await asyncio.sleep(wait)
+
+    async def _run_job_once(self, job_id: str) -> None:
+        """One attempt. Raises on failure -- the caller (run_job) owns
+        deciding whether to retry and marking the job's terminal status."""
+        job = await self.jobs.get(job_id)
+        if job is None:
+            raise ScrapingError(f"job '{job_id}' disappeared mid-run")
+        if cancel_requested(job_id):
+            # Another safe boundary -- nothing for this attempt (incremental
+            # store, platform lock, browser) has opened yet, so there's
+            # nothing to tear down.
+            raise _JobCancelled(job_id)
+        request = ScrapeJobRequest.model_validate(job["request"])
+        adapter = get_adapter(request.platform.value)
+        options = adapter.validate_options(request.options_for_platform())
+
+        store = await self._incremental_store(adapter, request, job_id)
+        try:
+            # Serialized per platform: two jobs for the same platform must
+            # never run a browser against that platform's one persistent
+            # Chrome profile at the same time. Scoped to just the scrape
+            # call -- DB writes/export below don't touch the browser profile
+            # and shouldn't wait on it.
+            async with platform_locks.platform_lock(request.platform.value):
                 if store is not None:
                     result = await adapter.scrape(request, options, run_id=job_id, hooks=store)
                 else:
                     result = await adapter.scrape(request, options, run_id=job_id)
-            finally:
-                storage = await store.close() if store is not None else None
-            result.raw_products = result_aggregator.dedupe_products(result.raw_products)
+        finally:
+            storage = await store.close() if store is not None else None
+        result.raw_products = result_aggregator.dedupe_products(result.raw_products)
 
-            if store is not None:
-                records, todo = store.records_for(result.raw_products)
-                if todo:  # e.g. products whose incremental mapping did not happen
-                    records += await asyncio.to_thread(
-                        adapter.to_records, ScrapeResult(raw_products=todo, warnings=result.warnings,
-                                                         run_meta=result.run_meta), request, job_id)
-            else:
-                records = await asyncio.to_thread(adapter.to_records, result, request, job_id)
-            await self._assign_identity(records, request)
-            normalizer.finalize(records)
-            # Products the incremental store already wrote are not written twice.
-            pending = [r for r in records if store is None or r.source.source_item_id not in store.flushed]
-            written = await self.records.upsert_many(pending) if pending else 0
-            collections = await self._save_collections(job_id, pending) if pending else {}
-            if store is not None:
-                written += len(store.flushed)
-                collections = {"incremental": storage, "final": collections}
-                self._merge_storage_stats(result.run_meta, store, storage)
-            summary = quality_checker.summarize(records)
+        if store is not None:
+            records, todo = store.records_for(result.raw_products)
+            if todo:  # e.g. products whose incremental mapping did not happen
+                records += await asyncio.to_thread(
+                    adapter.to_records, ScrapeResult(raw_products=todo, warnings=result.warnings,
+                                                     run_meta=result.run_meta), request, job_id)
+        else:
+            records = await asyncio.to_thread(adapter.to_records, result, request, job_id)
+        await self._assign_identity(records, request)
+        normalizer.finalize(records)
+        # Dump .to_mongo() exactly once per record here, instead of letting
+        # upsert_many/split_records/export_records each re-dump the same
+        # record separately.
+        record_dicts = await asyncio.to_thread(lambda: [r.to_mongo() for r in records])
+        # Products the incremental store already wrote are not written twice.
+        pending_idx = [i for i, r in enumerate(records)
+                      if store is None or r.source.source_item_id not in store.flushed]
+        pending_dicts = [record_dicts[i] for i in pending_idx]
+        written = await self.records.upsert_many(pending_dicts) if pending_dicts else 0
+        collections = await self._save_collections(job_id, pending_dicts) if pending_dicts else {}
+        if store is not None:
+            written += len(store.flushed)
+            collections = {"incremental": storage, "final": collections}
+            self._merge_storage_stats(result.run_meta, store, storage)
+        summary = quality_checker.summarize(records)
 
-            exports = self.local.export_records(
-                request.platform.value, job_id, records, label=request.search.product
-            )
-            if store is not None and exports.get("reviews"):
-                store.discard_partial_file()
+        # export_records does synchronous file I/O (JSON dump, full openpyxl
+        # workbook build), which can block the event loop for a review-heavy
+        # job -- offloaded to a thread so it doesn't stall other jobs/requests.
+        exports = await asyncio.to_thread(
+            self.local.export_records,
+            request.platform.value, job_id, record_dicts, label=request.search.product,
+        )
+        if store is not None and exports.get("reviews"):
+            store.discard_partial_file()
 
-            await self.jobs.mark_status(
-                job_id, JobStatus.completed, finished_at=_now(),
-                products_scraped=len(result.raw_products),
-                records_written=written, quality=summary, exports=exports,
-                execution_meta=result.run_meta, collections=collections,
-            )
-            _log.info("event=job_completed job_id=%s products=%d records=%d",
-                      job_id, len(result.raw_products), written)
-        except Exception as exc:
-            _log.exception("event=job_failed job_id=%s", job_id)
-            await self.jobs.mark_status(
-                job_id, JobStatus.failed, finished_at=_now(), error=str(exc)
-            )
+        await self.jobs.mark_status(
+            job_id, JobStatus.completed, finished_at=_now(),
+            products_scraped=len(result.raw_products),
+            records_written=written, quality=summary, exports=exports,
+            execution_meta=result.run_meta, collections=collections,
+        )
+        _log.info("event=job_completed job_id=%s products=%d records=%d",
+                  job_id, len(result.raw_products), written)
 
     async def _incremental_store(self, adapter, request: ScrapeJobRequest, job_id: str):
         """Incremental storage + resume for platforms that support it. A store
@@ -107,6 +226,7 @@ class Orchestrator:
             collections_repo=self.collections, assign_identity=self._assign_identity,
             export_dir=self.local.platform_dir(request.platform.value),
             batch_size=settings.storage_batch_size, resume_hours=settings.resume_completed_within_hours,
+            queue_maxsize=settings.storage_queue_maxsize,
         )
         try:
             await store.start()
@@ -127,7 +247,7 @@ class Orchestrator:
         perf["storage_batches"] = storage.get("batches_written")
         perf["storage_errors"] = storage.get("write_errors")
 
-    async def _save_collections(self, job_id: str, records: list[SocialMentionRecord]) -> dict:
+    async def _save_collections(self, job_id: str, records: list[dict]) -> dict:
         """Also store the records split into products / retailers / reviews.
         Additive and isolated: a failure here is logged on the job and never
         fails the job or changes the records collection and exports."""

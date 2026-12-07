@@ -18,7 +18,7 @@ class Settings(BaseSettings):
     report_scope_prefix: str = "TND"
 
     mongo_uri: str = "mongodb://localhost:27017"
-    mongo_db: str = "web_data_extractor"
+    mongo_db: str = "web_data_extractor_db"
     mongo_timeout_ms: int = 5000
 
     job_executor: str = "celery"
@@ -28,22 +28,15 @@ class Settings(BaseSettings):
 
     browser_headless: bool = True
     browser_channel: str = "chrome"
-    # Optional outbound proxy for every scraper browser, e.g.
-    #   proxy_url=http://user:pass@us-proxy-host:port
-    # Point it at the country whose storefront you need (e.g. a US proxy for
-    # bestbuy.com / walmart.com when scraping from outside the US).
+
     proxy_url: str | None = None
-    # US-only proxy, applied to walmart/bestbuy (US storefronts) while India sites
-    # stay direct. Set e.g. us_proxy_url=http://user:pass@us-host:port
+
     us_proxy_url: str | None = None
 
-    # Network routing for US-only storefronts. Walmart/Best Buy try the US proxy
-    # first and the US VPN endpoint as fallback; every other platform stays direct.
     us_routing_enabled: bool = True
     us_proxy_enabled: bool = True
     us_vpn_enabled: bool = True
-    # The VPN fallback is a dedicated US VPN-provided proxy/SOCKS endpoint (safe,
-    # app-level). A true split-tunnel OS VPN is infrastructure, not done in-process.
+
     us_vpn_url: str | None = None
     us_vpn_mode: str = "proxy_endpoint"
     us_proxy_platforms: str = "walmart,bestbuy"
@@ -52,11 +45,21 @@ class Settings(BaseSettings):
     us_route_max_retries: int = 2
     us_ip_validation_enabled: bool = True
     us_ip_check_url: str = "https://ipinfo.io/json"
+    # Bounded retries of the IP-validation check itself (a transient check
+    # failure, e.g. a slow ipinfo.io response, used to abandon an otherwise
+    # working proxy/VPN route immediately) before that route is given up on.
+    us_ip_validation_max_retries: int = 2
 
     rotate_user_agents: bool = True
-    # Each platform gets its own persistent Chrome profile under this dir, so warm
-    # (CAPTCHA-solved / signed-in) sessions persist and multiple workers never
-    # contend for the same user-data directory.
+    # Default 1 (fully sequential) for both -- not yet live-validated for
+    # anti-bot impact under concurrency (same reasoning as Samsung's
+    # equivalent setting).
+    walmart_product_concurrency: int = 1
+    bestbuy_product_concurrency: int = 1
+    # Previously only a dataclass default, never wired from settings, so it
+    # could never actually be tuned at runtime like other platforms' retries.
+    flipkart_search_page_retries: int = 3
+
     profile_base_dir: str = str(PROJECT_ROOT / "local_data" / "profiles")
     chrome_profile_dir: str | None = str(PROJECT_ROOT / "local_data" / "chrome_scraper_profile")
     nav_timeout_ms: int = 90_000
@@ -68,45 +71,58 @@ class Settings(BaseSettings):
     samsung_base_url: str = "https://www.samsung.com/in"
     samsung_bv_api_url: str | None = None
     samsung_bv_passkey: str | None = None
-    
-    # Amazon engine. A separate browser profile so Amazon and Alibaba jobs never
-    # contend for the same Chrome user-data directory. Sign in to Amazon manually
-    # once in this profile to allow full review pages (/product-reviews/), which
-    # Amazon only serves to signed-in sessions; sign-in is never automated.
+    # Default 1 (today's fully sequential behaviour) -- see
+    # SamsungEngineConfig.product_concurrency for why.
+    samsung_product_concurrency: int = 1
+    # Off by default -- see SamsungEngineConfig.block_heavy_resources for why.
+    samsung_block_heavy_resources: bool = False
+
     amazon_profile_dir: str | None = str(PROJECT_ROOT / "local_data" / "chrome_amazon_profile")
     amazon_detail_concurrency: int = 2
+    # Bounds concurrent variant pages within one product's crawl, independent
+    # of amazon_detail_concurrency (which bounds concurrent products).
+    amazon_variant_concurrency: int = 2
+    # Off by default -- see AmazonEngineConfig.block_heavy_resources for why.
+    amazon_block_heavy_resources: bool = False
     amazon_max_retries: int = 3
     amazon_min_delay_seconds: float = 2.0
     amazon_max_delay_seconds: float = 4.5
-    # Review collection: pause between "Show 10 more reviews" clicks, and how
-    # many keyword listings in a row may add no new review before a star
-    # group is considered exhausted (stops on no progress, not on a count).
+
     amazon_review_click_min_delay: float = 0.8
     amazon_review_click_max_delay: float = 1.8
     amazon_review_keyword_stall_limit: int = 15
     amazon_review_keyword_yield_window: int = 8
     amazon_review_keyword_min_yield: int = 3
-    # Amazon's HTTP 503 "rush hour" throttling page: back off 30 / 60 / 120 s
-    # (+ jitter) and slow the request budget; stop the run after 3 refusals.
+
     amazon_throttle_backoff_seconds: float = 30.0
     amazon_throttle_retries: int = 3
-    # Overall cap on Amazon requests (page loads + "show more") per minute,
-    # across all concurrent products. Live blocks followed ~40/min sustained.
+
     amazon_max_requests_per_minute: float = 20.0
-    # After Amazon throttles / refuses a run, later jobs within this many
-    # minutes stop immediately instead of hitting the block again (0 = off).
+
     amazon_cooldown_minutes: float = 60.0
 
-    # Incremental storage (all platforms that emit products as they finish):
-    # records / products / retailers / reviews are bulk-upserted in batches
-    # while the run continues, and progress is checkpointed for resume.
     storage_batch_size: int = 500
-    # Processes for review language detection on large batches (None = CPUs-1, max 4; 0 = in-process).
+    # Bounds the incremental writer's in-memory queue so a slow/down MongoDB
+    # backpressures scraping instead of letting memory grow unbounded.
+    storage_queue_maxsize: int = 50
     language_workers: int | None = None
     resume_completed_within_hours: float = 24.0
 
-    # Alibaba engine: navigation retries with backoff and a polite randomized
-    # gap between navigations shared across workers (as Amazon).
+    # Whole-job auto-retry: if a job fails with a transient error (browser
+    # crash, CDP connect timeout, network blip), the orchestrator re-runs it
+    # under the same job_id automatically (platforms with incremental storage
+    # resume from checkpoint rather than restarting). Never retries a known
+    # non-retryable condition such as an explicit rate-limit cooldown, where
+    # retrying immediately would only extend the block.
+    job_auto_retry_max: int = 2
+    job_auto_retry_backoff_seconds: float = 30.0
+
+    # On shutdown, the inline executor's in-flight jobs (tracked in
+    # job_manager._INLINE_TASKS) are given up to this long to finish on their
+    # own before the process exits. A restart with no drain previously killed
+    # whatever was running outright, discarding all progress on that job.
+    shutdown_drain_seconds: float = 60.0
+
     alibaba_max_retries: int = 3
     alibaba_min_delay_seconds: float = 1.2
     alibaba_max_delay_seconds: float = 2.5
@@ -121,35 +137,29 @@ class Settings(BaseSettings):
     authorization_reference: str | None = None
 
     # ── Reporting engine ────────────────────────────────────────────────────
-    # Where generated report artifacts (pdf/xlsx) are written.
-    report_export_dir: str = str(PROJECT_ROOT / "local_data" / "reports")
-    # Reuse an existing report_summaries document when its filters, aggregation
-    # version and data snapshot signature all match the new request.
-    report_reuse_summaries: bool = True
-    # Max representative reviews attached as evidence per section sent to the LLM.
-    report_evidence_per_section: int = 6
-    # Risk-rule thresholds (configurable; the report states the calculation).
-    risk_growth_qoq_threshold: float = 20.0      # % QoQ volume growth
-    risk_negative_share_threshold: float = 55.0  # % negative share
-    risk_min_volume: int = 10                    # ignore themes below this volume
 
-    # ── LLM providers (provider-independent; none required to run) ──────────
-    # One of: "fallback" (deterministic, no network), "ollama", "gemini",
-    # "openrouter". An unconfigured/unreachable provider degrades to "fallback".
+    report_export_dir: str = str(PROJECT_ROOT / "local_data" / "reports")
+
+    report_reuse_summaries: bool = True
+    report_evidence_per_section: int = 6
+    risk_growth_qoq_threshold: float = 20.0     
+    risk_negative_share_threshold: float = 55.0  
+    risk_min_volume: int = 10                   
+
     llm_provider: str = "fallback"
     llm_timeout: int = 120
     llm_max_retries: int = 3
     llm_temperature: float = 0.2
 
     gemini_api_key: str | None = None
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.5-flash-lite"
     gemini_base_url: str = "https://generativelanguage.googleapis.com"
 
     ollama_base_url: str = "http://localhost:11434"
     ollama_model: str = "qwen2.5:7b"
 
     openrouter_api_key: str | None = None
-    openrouter_model: str = "meta-llama/llama-3.1-8b-instruct:free"
+    openrouter_model: str = "nvidia/nemotron-3.5-lightning:free"
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
 
     def profile_for(self, platform: str) -> str:

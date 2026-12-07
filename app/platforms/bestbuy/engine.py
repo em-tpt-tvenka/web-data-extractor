@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import random
-import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
@@ -10,9 +9,10 @@ from playwright.async_api import Page, async_playwright
 
 from app.core.config import settings
 from app.core.logging import get_logger
-from app.platforms import net_routing
+from app.platforms import access_challenge, net_routing
 from app.platforms.bestbuy import parsing
 from app.platforms.browser import random_user_agent
+from app.platforms.perf import RunStats
 
 _log = get_logger("bestbuy.engine")
 
@@ -24,7 +24,9 @@ _STEALTH = """
 Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
 window.chrome = { runtime: {} };
 """
-_BLOCK_RE = re.compile(r"access denied|are you a human|verify you are|captcha|unusual traffic", re.I)
+# Access-challenge detection is centralized in app.platforms.access_challenge;
+# "verify you are" (without "human") is a Best Buy-specific looser phrasing.
+_EXTRA_CAPTCHA_TEXT = ("verify you are",)
 
 _JS_LINKS = r"""
 (maxProducts) => {
@@ -32,9 +34,8 @@ _JS_LINKS = r"""
     'a[href*=".p"], a[href*="/product/"], a[href*="/site/"], a[href*="skuId="]'
   ));
   const seen = new Set(); const out = [];
-  // Mirrors app/platforms/bestbuy/parsing.py's product_id_from_url: legacy
-  // numeric SKUs before ".p", current alphanumeric SKUs as the last
-  // /product/.../ segment, or a skuId= query param, in that order.
+  // Mirrors parsing.product_id_from_url: legacy numeric SKUs, current
+  // alphanumeric /product/.../ SKUs, or a skuId= query param, in that order.
   const extractSku = (href) => {
     let m = href.match(/(\d{5,})\.p(?:[/?#]|$)/);
     if (m) return m[1];
@@ -65,14 +66,10 @@ _JS_DOM = r"""
   const brandEl = document.querySelector('a[href*="/site/brands/"], [class*="brand"] a');
   const descEl = document.querySelector('[class*="product-description"], [data-testid*="description"], #product-description');
   const availEl = document.querySelector('[class*="fulfillment-add-to-cart-button"] button, [data-button-state]');
-  // bbystatic.com's image server (Scene7-style) encodes the requested size as
-  // ";maxHeight=N;maxWidth=N" path segments BEFORE any "?" query string, so
-  // splitting on "?" alone (the previous approach) does not normalize size
-  // variants: the same image (identified by its UUID filename) was observed
-  // live appearing at several different maxWidth values on one page and
-  // being kept as separate "duplicate" images. Dedupe by the URL with the
-  // size segment and query string stripped, keeping whichever observed
-  // variant has the larger maxWidth (never inventing an un-observed size).
+  // bbystatic.com encodes image size as ";maxHeight=N;maxWidth=N" before the
+  // "?" query string, so the same image can appear at several sizes on one
+  // page. Dedupe on the URL with size+query stripped, keeping the largest
+  // observed maxWidth.
   const seenImg = new Map();
   document.querySelectorAll('img[src*="bbystatic.com"], img[src*="bestbuy.com"]').forEach(img => {
     let src = img.src || img.currentSrc || img.getAttribute('data-src');
@@ -90,13 +87,10 @@ _JS_DOM = r"""
   document.querySelectorAll('video source, video').forEach(v => {
     const s = v.src || v.currentSrc; if (s && s.startsWith('http') && !videos.includes(s)) videos.push(s);
   });
-  // Rating fallback: Best Buy's shared rating-widget component (used both on
-  // product tiles and, confirmed by the same "c-ratings-reviews"/"c-reviews"
-  // class names and ReviewStatsContextualized component on the product
-  // detail page's own review-summary block) renders a visually-hidden string
-  // "Rating 4.7 out of 5 stars with 35 reviews" (or "Not Yet Reviewed (0
-  // reviews)" when there are none) - the single most reliable source since
-  // it is plain text rather than a computed star-width style.
+  // Rating fallback: Best Buy's rating widget renders a visually-hidden
+  // string like "Rating 4.7 out of 5 stars with 35 reviews" (or "Not Yet
+  // Reviewed"), which is plain text and more reliable than a computed
+  // star-width style.
   let ratingValue = null, reviewCount = null;
   const hiddenRating = Array.from(document.querySelectorAll('.visually-hidden, [class*="visually-hidden"]'))
     .map(e => clean(e.innerText)).find(t => /rating[^.]*out of 5 stars/i.test(t) || /not yet reviewed/i.test(t));
@@ -183,22 +177,18 @@ _JS_REVIEWS = r"""
 }
 """
 
-# Count of review-ish nodes currently rendered in the DOM, used by
-# _load_all_reviews to tell whether a "Show More Reviews" click actually
-# added anything (same node selector as _JS_REVIEWS).
+# Count of review-ish nodes currently rendered, so _load_all_reviews can tell
+# whether a "Show More Reviews" click actually added anything.
 _JS_REVIEW_COUNT = r"""
 () => document.querySelectorAll(
   'li.review-item, [class*="review-item"], .ugc-review, [data-testid*="review"] li, [itemprop="review"]'
 ).length
 """
 
-# Best Buy's product page reviews are lazy-loaded: only the first batch is
-# embedded in JSON-LD at page load, with the rest revealed by a "Show More
-# Reviews"-style control (no separate review URL/tab was found; a proxy
-# outage on product pages prevented inspecting the backing network request,
-# so this clicks the visible control rather than assuming an unverified
-# internal API shape). Scoped to a review-ish ancestor so it doesn't fire on
-# an unrelated "Show more" control elsewhere on the page (e.g. specs).
+# Reviews are lazy-loaded: only the first batch ships in JSON-LD, the rest
+# behind a "Show More Reviews" control (no separate review URL/tab exists).
+# Scoped to a review-ish ancestor so it doesn't fire on an unrelated
+# "Show more" control elsewhere on the page (e.g. specs).
 _JS_CLICK_SHOW_MORE_REVIEWS = r"""
 () => {
   const re = /show more review|load more review|see more review|more reviews|show more|load more/i;
@@ -236,12 +226,49 @@ class EngineConfig:
     chrome_profile_dir: str | None = None
     nav_timeout_ms: int = 60_000
     debug_dir: str | None = None
+    # Concurrent products (new tab per product, same browser context).
+    # Defaults to sequential; not yet validated for anti-bot impact at >1.
+    product_concurrency: int = 1
 
 
 class BestBuyEngine:
     def __init__(self, cfg: EngineConfig) -> None:
         self.cfg = cfg
         self.pages_processed = 0
+        self.requests_sent = 0
+        self.stats = RunStats()
+        self.hooks = None  # optional incremental-storage/resume hooks, see app.storage.incremental
+        self.emit_filter = None  # adapter post-filter: products it would drop are not stored
+
+    async def _already_completed(self, product_id: str) -> bool:
+        """Resume: a product an earlier run finished (recently) is not
+        scraped again. Best Buy's product id is reliably derivable from the
+        URL alone (parsing.product_id_from_url, the same precedence the
+        final model itself uses), so this is checked before any navigation,
+        not a post-scrape guess."""
+        if self.hooks is None or not product_id:
+            return False
+        try:
+            done = await self.hooks.product_completed("bestbuy", product_id)
+        except Exception as exc:
+            _log.warning("event=resume_check_failed product_id=%s error=%s", product_id, exc)
+            return False
+        if done:
+            self.stats.product(product_id).finish("skipped_completed")
+            _log.info("event=product_skipped_completed product_id=%s", product_id)
+        return bool(done)
+
+    async def _emit(self, model: dict) -> None:
+        """Hand a finished product to incremental storage; never fails the run."""
+        if self.hooks is None:
+            return
+        try:
+            if self.emit_filter is not None and not self.emit_filter(model):
+                return
+            await self.hooks.product_scraped("bestbuy", model)
+        except Exception as exc:
+            _log.warning("event=incremental_store_failed product_id=%s error=%s",
+                         model.get("product_id"), exc)
 
     async def run(self) -> list[dict]:
         cfg = self.cfg
@@ -272,24 +299,42 @@ class BestBuyEngine:
                 await self._prime_region(ctx)
                 urls = await self._search(ctx)
                 _log.info("event=discovery_done urls=%d", len(urls))
-                for url in urls:
-                    if cfg.max_products > 0 and len(models) >= cfg.max_products:
-                        break
-                    page = await ctx.new_page()
-                    try:
-                        model = await self._scrape_product(page, url)
-                        if model and model.get("product_name"):
-                            models.append(model)
-                            _log.info("event=product_done id=%s reviews=%d",
-                                      model.get("product_id"), len(model.get("reviews", [])))
-                    except Exception as exc:
-                        _log.error("event=product_failed url=%s error=%s", url[:90], exc)
-                    finally:
+                target = urls[:cfg.max_products] if cfg.max_products > 0 else urls
+                sem = asyncio.Semaphore(max(1, cfg.product_concurrency))
+
+                async def _scrape_one(url: str) -> dict | None:
+                    pid = parsing.product_id_from_url(url)
+                    if await self._already_completed(pid):
+                        return None
+                    ps = self.stats.product(pid or url[:60])
+                    requests_before = self.requests_sent
+                    async with sem:
+                        page = await ctx.new_page()
                         try:
-                            await page.close()
-                        except Exception:
-                            pass
-                    await asyncio.sleep(random.uniform(1.0, 2.0))
+                            model = await self._scrape_product(page, url)
+                            if model and model.get("product_name"):
+                                ps.reviews_extracted = len(model.get("reviews", []))
+                                ps.requests = self.requests_sent - requests_before
+                                ps.finish("done")
+                                model["scrape_stats"] = ps.as_dict()
+                                _log.info("event=product_done id=%s reviews=%d",
+                                          model.get("product_id"), len(model.get("reviews", [])))
+                                await self._emit(model)
+                                return model
+                            ps.finish("failed")
+                        except Exception as exc:
+                            ps.finish("failed")
+                            _log.error("event=product_failed url=%s error=%s", url[:90], exc)
+                        finally:
+                            try:
+                                await page.close()
+                            except Exception:
+                                pass
+                            await asyncio.sleep(random.uniform(1.0, 2.0))
+                        return None
+
+                results = await asyncio.gather(*(_scrape_one(u) for u in target))
+                models.extend(m for m in results if m is not None)
             finally:
                 try:
                     await ctx.close()
@@ -302,7 +347,11 @@ class BestBuyEngine:
                         pass
                 _log.info("event=browser_closed")
 
-        _log.info("event=engine_done products=%d", len(models))
+        run = self.stats.summary(self.requests_sent)
+        _log.info("event=engine_done products=%d requests=%d reviews_scraped=%d seconds=%s "
+                  "reviews_per_minute=%s avg_seconds_per_product=%s",
+                  len(models), self.requests_sent, run["reviews_scraped"], run["execution_seconds"],
+                  run["reviews_per_minute"], run["avg_seconds_per_product"])
         return models
 
     async def _search(self, ctx) -> list[str]:
@@ -351,8 +400,10 @@ class BestBuyEngine:
         for attempt in range(1, attempts + 1):
             try:
                 await page.goto(url, wait_until="domcontentloaded", timeout=goto_timeout)
+                self.requests_sent += 1
                 if await self._ensure_us_region(page):
                     await page.goto(url, wait_until="domcontentloaded", timeout=goto_timeout)
+                    self.requests_sent += 1
                 await page.wait_for_timeout(2500 + attempt * 1000)
                 try:
                     # Wait specifically for real product-tile links (current
@@ -377,7 +428,7 @@ class BestBuyEngine:
                 _log.warning("event=search_page_failed attempt=%d/%d error=%s", attempt, attempts, exc)
                 await asyncio.sleep(random.uniform(1.5, 2.5))
                 continue
-            if _BLOCK_RE.search(await self._text(page)):
+            if access_challenge.classify_text(await self._text(page), extra_captcha=_EXTRA_CAPTCHA_TEXT).blocked:
                 return [], True
             links = await self._eval(page, _JS_LINKS, [], cfg.max_products * 3 if cfg.max_products else 60) or []
             if links:
@@ -429,7 +480,7 @@ class BestBuyEngine:
             return None
         if await self._ensure_us_region(page):
             await self._goto_retry(page, url)
-        if _BLOCK_RE.search(await self._text(page)):
+        if access_challenge.classify_text(await self._text(page), extra_captcha=_EXTRA_CAPTCHA_TEXT).blocked:
             if not await self._wait_manual_solve(page):
                 _log.warning("event=product_blocked url=%s", url[:90])
                 return None
@@ -486,18 +537,17 @@ class BestBuyEngine:
             _log.info("event=reviews_collected ld=%d dom=%d merged=%d show_more_clicks=%d",
                       len(ld_reviews), len(dom_reviews), len(reviews), show_more_clicks)
 
-        # Commercial-surface extras (item 3): manufacturer/warranty come from
-        # the already-captured spec table (generic, defensive key search, see
-        # parsing.extract_manufacturer/extract_warranty); delivery/trade-in
-        # are read from the page's own visible text since no fixed CSS
-        # selector for them could be live-confirmed this pass (proxy blocked
-        # all product-page navigation - see report). All four are None/empty
-        # when not actually present, never fabricated.
+        # Manufacturer/warranty come from the spec table already captured
+        # above; delivery/trade-in are parsed from the page's own visible
+        # text since there's no reliable fixed selector for them. All four
+        # stay None/empty when not actually present, never guessed.
         page_text = await self._text(page)
         manufacturer = parsing.extract_manufacturer(specs, info["brand"])
         warranty = parsing.extract_warranty(specs, page_text)
         delivery = parsing.extract_delivery(page_text)
         trade_in = parsing.extract_trade_in(page_text)
+        if not info["seller_name"]:
+            info.update(parsing.extract_seller(page_text))
 
         pid = parsing.product_id_from_url(url) or info.get("sku")
         return {
@@ -521,6 +571,7 @@ class BestBuyEngine:
                       "original_price": info["original_price"]},
             "ratings": {"average_rating": info["average_rating"], "total_reviews": info["total_reviews"]},
             "reviews": reviews,
+            "seller": {"name": info["seller_name"], "seller_id": info["seller_id"], "url": info["seller_url"]},
         }
 
     async def _prime_region(self, ctx) -> None:
@@ -529,6 +580,7 @@ class BestBuyEngine:
         try:
             await page.goto("https://www.bestbuy.com/", wait_until="domcontentloaded",
                             timeout=min(cfg.nav_timeout_ms, 30_000))
+            self.requests_sent += 1
             await page.wait_for_timeout(2500)
             await self._ensure_us_region(page)
         except Exception as exc:
@@ -634,6 +686,7 @@ class BestBuyEngine:
         for i in range(1, attempts + 1):
             try:
                 await page.goto(url, wait_until="domcontentloaded", timeout=self.cfg.nav_timeout_ms)
+                self.requests_sent += 1
                 return True
             except Exception as exc:
                 _log.warning("event=goto_retry attempt=%d/%d url=%s error=%s", i, attempts, url[:70], exc)
@@ -650,7 +703,7 @@ class BestBuyEngine:
             await page.wait_for_timeout(5000)
             waited += 5
             try:
-                if not _BLOCK_RE.search(await self._text(page)):
+                if not access_challenge.classify_text(await self._text(page), extra_captcha=_EXTRA_CAPTCHA_TEXT).blocked:
                     _log.info("event=captcha_cleared waited=%ds", waited)
                     return True
             except Exception:

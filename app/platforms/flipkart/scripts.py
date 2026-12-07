@@ -51,10 +51,9 @@ JS_PRICES = r"""
     return false;
   };
   // The "Digital plans with this product" upsell widget (Google One etc.)
-  // shows its OWN subscription price (e.g. "₹177"/quarter) which can outrank
-  // the real buy-box price under the bare-number/font-size heuristic below -
-  // confirmed live (selling_price came back as "177", the Google One price,
-  // not the phone's). Exclude anything at or below that widget's position.
+  // shows its own subscription price, which can outrank the real buy-box
+  // price under the bare-number/font-size heuristic below. Exclude anything
+  // at or below that widget's position.
   let cutoffY = 1800;
   for (const e of document.querySelectorAll('div,span,h2,h3,p')) {
     if (e.children.length === 0 && /^Digital plans with this product$/i.test(e.textContent.trim())) {
@@ -62,25 +61,11 @@ JS_PRICES = r"""
       break;
     }
   }
-  // Font-size alone is NOT a reliable way to scope the scan to the real
-  // buy-box: confirmed live on a Samsung Galaxy S26 5G listing that a
-  // sponsored "AD" carousel card (a completely different phone, e.g. "Google
-  // Pixel 11 ... 89,999" / "Mivi One 5G ... 21,999") can render inline
-  // (not always inside a cross-origin iframe) above the real buy-box, and a
-  // same-product variant swatch (e.g. the "512 GB" option while viewing the
-  // "256 GB" page) always shows ITS OWN price too - both are large/prominent
-  // enough to beat the real price under a pure font-size heuristic in some
-  // loads. What reliably distinguishes them: every one of these
-  // (sponsored-ad cards, other-variant swatches, "Similar Products"/
-  // recommendation carousel cards) is a link - `a[href]` - to a DIFFERENT
-  // Flipkart product listing, identified by its own `?pid=`; the real
-  // buy-box price text is never inside such a cross-product link (it may
-  // still sit inside a non-navigational <a> - e.g. a "Protect Promise fee"
-  // tooltip trigger - but that anchor has no `pid` of its own, or one that
-  // matches the CURRENT page's own `pid`). Confirmed live across 3 different
-  // products (a phone, a laptop, a cheap accessory): this scoping alone
-  // removes every contaminating candidate while leaving the real price(s)
-  // untouched.
+  // Font-size alone isn't reliable: a sponsored carousel card or a
+  // same-product variant swatch can render large/prominent price text too.
+  // What distinguishes them: each is a link (`a[href]`) to a DIFFERENT
+  // product, identified by its own `?pid=`; the real buy-box price is never
+  // inside such a cross-product link.
   const curPid = (new URLSearchParams(location.search)).get('pid');
   const inOtherProductLink = e => {
     const a = e.closest('a[href*="/p/itm"]');
@@ -91,12 +76,9 @@ JS_PRICES = r"""
   };
   const all = [...document.querySelectorAll('div,span,del,s,p')]
       .filter(e => top(e) < cutoffY && !inOtherProductLink(e));
-  // Among what's left (already scoped to this product's own page content),
-  // the buy-box's own price text is reliably rendered in the largest font on
-  // the page. Picking the max-font-size candidate - for both the live price
-  // and the struck-through original price - keeps the scan from latching
-  // onto whichever matching element merely happens to come first in document
-  // order.
+  // Among what's left, the buy-box's own price text is reliably rendered in
+  // the largest font on the page; picking the max-font-size candidate avoids
+  // latching onto whichever match happens to come first in document order.
   let bestSelling = 0, bestMrp = 0;
   for (const e of all.filter(e => e.children.length === 0)) {
     const t = e.textContent.trim();
@@ -105,11 +87,9 @@ JS_PRICES = r"""
     if (/^₹\s?[\d,]{3,}$/.test(t)) {
       bare = t.replace(/^₹\s?/, '');
     } else if (isStruck && /^[\d,]{3,}$/.test(t)) {
-      // The struck-through original-price text can be rendered as a bare
-      // number with the ₹ glyph in its own separate sibling node (seen on
-      // Flipkart's current buy-box markup), so it never matches the
-      // ₹-prefixed pattern above. Only accepted when genuinely struck -
-      // never for a bare number alone.
+      // The struck-through original price can render as a bare number with
+      // the ₹ glyph in a separate sibling node, so it never matches the
+      // ₹-prefixed pattern above. Only accepted when genuinely struck.
       bare = t;
     }
     if (bare === null) continue;
@@ -268,29 +248,15 @@ JS_SPECS_TABLES = r"""
 
   if (totalRows() >= 2) return specs;
 
-  // 3. Class-name-independent structural detection. Flipkart's obfuscated
-  // CSS classes churn across deployments/A-B templates (confirmed live, Nov
-  // 2026: paths 1 and 2 above both find nothing on a real, currently-served
-  // product page that nonetheless has full specs on-screen), so this path
-  // never matches on a class name. It instead recognizes a section purely
-  // by (a) a known, extensible section-header vocabulary and (b) the
-  // structural shape of a label/value row: a container whose immediate
-  // children are each either a row directly, or a single-child wrapper
-  // around one - where a "row" is an element with 2 (or 3, the 3rd being an
-  // empty spacer) children, the first two of which are leaf elements (no
-  // children of their own) carrying short label text and value text
-  // respectively. Confirmed live on Flipkart's current template: a
-  // top-level container holds one such title+content pair per section
-  // ("General", "Display Features", "Camera Features", "Battery & Power
-  // Features", "Connectivity Features", "Dimensions", "Memory & Storage
-  // Features", "Multimedia Features", "OS & Processor Features", "Call
-  // Features", ...), and each content div's children are single-row
-  // wrappers. A legal/manufacturer-info block that Flipkart instead renders
-  // in a separate modal dialog (opened by engine._expand_sections clicking
-  // "Manufacturer Info") is NOT reachable this way - it has no adjacent
-  // content sibling to walk into - so it is deliberately left to the
-  // existing text-based extraction (JS_SPECS_TEXT), which the engine merges
-  // in alongside this result.
+  // 3. Class-name-independent structural detection. Flipkart's obfuscated CSS
+  // classes churn across deployments, so this path never matches on a class
+  // name - instead it recognizes a section by (a) a known section-header
+  // vocabulary and (b) the structural shape of a label/value row: a container
+  // whose children are each a row (or a single-child wrapper around one),
+  // where a row has 2-3 leaf children carrying label and value text. The
+  // legal/manufacturer-info block renders in a separate modal with no
+  // adjacent content sibling, so it's left to the text-based extraction
+  // (JS_SPECS_TEXT) instead, merged in by the engine alongside this result.
   const KNOWN_HEADERS = new Set([
     'general', 'dimensions', 'warranty', 'connectivity', 'display', 'camera', 'battery',
     'processor', 'multimedia', 'sound', 'other', 'performance', 'design', 'platform',
@@ -355,8 +321,8 @@ JS_SPECS_TABLES = r"""
     const siblings = [...parent.children];
     const hIdx = siblings.indexOf(h);
     if (hIdx === -1) continue;
-    // The content container is the (first) sibling right after the header
-    // within the same parent - true for every section confirmed live.
+    // The content container is the first sibling right after the header
+    // within the same parent.
     let content = null;
     for (let i = hIdx + 1; i < siblings.length; i++) {
       if (siblings[i].children.length > 0) { content = siblings[i]; break; }
@@ -427,15 +393,11 @@ JS_BREADCRUMBS = """
 JS_SIBLING_LINKS = """
 () => {
   // Generic, label-independent sibling-SKU discovery: every real anchor on
-  // THIS page that points at the same base product (/p/itm<id>) is another
-  // valid combination, whatever dimension it varies (colour, storage, RAM,
-  // ...) - confirmed live that Flipkart's newer template renders colour
-  // swatches as plain <img>-only links with no "Color" heading anywhere
-  // nearby (unlike storage/RAM, which do get a "Variant:" text label), so
-  // JS_VARIANTS' label-based search above silently missed 3 of 4 colours on
-  // a real Galaxy S26 listing. This never reads the link's own text/alt for
-  // the attribute value (never guessed) - the actual attributes are read
-  // from each SKU's own specification table once its page is visited.
+  // THIS page pointing at the same base product (/p/itm<id>) is another valid
+  // combination, whatever dimension it varies - some swatches (e.g. colour)
+  // carry no text label for JS_VARIANTS' label-based search to find. This
+  // never reads the link's own text/alt for the attribute value; the actual
+  // attributes are read from each SKU's own specification table once visited.
   const m = location.pathname.match(/\\/p\\/(itm[0-9a-z]+)/i);
   if (!m) return [];
   const itm = m[1];
@@ -545,19 +507,19 @@ JS_REVIEW_MEDIA = r"""
     return [...s];
   };
   // A review card is the smallest ancestor of a review photo/video whose text
-  // carries the per-review scaffolding (the Helpful action plus a rating/variant
-  // or verified-purchase marker). The top aggregate "customer photos" strip has
-  // no Helpful action, so it is naturally excluded. textContent (not innerText)
-  // is used so detection does not depend on CSS layout being applied.
+  // carries the per-review scaffolding (a Helpful action plus a rating/variant
+  // or verified-purchase marker); the aggregate "customer photos" strip has no
+  // Helpful action, so it's naturally excluded. textContent (not innerText) is
+  // used so detection doesn't depend on CSS layout being applied.
   const isCard = (node) => {
     if (!node || node.nodeType !== 1) return false;
     const t = node.textContent || '';
     if (t.length < 20 || t.length > 2500) return false;
     return /Helpful/.test(t) && (/Review for/.test(t) || /Verified Purchase/.test(t) || /•/.test(t));
   };
-  // Per-review photos are <img> (src + srcset); seed from every review photo /
-  // video element and from each card's own text markers (the Helpful action /
-  // verified-purchase line), then walk up to the card and harvest all media.
+  // Seed from every review photo/video element and from each card's own text
+  // markers (Helpful action / verified-purchase line), then walk up to the
+  // card and harvest all media.
   const seeds = [];
   document.querySelectorAll('img').forEach(i => {
     const u = i.currentSrc || i.src || i.getAttribute('data-src') || i.srcset || '';

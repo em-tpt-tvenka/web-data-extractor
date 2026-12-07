@@ -64,13 +64,9 @@ class FlipkartAdapter(PlatformAdapter):
         if search.brand:
             terms.append(search.brand)
         terms.extend(search.keywords)
-        # Keep each word once (as Amazon's search_text builder already does):
-        # a request with the product name repeated across several
-        # overlapping "keywords" (e.g. "Galaxy S26", "Samsung S26 5G", "Galaxy
-        # S26 5G Smartphone") otherwise produces a long, highly repetitive
-        # query that confused Flipkart's own search relevance - confirmed
-        # live it can surface mostly accessories/wrong-brand results instead
-        # of the real product, where the deduped product name alone did not.
+        # Keep each word once (as Amazon's search_text builder does): overlapping
+        # "keywords" that repeat the product name produce a long, repetitive
+        # query that confuses Flipkart's search relevance.
         words, seen = [], set()
         for t in terms:
             for w in (t or "").split():
@@ -84,6 +80,7 @@ class FlipkartAdapter(PlatformAdapter):
         window_start, _window_end = resolve_window(opts.date_range)
         return EngineConfig(
             search_text=search_text,
+            search=search,
             marketplace=search.marketplace,
             sort_by=opts.sort_by.value,
             min_price=float(filters.min_price) if filters.min_price is not None else None,
@@ -101,6 +98,7 @@ class FlipkartAdapter(PlatformAdapter):
             chrome_profile_dir=settings.profile_for("flipkart"),
             nav_timeout_ms=settings.nav_timeout_ms,
             debug_dir=settings.debug_dir,
+            search_page_retries=settings.flipkart_search_page_retries,
         )
 
     def _passes_filters(self, model: dict, request: ScrapeJobRequest, options: FlipkartOptions) -> bool:

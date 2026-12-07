@@ -57,6 +57,10 @@ def _schema_columns(model_cls: type[BaseModel], prefix: str = "") -> list[str]:
 # schema column follows in schema order, so no data is dropped.
 _PRIORITY_COLUMNS: list[str] = [
     "record_type",
+    # Duplicate-marked records are still exported, never silently dropped --
+    # the content-hash dedup match has a real false-positive risk for short
+    # reviews, so this column lets a reviewer filter on it themselves.
+    "deduplication.duplicate_status",
     "source.source_type",
     "content.title",
     "entities.brands",
@@ -123,9 +127,13 @@ class LocalStorage:
         self,
         platform: str,
         run_id: str,
-        records: list[SocialMentionRecord],
+        records: list[SocialMentionRecord | dict],
         label: str | None = None,
     ) -> dict[str, str]:
+        """``records`` may be SocialMentionRecord objects or already-dumped
+        dicts (STORE-7: the orchestrator dumps .to_mongo() once and passes
+        the same dicts here, to record_repository, and to
+        collections_repository instead of each re-dumping the same record)."""
         paths: dict[str, str] = {}
         if not (settings.export_json or settings.export_excel):
             return paths
@@ -138,7 +146,7 @@ class LocalStorage:
         parts = [_safe(platform), stamp, _slug(label), _safe(run_id)]
         stem = "_".join(p for p in parts if p)
 
-        dicts = [r.to_mongo() for r in records]
+        dicts = [r.to_mongo() if isinstance(r, SocialMentionRecord) else r for r in records]
 
         if settings.export_json:
             # A single JSON file per job: the full normalized records (the
