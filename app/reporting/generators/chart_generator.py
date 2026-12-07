@@ -55,9 +55,10 @@ class ChartGenerator:
                 colors.append(SENTIMENT_COLORS.get(key, PALETTE["neutral"]))
         if not sizes:
             return None
-        fig, ax = self._plt.subplots(figsize=(4.2, 3.2))
-        ax.pie(sizes, labels=labels, colors=colors, startangle=90,
-               wedgeprops=dict(width=0.42), textprops={"fontsize": 8})
+        fig, ax = self._plt.subplots(figsize=(5.4, 3.2))
+        wedges, _ = ax.pie(sizes, colors=colors, startangle=90, wedgeprops=dict(width=0.42))
+        ax.legend(wedges, labels, loc="center left", bbox_to_anchor=(1.0, 0.5),
+                  fontsize=8, frameon=False)
         ax.set_title("Sentiment split", fontsize=10)
         return self._render(fig)
 
@@ -68,9 +69,10 @@ class ChartGenerator:
         labels = [f"{b['brand']} ({b['share_of_voice_pct']}%)" for b in brands]
         sizes = [b["mentions"] for b in brands]
         colors = BRAND_SERIES_COLORS[:len(brands)]
-        fig, ax = self._plt.subplots(figsize=(4.2, 3.2))
-        ax.pie(sizes, labels=labels, colors=colors, startangle=90,
-               wedgeprops=dict(width=0.42), textprops={"fontsize": 8})
+        fig, ax = self._plt.subplots(figsize=(5.6, 3.2))
+        wedges, _ = ax.pie(sizes, colors=colors, startangle=90, wedgeprops=dict(width=0.42))
+        ax.legend(wedges, labels, loc="center left", bbox_to_anchor=(1.0, 0.5),
+                  fontsize=7, frameon=False)
         ax.set_title("Share of voice", fontsize=10)
         return self._render(fig)
 

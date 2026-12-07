@@ -17,6 +17,7 @@ _log = get_logger("samsung.adapter")
 
 class SamsungAdapter(PlatformAdapter):
     name = "samsung"
+    supports_incremental = True
 
     def config_schema(self) -> PlatformConfigSchema:
         return config_schema()
@@ -25,9 +26,11 @@ class SamsungAdapter(PlatformAdapter):
         return SamsungOptions(**(raw or {}))
 
     async def scrape(
-        self, request: ScrapeJobRequest, options: SamsungOptions, run_id: str
+        self, request: ScrapeJobRequest, options: SamsungOptions, run_id: str, hooks=None
     ) -> ScrapeResult:
         engine = SamsungEngine(self._engine_config(request, options))
+        engine.hooks = hooks
+        engine.emit_filter = lambda m: self._passes_filters(m, request)
         models = await engine.run()
         kept = [m for m in models if self._passes_filters(m, request)]
         _log.info("event=scrape_done extracted=%d kept_after_filters=%d pages=%d",
@@ -71,6 +74,8 @@ class SamsungAdapter(PlatformAdapter):
             bv_api_url=settings.samsung_bv_api_url,
             bv_passkey=settings.samsung_bv_passkey,
             debug_dir=settings.debug_dir,
+            product_concurrency=settings.samsung_product_concurrency,
+            block_heavy_resources=settings.samsung_block_heavy_resources,
         )
 
     def _passes_filters(self, model: dict, request: ScrapeJobRequest) -> bool:
@@ -128,5 +133,9 @@ class SamsungAdapter(PlatformAdapter):
                 "reviews": ("Bazaarvoice reviews are fetched via the passkey + product id read "
                             "from the product page and paginated to a hard safety ceiling of 60 "
                             "pages (6000 reviews). JSON-LD review nodes are merged in."),
+                "max_pages": ("not supported on Samsung: discovery is single-page-per-tier by design "
+                              "(aisearch is one SPA call, the category listing and each sitemap are "
+                              "one fetch each) -- there is no pagination query parameter to drive with "
+                              "this value. Use max_products to bound how many results are kept."),
             },
         }

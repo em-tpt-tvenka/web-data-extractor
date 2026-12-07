@@ -239,6 +239,7 @@ def detail_fields(product_data: dict) -> dict:
     out["manufacturer"] = manufacturer_info(product_data, out["specifications"], out.get("brand"))
     out["delivery"] = delivery_info(product_data)
     out["warranty"] = warranty_info(product_data, out["specifications"])
+    out["seller"] = seller_info(product_data)
     return {k: v for k, v in out.items() if v not in (None, "", [], {})}
 
 
@@ -366,6 +367,58 @@ def manufacturer_info(product_data: dict, specs: dict, brand) -> dict | None:
 # for the field BY KEY anywhere in the product JSON (same defensive
 # pattern already used above for `wasPrice`/`listPrice`) rather than
 # assuming one fixed path.
+_SELLER_NAME_KEYS = ["sellerName", "sellerDisplayName"]
+_SELLER_ID_KEYS = ["sellerId", "catalogSellerId"]
+
+
+def seller_info(product_data: dict) -> dict:
+    """Marketplace seller for this listing, when Walmart carries one in the
+    product JSON. ``sellerName``/``sellerDisplayName``/``sellerId``/
+    ``catalogSellerId`` are confirmed real Walmart product-JSON concepts per
+    third-party scraper documentation, but -- same as delivery_info above --
+    their exact nesting under `product` could not be confirmed live this
+    pass (proxy access was down when this was built; see report), so this
+    searches for the field BY KEY anywhere in the product JSON rather than
+    assuming one fixed path. Returns {} (never a fabricated id) when none of
+    these keys are present; the caller falls back to a DOM-text "Sold and
+    shipped by ..." match, and ultimately to the platform-level retailer."""
+    out: dict = {}
+    name = first_value(*(find_first_key(product_data, [k]) for k in _SELLER_NAME_KEYS))
+    sid = first_value(*(find_first_key(product_data, [k]) for k in _SELLER_ID_KEYS))
+    if name:
+        out["seller_name"] = str(name).strip()
+    if sid:
+        out["seller_id"] = str(sid).strip()
+    return out
+
+
+_SOLD_BY_RE = re.compile(
+    r"\bsold\s*(?:and|&)?\s*shipped\s+by\s+([A-Za-z0-9][A-Za-z0-9 .,&'\-]{1,60}?)(?:[.\n]|$)", re.I,
+)
+_SOLD_BY_ONLY_RE = re.compile(
+    r"\bsold\s+by\s+([A-Za-z0-9][A-Za-z0-9 .,&'\-]{1,60}?)(?:[.\n]|$)", re.I,
+)
+
+
+def seller_from_text(page_text: str | None) -> dict:
+    """DOM-text fallback for when seller_info's JSON-key search finds
+    nothing: Walmart's "Sold and shipped by X" / "Sold & shipped by X" buy-box
+    text is a long-standing, well-documented UI pattern, more durable than
+    guessing at a JSON key's exact path. Never fabricates an id -- text-only
+    source yields a name alone."""
+    if not page_text:
+        return {}
+    m = _SOLD_BY_RE.search(page_text) or _SOLD_BY_ONLY_RE.search(page_text)
+    if not m:
+        return {}
+    name = m.group(1).strip()
+    if not name:
+        return {}
+    if name.lower() in ("walmart", "walmart.com", "walmart inc"):
+        return {"seller_name": "Walmart"}
+    return {"seller_name": name}
+
+
 def delivery_info(product_data: dict) -> dict:
     out = {}
     text = first_value(

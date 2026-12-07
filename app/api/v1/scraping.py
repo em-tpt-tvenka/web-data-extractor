@@ -2,7 +2,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Body, status
 
-from app.orchestrator.job_manager import JobManager
+from app.orchestrator.job_manager import job_manager as _manager
 from app.schemas.scraping import (
     _AMAZON_REQUEST_EXAMPLE,
     _REQUEST_EXAMPLE,
@@ -11,7 +11,6 @@ from app.schemas.scraping import (
 )
 
 router = APIRouter(prefix="/scraping", tags=["scraping"])
-_manager = JobManager()
 
 _EXAMPLES = {
     "alibaba": {

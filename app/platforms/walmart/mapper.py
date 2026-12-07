@@ -7,8 +7,8 @@ from app.core import identifiers
 from app.core.logging import get_logger
 from app.core.periods import in_window, resolve_window
 from app.platforms.categories import RECORD_TYPE_LISTING, RECORD_TYPE_MENTION
-from app.platforms.common import canonical_ids, detect_spec_conflicts, effective_prices
-from app.processing.language import detect_language
+from app.platforms.common import canonical_ids, detect_spec_conflicts, effective_prices, media_items as _media_items
+from app.processing.language import detect_language, detect_languages
 from app.schemas.record import (
     AuthorBlock,
     AvailabilityBlock,
@@ -22,7 +22,6 @@ from app.schemas.record import (
     EntitiesBlock,
     LifecycleBlock,
     LocationBlock,
-    MediaItem,
     MetricsBlock,
     MoneyAmount,
     PriceBlock,
@@ -75,12 +74,6 @@ def _provenance(run_id: str) -> ProvenanceBlock:
     )
 
 
-def _media_items(images, videos) -> list[MediaItem]:
-    items = [MediaItem(media_type="image", url=u) for u in (images or []) if u]
-    items += [MediaItem(media_type="video", url=u) for u in (videos or []) if u]
-    return items
-
-
 class _ProductContext:
     def __init__(self, model: dict):
         self.model = model
@@ -100,17 +93,39 @@ class _ProductContext:
         self.manufacturer = model.get("manufacturer")
         self.delivery = model.get("delivery", {}) or {}
         self.warranty = model.get("warranty", {}) or {}
+        self.seller = model.get("seller", {}) or {}
 
     def entities(self) -> EntitiesBlock:
         brands = [BrandEntity(brand_name=self.brand)] if self.brand else []
         canonical_product_id, variant_key = canonical_ids(
             self.brand, self.subject, self.capacity, self.color)
+        # Walmart Marketplace has real third-party sellers alongside
+        # first-party Walmart stock, so the retailer record identifies that
+        # actual seller rather than "Walmart" as one shared entity for every
+        # product. seller_id (sellerId/catalogSellerId) is preferred when the
+        # product JSON exposed one; a name-only signal (from either the JSON
+        # or the "Sold and shipped by ..." page-text fallback -- see
+        # parsing.seller_info/seller_from_text) gets a stable derived id,
+        # same approach as Flipkart's equivalent fix (which also has no
+        # numeric seller id available). Items genuinely sold by Walmart
+        # itself fall back to the platform id.
+        seller_id, seller_name = self.seller.get("seller_id"), self.seller.get("name") or self.seller.get("seller_name")
+        third_party_name = seller_name if seller_name and seller_name != "Walmart" else None
+        retailer_id = seller_id or (("wmt-" + _hash(third_party_name.strip().lower())[:16])
+                                    if third_party_name else None) or "RETAILER_WALMART"
         return EntitiesBlock(
             brands=brands,
             products=[ProductEntity(product_id=self.product_id, product_name=self.subject,
                                     model_number=self.model_number, product_url=self.product_url,
                                     canonical_product_id=canonical_product_id, variant_key=variant_key)],
-            retailer=RetailerEntity(retailer_id="RETAILER_WALMART", retailer_name="Walmart"),
+            retailer=RetailerEntity(
+                retailer_id=retailer_id,
+                retailer_name=seller_name or "Walmart",
+                marketplace="walmart.com",
+                marketplace_name="Walmart",
+                seller_id=seller_id,
+                seller_name=seller_name,
+            ),
         )
 
     def product_attributes(self) -> ProductAttributesBlock:
@@ -225,15 +240,20 @@ class _ProductContext:
         )
 
 
-def _review_record(ctx: _ProductContext, review: dict, request: ScrapeJobRequest, run_id: str) -> SocialMentionRecord:
+def _review_record(ctx: _ProductContext, review: dict, request: ScrapeJobRequest, run_id: str,
+                   language: str | None = None) -> SocialMentionRecord:
     text = (review.get("review_text") or "").strip() or None
     title = (review.get("title") or "").strip() or None
     reviewer = (review.get("reviewer_name") or "").strip() or None
     posted = review.get("posted_date")
-    language = detect_language(text or title)
     rating = review.get("rating")
     original = review.get("review_id")
-    source_item_id = str(original) if original else "gen:" + _hash("review", reviewer or "", posted or "", (text or "")[:80])
+    # STORE-2: see app/platforms/bestbuy/mapper.py's identical fix for why
+    # (full text + product_id, matching Amazon/Alibaba/Samsung's existing
+    # pattern) and app/tools/migrate_review_ids.py for reconciling ids the
+    # old (weaker) formula already produced in storage.
+    source_item_id = str(original) if original else "gen:" + _hash(
+        ctx.product_id, "review", reviewer or "", posted or "", text or "")
     content_hash = identifiers.content_hash(ctx.product_id, "review", text or "", reviewer or "", posted or "")
     record_id = identifiers.record_id(PLATFORM)
 
@@ -315,9 +335,10 @@ def _listing_record(ctx: _ProductContext, request: ScrapeJobRequest, run_id: str
 
 def build_records(model: dict, request: ScrapeJobRequest, run_id: str) -> list[SocialMentionRecord]:
     ctx = _ProductContext(model)
-    records: list[SocialMentionRecord] = []
+    records: list[SocialMentionRecord] = [_listing_record(ctx, request, run_id)]
     window = resolve_window(request.scraping_options.date_range)
 
+    kept_reviews = []
     for review in model.get("reviews", []) or []:
         posted = review.get("posted_date")
         pd = None
@@ -326,13 +347,18 @@ def build_records(model: dict, request: ScrapeJobRequest, run_id: str) -> list[S
                 pd = date.fromisoformat(posted)
             except ValueError:
                 pd = None
-        if not in_window(pd, window):
-            continue
+        if in_window(pd, window):
+            kept_reviews.append(review)
+
+    # STORE-11: one batched detection over the kept set (parallel for large
+    # review counts), instead of one detect_language() call per review.
+    languages = detect_languages(
+        [(r.get("review_text") or "").strip() or (r.get("title") or "").strip() or None for r in kept_reviews]
+    )
+    for review, language in zip(kept_reviews, languages):
         try:
-            records.append(_review_record(ctx, review, request, run_id))
+            records.append(_review_record(ctx, review, request, run_id, language=language))
         except Exception as exc:
             _log.warning("event=review_map_failed product=%s error=%s", ctx.product_id, exc)
 
-    if not records:
-        records.append(_listing_record(ctx, request, run_id))
     return records
