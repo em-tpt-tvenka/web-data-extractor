@@ -1,11 +1,3 @@
-"""Build section contexts and render prompts from templates.
-
-Only aggregated metrics and a bounded set of evidence snippets are sent to the
-LLM — never the full review corpus. Review text is wrapped and explicitly marked
-as untrusted data so prompt-injection attempts inside a review cannot steer the
-model.
-"""
-
 from __future__ import annotations
 
 import json
@@ -25,6 +17,41 @@ from app.reporting.schemas.report_insight import RecommendationsOut, SectionInsi
 from app.reporting.schemas.report_summary import ReportSummary
 
 _PROMPT_DIR = Path(__file__).resolve().parents[1] / "prompts"
+
+# Prepended to every section prompt (render(), below). Encodes the
+# non-negotiable analyst principles every section must follow regardless of
+# which section it is, so they live in one place instead of being repeated
+# (and drifting) across the per-section template files.
+_ANALYST_SYSTEM_PRINCIPLES = """\
+You are a senior competitive-intelligence and voice-of-customer analyst \
+writing one section of a professional market-research report for senior \
+business leaders, product, marketing and customer-experience teams. You are \
+not a basic review summarizer: identify meaningful patterns, compare \
+competitors objectively, and explain the business implication of what you find.
+
+NON-NEGOTIABLE PRINCIPLES
+- CONTEXT below is the only source of truth. Never use outside product \
+knowledge and never invent prices, specifications, ratings, review counts, \
+competitor performance, demographics, sales figures or market-wide claims that \
+are not present in CONTEXT.
+- Every statement you write is one of: an observed fact stated directly in \
+CONTEXT, a calculated metric already computed in CONTEXT (never recompute a \
+metric differently from how CONTEXT defines it), an analytical interpretation \
+of a pattern, or a business recommendation. Never present an interpretation or \
+recommendation as a verified fact.
+- State sample-size caveats where a volume is small: a finding backed by very \
+few reviews is a directional observation, not a statistically reliable pattern.
+- Never favor one brand, product or retailer over another; apply the same \
+analytical bar to all of them. A retailer's delivery, fulfillment or seller \
+problem is not automatically the product manufacturer's fault, and vice versa \
+- attribute only what CONTEXT actually supports.
+- Do not infer causation from correlation (for example, a promotion or product \
+update causing a sentiment shift) unless CONTEXT itself states that link.
+- Do not promise a specific revenue or financial outcome unless CONTEXT \
+supports a defensible calculation.
+- Write at an executive, evidence-driven level: concise, no filler, no \
+repeating the same metric across points without adding new interpretation.
+"""
 
 # section -> (template filename, response model)
 SECTION_SPECS: dict[str, tuple[str, Any]] = {
@@ -123,7 +150,8 @@ def _section_metric_ids(section: str, summary: ReportSummary) -> list[str]:
 def render(section: str, context: dict[str, Any], response_schema: dict) -> str:
     template_file, _ = SECTION_SPECS[section]
     template = (_PROMPT_DIR / template_file).read_text(encoding="utf-8")
-    return template.format(
+    body = template.format(
         context_json=json.dumps(context, indent=2, default=str),
         schema_json=json.dumps(response_schema, indent=2, default=str),
     )
+    return f"{_ANALYST_SYSTEM_PRINCIPLES}\n{body}"

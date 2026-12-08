@@ -35,6 +35,7 @@ class IncrementalStore:
         export_dir: Path | None = None,
         batch_size: int = 500,
         resume_hours: float = 24.0,
+        queue_maxsize: int = 50,
     ) -> None:
         self.adapter, self.request, self.run_id = adapter, request, run_id
         self.db = db
@@ -47,11 +48,15 @@ class IncrementalStore:
             export_dir.mkdir(parents=True, exist_ok=True)
             self.jsonl = export_dir / f"{request.platform.value}_{run_id}.partial.jsonl"
         self.flushed: set[str] = set()  # source_item_ids already written by this run
-        self.mapped: dict[int, list[SocialMentionRecord]] = {}  # id(model) -> its records
+        # Keyed by the model's own product_id, not id(model) -- a memory
+        # address CPython can reuse once the original dict is garbage-collected.
+        self.mapped: dict[str, list[SocialMentionRecord]] = {}
         self.unique_stored: dict[str, int] = {}  # product_id -> review docs in MongoDB
         self.write_errors: list[str] = []
         self.batches_written = 0
-        self._queue: asyncio.Queue = asyncio.Queue()
+        # Bounded so a slow/down MongoDB backpressures scraping (product_scraped
+        # awaits a full queue) instead of letting memory grow without limit.
+        self._queue: asyncio.Queue = asyncio.Queue(maxsize=max(1, queue_maxsize))
         self._writer: asyncio.Task | None = None
 
     # ── lifecycle ───────────────────────────────────────────────────────
@@ -94,17 +99,21 @@ class IncrementalStore:
 
     # ── engine hook: incremental storage ────────────────────────────────
 
+    @staticmethod
+    def _model_key(model: dict) -> str:
+        return str(model.get("product_id") or (model.get("product_details") or {}).get("product_id"))
+
     async def product_scraped(self, platform: str, model: dict) -> None:
         records = await asyncio.to_thread(
             self.adapter.to_records, ScrapeResult(raw_products=[model]), self.request, self.run_id)
-        self.mapped[id(model)] = records  # reused by the orchestrator instead of mapping twice
+        self.mapped[self._model_key(model)] = records  # reused by the orchestrator instead of mapping twice
         await self._queue.put((platform, model, records))
 
     def records_for(self, models: list[dict]) -> tuple[list[SocialMentionRecord], list[dict]]:
         """Records already mapped for ``models``, and the models still to map."""
         done, todo = [], []
         for m in models:
-            recs = self.mapped.get(id(m))
+            recs = self.mapped.get(self._model_key(m))
             if recs is None:
                 todo.append(m)
             else:
@@ -130,8 +139,11 @@ class IncrementalStore:
         try:
             await self.assign_identity(records, self.request)
             normalizer.finalize(records)
-            await self.records_repo.upsert_many(records)
-            await self.collections_repo.save_scraped_data(records)
+            # Dump .to_mongo() once and reuse it for the DB writes and the
+            # crash-safe jsonl append, instead of re-dumping the same records.
+            record_dicts = [r.to_mongo() for r in records]
+            await self.records_repo.upsert_many(record_dicts)
+            await self.collections_repo.save_scraped_data(record_dicts)
         except Exception as exc:  # leave these for the end-of-run write; keep scraping
             msg = f"{exc.__class__.__name__}: {str(exc)[:200]}"
             self.write_errors.append(msg)
@@ -139,20 +151,20 @@ class IncrementalStore:
             return
         self.batches_written += 1
         for platform, model, recs in batch:
-            pid = str(model.get("product_id") or (model.get("product_details") or {}).get("product_id"))
+            pid = self._model_key(model)
             self.flushed.update(r.source.source_item_id for r in recs)
             self.unique_stored[pid] = await self.db["reviews"].count_documents(
                 {"platform": platform, "product_id": pid})
-        self._append_jsonl(records)
+        self._append_jsonl(record_dicts)
         _log.info("event=incremental_flush products=%d reviews=%d batch=%d",
                   len(batch), sum(len(r.reviews or []) for r in records), self.batches_written)
 
-    def _append_jsonl(self, records: list[SocialMentionRecord]) -> None:
+    def _append_jsonl(self, record_dicts: list[dict]) -> None:
         if self.jsonl is None:
             return
         try:
             with self.jsonl.open("a", encoding="utf-8") as fh:
-                for r in records:
-                    fh.write(json.dumps(r.to_mongo(), ensure_ascii=False, default=str) + "\n")
+                for d in record_dicts:
+                    fh.write(json.dumps(d, ensure_ascii=False, default=str) + "\n")
         except Exception as exc:
             _log.warning("event=partial_jsonl_failed error=%s", exc)

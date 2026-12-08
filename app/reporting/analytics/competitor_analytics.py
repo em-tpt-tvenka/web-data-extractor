@@ -28,8 +28,6 @@ def competitive_insights(brands: list[BrandMetric]) -> list[CompetitiveInsight]:
                 f"({sent_lagg.net_sentiment})."),
     ))
 
-    # SoV leader vs sentiment leader divergence (the report's "attention vs
-    # conversion" angle).
     if sov_leader.brand != sent_leader.brand:
         out.append(CompetitiveInsight(
             dimension="attention_vs_conversion",

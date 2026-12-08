@@ -251,6 +251,9 @@ def _review_doc_from_record(d: dict, product_id: str) -> dict:
         "images": _media(content, "image"),
         "videos": _media(content, "video"),
         "content_hash": (d.get("deduplication") or {}).get("content_hash"),
+        # This review is its own record, so it carries a real per-record
+        # duplicate_status from the dedup pass.
+        "duplicate_status": (d.get("deduplication") or {}).get("duplicate_status"),
         "source_record_id": d.get("_id"),
         "platform_attributes": {k: v for k, v in d.items() if k not in known} or None,
     }
@@ -291,6 +294,10 @@ def _review_doc_from_embedded(d: dict, product_id: str, r: dict) -> dict:
         "images": r.get("images") or [],
         "videos": r.get("videos") or [],
         "content_hash": None,
+        # An embedded review never went through its own dedup pass (same
+        # reason content_hash above is None), so there's no real
+        # duplicate_status to report here.
+        "duplicate_status": None,
         "source_record_id": d.get("_id"),
         "platform_attributes": {k: v for k, v in r.items() if k not in _EMBEDDED_REVIEW_KEYS} or None,
     }

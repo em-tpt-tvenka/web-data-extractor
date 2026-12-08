@@ -192,15 +192,19 @@ class _ProductContext:
             sku=self.sku, model_number=self.model_number, product_url=self.product_url,
             canonical_product_id=canonical_product_id, variant_key=variant_key,
         )]
-        # Retailer is the platform (as Flipkart); the marketplace seller that
-        # owns the buy box is kept alongside it.
+        # Amazon is a marketplace: distinct third-party sellers each fulfil
+        # their own listings, so the retailer record identifies that actual
+        # seller (by Amazon's own seller id) rather than "Amazon" as a single
+        # shared entity for every product. Items genuinely sold by Amazon
+        # itself (no seller id on the page) fall back to the platform id.
+        seller_id, seller_name = self.seller.get("seller_id"), self.seller.get("name")
         retailer = RetailerEntity(
-            retailer_id=RETAILER_ID,
-            retailer_name="Amazon",
+            retailer_id=seller_id or RETAILER_ID,
+            retailer_name=seller_name or "Amazon",
             marketplace=self.marketplace,
             marketplace_name=self.marketplace_name,
-            seller_id=self.seller.get("seller_id"),
-            seller_name=self.seller.get("name"),
+            seller_id=seller_id,
+            seller_name=seller_name,
             seller_rating=self.seller.get("rating"),
             ships_from=self.seller.get("ships_from"),
             fulfilled_by_amazon=self.seller.get("fulfilled_by_amazon"),
@@ -274,13 +278,8 @@ class _ProductContext:
         promo_type = self.promotion.get("promotion_type") or (
             "discount" if (disc_amt or disc_pct) else ("bank_offer" if has_bank else None))
 
-        # Price range: use the REAL selling prices of every known variant
-        # (never MRP mixed with a selling price - same bug class confirmed on
-        # Flipkart: falling back to the single-known-price logic here mixed
-        # this product's OWN mrp (39499, the 128GB Dark Blue variant's MRP)
-        # into what should be a range of purchasable prices across variants,
-        # e.g. reporting 29298-39499 live when the 4 known variants' real
-        # selling prices actually span 27199-36047).
+        # Price range: use the real selling price of every known variant, never
+        # MRP mixed with a selling price (same bug class as Flipkart's).
         variant_prices = [
             v for vd in (self.model.get("variant_details") or [])
             if (v := ((vd.get("commercial") or {}).get("price") or {}).get("selling_price")) is not None

@@ -17,10 +17,7 @@ class OllamaProvider(BaseLLMProvider):
         self.model = settings.ollama_model
 
     async def available(self) -> bool:
-        # Ollama's /api/tags is GET-only (confirmed live: POST -> HTTP 405,
-        # which the old implementation here treated as "unavailable" even
-        # with a healthy, running Ollama server - this check never once
-        # passed in practice).
+        # /api/tags is GET-only; a POST here reports 405 even when Ollama is healthy.
         try:
             httpx = _httpx()
             async with httpx.AsyncClient(timeout=5) as client:
@@ -47,12 +44,8 @@ class OllamaProvider(BaseLLMProvider):
         )
         text = data.get("response")
         if not text:
-            # Ollama answers a bad request (e.g. a model that isn't pulled)
-            # with HTTP 200 and an {"error": "..."} body, not an HTTP error
-            # status - surfacing that real reason instead of a generic
-            # message saves a debugging detour (confirmed live: a
-            # not-pulled model otherwise only ever showed up as "ollama
-            # returned no 'response' field").
+            # Ollama reports a bad request (e.g. a model that isn't pulled) as HTTP 200
+            # with an {"error": ...} body, not an HTTP error status.
             reason = data.get("error") or "ollama returned no 'response' field"
             raise LLMError(reason)
         return extract_json(text)

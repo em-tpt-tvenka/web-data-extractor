@@ -53,7 +53,7 @@ class ArtifactStatus(str, Enum):
     failed = "failed"
 
 
-# Canonical report sections. Each maps to a prompt, an Excel sheet and PDF flow.
+# Each section maps to a prompt, an Excel sheet and a PDF flow.
 SECTION_EXECUTIVE_SUMMARY = "executive_summary"
 SECTION_SCORECARD = "kpi_scorecard"
 SECTION_BRAND_COMPARISON = "brand_comparison"
@@ -88,14 +88,14 @@ UNSUPPORTED_SECTIONS: dict[str, str] = {
 
 # Design-system palette from the reference report's appendix (page 27).
 PALETTE = {
-    "coral": "#FC6A52",   # negative sentiment
+    "coral": "#FC6A52",
     "orange": "#F48C39",
-    "yellow": "#FBBA2D",  # motif only
+    "yellow": "#FBBA2D",  # motif only, not used for sentiment
     "green": "#7CBE3D",
-    "blue": "#55ABD6",    # positive sentiment
+    "blue": "#55ABD6",
     "purple": "#A854E1",
-    "ink": "#1F2430",     # text
-    "neutral": "#B8BEC9",  # neutral sentiment
+    "ink": "#1F2430",
+    "neutral": "#B8BEC9",
     "white": "#FFFFFF",
 }
 

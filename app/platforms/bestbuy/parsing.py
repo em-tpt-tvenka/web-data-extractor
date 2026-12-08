@@ -47,11 +47,9 @@ def product_id_from_url(url: str) -> str | None:
     m = re.search(r"skuId=([A-Za-z0-9]{5,12})", url, re.I)
     if m:
         return m.group(1).upper()
-    # Last-resort fallback: a bare run of 5+ digits, but only as a whole token
-    # (word-boundary on both sides). Without the boundary this also matches
-    # digits embedded in non-product category/campaign ids such as
-    # "abcat0010000.c" or "pcmcat1774297472214.c" (nav/trade-in/deal pages),
-    # which would otherwise be misidentified as product SKUs.
+    # Last-resort fallback: a bare run of 5+ digits as a whole token (word
+    # boundary both sides), so digits embedded in category/campaign ids like
+    # "abcat0010000.c" aren't misread as a product SKU.
     m = re.search(r"\b(\d{5,})\b", path)
     return m.group(1) if m else None
 
@@ -64,14 +62,9 @@ def _safe_url(obj):
     return None
 
 
-# bbystatic.com's (Scene7-style) image server encodes the requested render
-# size as ";maxHeight=N;maxWidth=N" path segments, before any "?" query
-# string. Confirmed live on bestbuy.com search-result tiles: the SAME image
-# (same UUID filename) appears several times on one page at different sizes,
-# e.g. ".../<uuid>.jpg;maxHeight=100;maxWidth=150" (thumbnail) and
-# ".../<uuid>.jpg;maxHeight=427;maxWidth=640?format=webp" (gallery size).
-# Stripping only the "?" query (the previous approach) does not normalize
-# these, so the same image was kept twice under different size variants.
+# bbystatic.com encodes the requested image size as ";maxHeight=N;maxWidth=N"
+# before the "?" query string, so the same image (by UUID filename) can
+# appear several times on one page at different sizes.
 _IMG_VARIANT_RE = re.compile(r";maxHeight=\d+;maxWidth=(\d+)", re.I)
 
 
@@ -124,6 +117,7 @@ def product_from_blocks(blocks: list) -> dict:
         "model_number": None, "price_amount": None, "original_price": None,
         "availability": None, "images": [], "videos": [],
         "average_rating": None, "total_reviews": None, "stock_quantity": None,
+        "seller_name": None, "seller_id": None, "seller_url": None,
     }
     seen_vid = set()
 
@@ -164,11 +158,9 @@ def product_from_blocks(blocks: list) -> dict:
                     out["availability"] = "in_stock"
                 elif "outofstock" in avail:
                     out["availability"] = "out_of_stock"
-                # schema.org Offer.inventoryLevel (a QuantitativeValue) is the
-                # documented place an exact stock count would appear in
-                # JSON-LD; Best Buy typically omits it (binary in/out of
-                # stock only), so this is populated only when actually
-                # present, never fabricated.
+                # schema.org Offer.inventoryLevel is where an exact stock
+                # count would appear; Best Buy usually omits it (binary
+                # in/out of stock only), so this is set only when present.
                 if out["stock_quantity"] is None:
                     inv = off.get("inventoryLevel")
                     qty = inv.get("value") if isinstance(inv, dict) else inv
@@ -177,6 +169,19 @@ def product_from_blocks(blocks: list) -> dict:
                             out["stock_quantity"] = int(qty)
                         except (ValueError, TypeError):
                             pass
+                # schema.org Offer.seller: Best Buy itself is the seller on
+                # most first-party listings ("Best Buy"), while third-party
+                # marketplace listings carry the actual seller's name/id here.
+                if out["seller_name"] is None:
+                    seller = off.get("seller")
+                    if isinstance(seller, dict):
+                        out["seller_name"] = clean_text(seller.get("name")) if seller.get("name") else None
+                        sid = seller.get("@id") or seller.get("identifier") or seller.get("sellerId")
+                        out["seller_id"] = str(sid) if sid else None
+                        url = seller.get("url")
+                        out["seller_url"] = url if isinstance(url, str) else None
+                    elif isinstance(seller, str):
+                        out["seller_name"] = clean_text(seller)
         agg = obj.get("aggregateRating")
         if isinstance(agg, dict):
             if out["average_rating"] is None and agg.get("ratingValue") is not None:
@@ -332,14 +337,8 @@ def _spec_get(specs: dict, *names: str):
     return None
 
 
-# Best Buy's spec table (already captured generically into `specifications`
-# by _JS_SPECS) is confirmed, by the prior audit, to carry manufacturer
-# details on at least some product types; the exact row label could not be
-# re-confirmed in this pass because product-page navigation was blocked by
-# the US proxy throughout (see the accompanying report), so this searches
-# several plausible row labels rather than assuming one fixed name - the
-# same defensive, no-fabrication pattern already used for this field on
-# Walmart/Amazon in this codebase.
+# Spec-table row names for manufacturer vary by product type, so this checks
+# several plausible labels rather than assuming one fixed name.
 def extract_manufacturer(specs: dict, brand: str | None = None) -> dict | None:
     name = _spec_get(specs, "Manufacturer", "Manufacturer Name", "Manufactured By", "Brand Name")
     country = _spec_get(specs, "Country of Origin", "Country Of Origin", "Made In")
@@ -400,6 +399,31 @@ def extract_delivery(page_text: str | None) -> dict:
     if date_m:
         out.setdefault("delivery_text", date_m.group(0).strip())
         out["estimated_delivery_date"] = date_m.group(1).strip()
+    return out
+
+
+def extract_seller(page_text: str | None) -> dict:
+    """Fallback seller/"sold and shipped by" text visible near the buy box,
+    read from the page's own text rather than a fixed CSS selector (not
+    independently re-confirmed live this pass; see report) -- used only when
+    product_from_blocks's JSON-LD Offer.seller did not resolve one. Never
+    fabricates an id: a name found here has no id, only the name itself."""
+    out: dict = {}
+    if not page_text:
+        return out
+    m = re.search(
+        r"\bsold\s*(?:and|&)?\s*shipped\s+by\s+([A-Za-z0-9][A-Za-z0-9 .,&'\-]{1,60}?)(?:[.\n]|$)",
+        page_text, re.I,
+    ) or re.search(
+        r"\bsold\s+by\s+([A-Za-z0-9][A-Za-z0-9 .,&'\-]{1,60}?)(?:[.\n]|$)",
+        page_text, re.I,
+    )
+    if m:
+        name = clean_text(m.group(1))
+        if name and name.lower() not in ("best buy", "bestbuy.com", "bestbuy"):
+            out["seller_name"] = name
+        elif name:
+            out["seller_name"] = "Best Buy"
     return out
 
 

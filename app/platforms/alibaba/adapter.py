@@ -19,6 +19,7 @@ _log = get_logger("alibaba.adapter")
 
 class AlibabaAdapter(PlatformAdapter):
     name = "alibaba"
+    supports_incremental = True
 
     def config_schema(self) -> PlatformConfigSchema:
         return config_schema()
@@ -40,11 +41,12 @@ class AlibabaAdapter(PlatformAdapter):
             raise ValueError(f"filters.currency {currency!r} must be an ISO-4217 code such as 'USD'")
 
     async def scrape(
-        self, request: ScrapeJobRequest, options: AlibabaOptions, run_id: str
+        self, request: ScrapeJobRequest, options: AlibabaOptions, run_id: str, hooks=None
     ) -> ScrapeResult:
-        # Per-run tally (the adapter is a shared singleton: never keep run state on self).
+        # Per-run tally -- the adapter is a shared singleton, so run state can't live on self.
         reject_counts: dict[str, int] = {}
         engine = AlibabaEngine(self._engine_config(request, options, reject_counts))
+        engine.hooks = hooks
         models = await engine.run()
         kept = [m for m in models if self._passes_filters(m, request, options)]
         _log.info("event=scrape_done extracted=%d kept_after_filters=%d pages=%d failures=%d",
@@ -199,9 +201,8 @@ class AlibabaAdapter(PlatformAdapter):
             nav_timeout_ms=settings.nav_timeout_ms,
             captcha_wait_seconds=settings.captcha_wait_seconds,
             debug_dir=settings.debug_dir,
-            # Filter during the crawl so max_products counts only products that
-            # will actually be kept and persisted (Alibaba ignores the URL
-            # refinements, so the first cards are often all off-filter).
+            # Filter during the crawl so max_products counts only kept products --
+            # Alibaba ignores URL refinements, so raw search cards are often off-filter.
             accept=self._accept_logged(request, options, reject_counts),
         )
 
@@ -296,10 +297,13 @@ class AlibabaAdapter(PlatformAdapter):
             if moq_value is not None and moq_value > options.max_order_quantity:
                 return "moq_above_max"
 
-        product_name = model.get("product_name")
+        # Alibaba nests the title under product_details, unlike other platforms'
+        # flat product_name -- read the nested field, or model matching silently
+        # breaks for any search containing a digit (e.g. "iPhone 15").
+        product_name = (model.get("product_details") or {}).get("product_name")
         if not matches_requested_model(product_name, request.search):
-            return "different_model"  # a different model than the one requested
+            return "different_model"
         if is_accessory_listing(product_name, request.search):
-            return "accessory_listing"  # case/charger/screen-guard listing, not the product itself
+            return "accessory_listing"
 
         return None

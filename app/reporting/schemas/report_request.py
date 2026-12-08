@@ -52,3 +52,10 @@ class ReportRequest(SummaryFiltersIn):
     )
     # Overrides settings.llm_provider for this report only.
     llm_provider: str | None = None
+
+    model_config = {
+        # Every field above is optional: {} alone scans all stored data and
+        # generates a full report. Swagger's default example otherwise fills
+        # every field with a placeholder, which looks like they're required.
+        "json_schema_extra": {"examples": [{}]}
+    }

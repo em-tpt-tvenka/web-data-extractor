@@ -33,7 +33,6 @@ def _table(ws, headers: list[str], rows: list[list[Any]], start_row: int = 1) ->
             cell = ws.cell(row=r, column=c, value=val)
             if isinstance(val, str) and len(val) > 40:
                 cell.alignment = _WRAP
-    # Column widths.
     for c, h in enumerate(headers, start=1):
         width = max(len(str(h)), *(len(str(row[c - 1])) for row in rows)) if rows else len(str(h))
         ws.column_dimensions[get_column_letter(c)].width = min(max(width + 2, 10), 60)
@@ -48,7 +47,7 @@ class ExcelReportGenerator:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         wb = Workbook()
-        wb.remove(wb.active)  # drop the default sheet
+        wb.remove(wb.active)
 
         self._executive(wb, summary, insights)
         self._kpi(wb, summary)

@@ -20,7 +20,6 @@ def risk_summary(
     rule is echoed into each item's rationale. QoQ growth is only computed when
     two quarters of data exist; otherwise it stays ``None`` and cannot escalate.
     """
-    # Determine the two most recent quarters present.
     quarters = sorted({quarter_key(r["date"]) for r in reviews if r.get("date")})
     curr_q = quarters[-1] if quarters else None
     prev_q = quarters[-2] if len(quarters) >= 2 else None
@@ -83,7 +82,6 @@ def risk_summary(
             zone=zone, rule_triggered=escalate, rationale=rationale,
         ))
 
-    # Most concerning first.
     zone_rank = {"escalate": 0, "monitor": 1, "watch": 2}
     items.sort(key=lambda i: (zone_rank[i.zone], -i.negative_share_pct, -i.volume))
 

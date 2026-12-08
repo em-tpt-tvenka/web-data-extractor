@@ -7,17 +7,18 @@ from datetime import date, datetime, timezone
 from app.core import identifiers
 from app.core.logging import get_logger
 from app.core.periods import in_window, resolve_window
-from app.platforms.categories import RECORD_TYPE_LISTING, RECORD_TYPE_MENTION
+from app.platforms.categories import RECORD_TYPE_LISTING
 from app.platforms.common import (
     best_offer_amount,
     best_variant_match,
     canonical_ids,
     detect_spec_conflicts,
     effective_prices,
+    media_items as _media_items,
     parse_offer_amount,
 )
 from app.platforms.flipkart import parsing
-from app.processing.language import detect_language
+from app.processing.language import detect_language, detect_languages
 from app.schemas.record import (
     AuthorBlock,
     AvailabilityBlock,
@@ -30,8 +31,6 @@ from app.schemas.record import (
     DeliveryBlock,
     EntitiesBlock,
     LifecycleBlock,
-    LocationBlock,
-    MediaItem,
     MetricsBlock,
     MoneyAmount,
     PaymentOptionsBlock,
@@ -179,22 +178,19 @@ class _ProductContext:
         self.offers = model.get("offers", {}) or {}
         self.policies = model.get("warranty_and_policies", {}) or {}
         self.delivery = model.get("delivery", {}) or {}
+        self.seller = model.get("seller", {}) or {}
         self.breadcrumbs = model.get("breadcrumbs") or []
 
-        # Robust extraction for model_number, color, capacity.
-        # "Model Name" (e.g. "Galaxy S26 5G") is a DIFFERENT field from "Model
-        # Number" (e.g. "SM-S942B") - Flipkart shows both as separate spec
-        # rows, so it must never be used as a model_number fallback (that
-        # conflation was a confirmed bug: a real product's "Model Name" value
-        # was coming out as its model_number). "Shade"/"Shade Name"/"Shade
-        # Number" remain as genuine model-number equivalents for cosmetics.
+        # "Model Name" (e.g. "Galaxy S26 5G") is a different field from "Model
+        # Number" (e.g. "SM-S942B") and must never be used as its fallback.
+        # "Shade"/"Shade Name"/"Shade Number" are genuine model-number
+        # equivalents for cosmetics.
         model_num = parsing.find_spec(self.flat, "Model Number", "Model No", "Model No.",
                                       "Shade Name", "Shade Number", "Shade")
         if not model_num and self.subject:
-            # Only a genuine alphanumeric code pattern (brand-prefix-dash-code,
-            # e.g. "SM-S942B") is a plausible model number guessed from the
-            # title; a bare "Galaxy S26"-style word is the model NAME, not a
-            # number, and must not be guessed as one.
+            # Only a genuine alphanumeric code (brand-prefix-dash-code, e.g.
+            # "SM-S942B") is a plausible model number guessed from the title;
+            # a bare "Galaxy S26"-style word is the model name, not a number.
             m = re.search(r"\b([A-Za-z]{1,6}-[A-Za-z0-9]{3,})\b", self.subject)
             if m:
                 model_num = m.group(1).strip()
@@ -243,9 +239,22 @@ class _ProductContext:
             sku=self.sku, model_number=self.model_number, product_url=self.product_url,
             canonical_product_id=canonical_product_id, variant_key=variant_key,
         )]
+        # Flipkart is a marketplace: distinct third-party sellers each fulfil
+        # their own listings, so the retailer record identifies the actual
+        # seller rather than "Flipkart" as one shared entity. No seller id is
+        # exposed, so a stable id is derived from the name.
+        seller_name = self.seller.get("name")
+        retailer_id = ("flp-" + _hash(seller_name.strip().lower())[:16]) if seller_name else "RETAILER_FLIPKART"
         return EntitiesBlock(
             brands=brands, products=products,
-            retailer=RetailerEntity(retailer_id="RETAILER_FLIPKART", retailer_name="Flipkart"),
+            retailer=RetailerEntity(
+                retailer_id=retailer_id,
+                retailer_name=seller_name or "Flipkart",
+                marketplace="flipkart.com",
+                marketplace_name="Flipkart",
+                seller_name=seller_name,
+                seller_rating=self.seller.get("rating"),
+            ),
         )
 
     def product_attributes(self) -> ProductAttributesBlock:
@@ -298,9 +307,7 @@ class _ProductContext:
     def _aggregate_availability(self, price: dict) -> str | None:
         """The parent record's own status when only one configuration is
         known; "partially_available" when variant_details shows a genuine
-        mix (confirmed bug: a product whose 512GB variant was in_stock still
-        reported the whole product out_of_stock, because this just copied
-        the single scraped-as-parent variant's own status)."""
+        mix, rather than copying a single variant's own status."""
         statuses = {
             s for vd in (self.model.get("variant_details") or [])
             if (s := (vd.get("availability") or {}).get("status"))
@@ -316,32 +323,23 @@ class _ProductContext:
         selling = price.get("selling_price")
         original = price.get("mrp")
         # Flipkart's own "Buy at ₹X / Lowest price for you" callout - the best
-        # price achievable after applying all available offers together. Not
-        # a separately-badged "special deal" (there's no such label on the
-        # page); kept as its own field (lowest_price_with_offers) rather than
-        # conflated with the regular selling price.
+        # price after applying all available offers together. Kept as its own
+        # field rather than conflated with the regular selling price.
         lowest_with_offers = price.get("lowest_price_with_offers")
 
         if lowest_with_offers and selling and lowest_with_offers < (selling * 0.5):
             lowest_with_offers = None
 
-        # final_selling (lowest-with-offers-or-regular) is the right BASIS for
-        # stacking further bank/coupon/exchange offers on top of (it's the
-        # best currently-advertised price before those), but it must never be
-        # reported AS the regular selling_price - that field and
-        # lowest_price_with_offers were previously both set from this same
-        # value, silently losing the real regular selling price whenever the
-        # "Buy at" callout was lower (confirmed: a product showing selling=
-        # 87999/lowest_with_offers=75999 reported selling_price=75999, the
-        # "Buy at" figure, not the regular one).
+        # final_selling is the right basis for stacking further bank/coupon/
+        # exchange offers on top of, but must never be reported AS the
+        # regular selling_price - those are two different numbers.
         final_selling = lowest_with_offers or selling
         listed = original or selling or final_selling
         if listed and final_selling and listed < final_selling:
             listed = final_selling
 
-        # The regular discount is MRP vs the REGULAR selling price, never vs
-        # the "Buy at" lowest-with-offers price (that's its own, separate
-        # discount, observable as listed_price vs lowest_price_with_offers).
+        # The regular discount is MRP vs the regular selling price, never the
+        # "Buy at" lowest-with-offers price (its own separate discount).
         disc_amt = disc_pct = None
         if original and selling and original > selling:
             disc_amt = round(original - selling, 2)
@@ -352,12 +350,8 @@ class _ProductContext:
         is_promo = bool(disc_amt or disc_pct or offers.get("bank_offers"))
         free_delivery = self.delivery.get("free_delivery")
 
-        # Price range: use the REAL selling prices of every known variant
-        # (never MRP mixed with a selling/lowest-with-offers price -
-        # confirmed bug: a product with two variants selling at 87999/99999
-        # was reporting a "range" of 75999 (one variant's "Buy at" lowest
-        # price) to 137999 (its MRP), which isn't a real range of anything
-        # purchasable).
+        # Price range: use the REAL selling prices of every known variant,
+        # never MRP mixed with a selling/lowest-with-offers price.
         variant_prices = [
             v for vd in (self.model.get("variant_details") or [])
             if (v := ((vd.get("commercial") or {}).get("price") or {}).get("selling_price")) is not None
@@ -515,74 +509,6 @@ def _provenance(run_id: str) -> ProvenanceBlock:
     )
 
 
-def _media_items(images, videos) -> list[MediaItem]:
-    items = [MediaItem(media_type="image", url=u) for u in (images or []) if u]
-    items += [MediaItem(media_type="video", url=u) for u in (videos or []) if u]
-    return items
-
-
-def _review_record(ctx: _ProductContext, review: dict, request: ScrapeJobRequest, run_id: str) -> SocialMentionRecord:
-    text = (review.get("review_text") or "").strip() or None
-    title = (review.get("title") or "").strip() or None
-    reviewer = (review.get("reviewer_name") or "").strip() or None
-    posted = review.get("posted_date")
-    location = (review.get("reviewer_location") or "").strip() or None
-    language = detect_language(text or title)
-    rating = review.get("rating")
-
-    source_item_id = "gen:" + _hash("review", reviewer or "", posted or "", (text or "")[:80])
-    content_hash = identifiers.content_hash(ctx.product_id, "review", text or "", reviewer or "", posted or "")
-    record_id = identifiers.record_id(PLATFORM)
-
-    return SocialMentionRecord(
-        _id=record_id,
-        record_type=RECORD_TYPE_MENTION,
-        tenant=_placeholder_tenant(),
-        source=SourceBlock(
-            platform=PLATFORM,
-            channel="ecommerce_review",
-            source_type="review",
-            source_item_id=source_item_id,
-            source_url=ctx.product_url,
-            parent_item_id=ctx.product_id,
-            published_at=posted,
-            collected_at=ctx.scraped_at,
-            country_code="IN",
-            marketplace=request.search.marketplace,
-        ),
-        content=ContentBlock(
-            title=title,
-            text=text,
-            language=language,
-            original_language=language,
-            content_type="review",
-        ),
-        entities=ctx.entities(),
-        taxonomy=ctx.taxonomy(request),
-        product_attributes=ctx.product_attributes(),
-        commercial=ctx.commercial(),
-        metrics=MetricsBlock(
-            rating=RatingMetric(value=rating) if rating is not None else None,
-            helpful_votes=review.get("helpful_count"),
-        ),
-        author=AuthorBlock(
-            source_author_id_hash=_hash(reviewer) if reviewer else None,
-            display_name=reviewer,
-            author_type="customer",
-            is_verified_purchase=bool(review.get("verified_purchase", False)),
-        ),
-        location=LocationBlock(
-            country_code="IN",
-            city=location,
-            location_precision="city" if location else "country",
-        ),
-        campaign=CampaignBlock(),
-        deduplication=DeduplicationBlock(content_hash=content_hash, canonical_record_id=record_id),
-        provenance=_provenance(run_id),
-        quality=QualityBlock(),
-        lifecycle=LifecycleBlock(first_seen_at=ctx.scraped_at, last_seen_at=ctx.scraped_at),
-    )
-
 
 def _listing_record(ctx: _ProductContext, request: ScrapeJobRequest, run_id: str) -> SocialMentionRecord:
     content_hash = identifiers.content_hash(ctx.product_id, ctx.subject or "")
@@ -608,6 +534,10 @@ def _listing_record(ctx: _ProductContext, request: ScrapeJobRequest, run_id: str
 
     attrs = ctx.product_attributes()
     spec_conflicts = detect_spec_conflicts(ctx.subject, attrs.specifications)
+
+    # Batched language detection over the kept set (same pattern as
+    # Amazon/Samsung/Alibaba).
+    review_languages = detect_languages([r.get("review_text") or r.get("title") for r in kept_reviews])
 
     return SocialMentionRecord(
         _id=record_id,
@@ -659,6 +589,7 @@ def _listing_record(ctx: _ProductContext, request: ScrapeJobRequest, run_id: str
                 "rating": r.get("rating"),
                 "title": r.get("title"),
                 "review_text": r.get("review_text"),
+                "language": lang,
                 "verified_purchase": r.get("verified_purchase"),
                 "posted_date": r.get("posted_date"),
                 "posted_relative": r.get("posted_relative"),
@@ -669,7 +600,7 @@ def _listing_record(ctx: _ProductContext, request: ScrapeJobRequest, run_id: str
                 "parent_product_id": ctx.product_id,
                 **_variant_mapping_fields(r.get("variant_text"), ctx.model.get("variant_details") or []),
             }
-            for r in kept_reviews
+            for r, lang in zip(kept_reviews, review_languages)
         ],
     )
 

@@ -17,6 +17,7 @@ from playwright.async_api import Page, async_playwright
 from playwright_stealth import Stealth
 
 from app.core.logging import get_logger
+from app.platforms import access_challenge, challenge_resolution
 from app.platforms.alibaba import parsing, scripts
 from app.platforms.browser import proxy_settings
 from app.platforms.browser_launch import with_chrome_fallback
@@ -41,9 +42,9 @@ class BrowserClosedError(Exception):
 
 _FATAL = (BlockedError, BrowserClosedError)
 
-# Upper bound on reviews read from a single review-API payload. Pagination
-# collects across pages; this only guards one page's parse, so it is set high to
-# avoid silently truncating large single-page review sets. Raised from 50.
+# Upper bound on reviews read from one review-API payload. Pagination collects
+# across pages; this only guards a single page's parse, so it's set high to
+# avoid truncating a large single-page review set.
 _MAX_API_REVIEWS_PER_PAGE = 500
 
 
@@ -76,8 +77,9 @@ _PAGE_KEYS = ("pageno", "pagenum", "pagenumber", "page", "currentpage",
 # the page size each page (start=0,20,40...), rather than a 1-based page number.
 _OFFSET_KEYS = ("start", "offset", "from", "startindex", "beginindex", "fromindex", "startrow")
 _PAGESIZE_KEYS = ("pagesize", "size", "limit", "rows", "num", "pagecount", "ps")
-_CAPTCHA_TEXTS = ["drag the slider", "unusual traffic from your network",
-                  "please complete the security check", "nc_iconfont-load"]
+# Alibaba-specific phrases/markers not already in the shared baseline.
+_EXTRA_CAPTCHA_TEXT = ("nc_iconfont-load",)
+_EXTRA_CAPTCHA_URL = ("/trade/search/verify",)
 _REVIEW_NEXT_SELS = (
     '[class*="review"] [class*="pagination"] [class*="next"]',
     '[class*="review-layout"] [aria-label*="Next" i]',
@@ -107,12 +109,21 @@ class EngineConfig:
     max_pages: int = 1
     max_products: int = 20
     fetch_reviews: bool = True
+    # _throttle() serializes every page.goto() through one shared lock with a
+    # randomized delay, as deliberate anti-block pacing -- so concurrency lets
+    # extraction work overlap across products, but doesn't scale navigation
+    # throughput linearly.
     review_concurrency: int = 3
     feedback_concurrency: int = 2
     verified_reviews_only: bool = False
     max_retries: int = 3
     min_delay_seconds: float = 1.2
     max_delay_seconds: float = 2.5
+    # Hard cap on the API-paginated feedback loops, so a review API returning
+    # subtly-reordered duplicate content each page (no stable id) can't loop
+    # forever and starve a feedback_concurrency slot. Reaching it is reported
+    # via stop_reason ("reached max pages"), never treated as "all collected."
+    feedback_page_cap: int = 200
 
     headless: bool = False
     browser_channel: str = "chrome"
@@ -412,14 +423,43 @@ class AlibabaEngine:
         self._last_nav = 0.0
         self.reviews_incomplete = 0  # products whose extracted reviews < the reported count
         self.rejected_by_filters = 0  # products dropped by cfg.accept during the crawl
+        # Optional orchestrator hooks (incremental storage / resume); see
+        # app.storage.incremental.
+        self.hooks = None
+        self.emit_filter = None  # adapter post-filter: products it would drop are not stored
+
+    async def _already_completed(self, product_id: str) -> bool:
+        """Resume: a product an earlier run finished (recently) is not
+        scraped again. Alibaba's search cards already carry the real
+        product_id (same as Amazon/Flipkart), so this is checked before the
+        detail/review fetch even starts -- a true skip, not a best-effort
+        guess."""
+        if self.hooks is None or not product_id:
+            return False
+        try:
+            done = await self.hooks.product_completed("alibaba", product_id)
+        except Exception as exc:
+            _log.warning("event=resume_check_failed product_id=%s error=%s", product_id, exc)
+            return False
+        if done:
+            _log.info("event=product_skipped_completed product_id=%s", product_id)
+        return bool(done)
+
+    async def _emit(self, model: dict) -> None:
+        """Hand a finished product to incremental storage; never fails the run."""
+        if self.hooks is None:
+            return
+        try:
+            if self.emit_filter is not None and not self.emit_filter(model):
+                return
+            await self.hooks.product_scraped("alibaba", model)
+        except Exception as exc:
+            pid = (model.get("product_details") or {}).get("product_id")
+            _log.warning("event=incremental_store_failed product_id=%s error=%s", pid, exc)
 
     @staticmethod
     def _detail_verification(supplier: dict, seller: dict | None) -> str | None:
-        """Verified-supplier status from the detail page. The card badge (the
-        ``.searchx-verified-icon`` "Verified" mark) corresponds to
-        ``seller.accountIsGoldPlusSupplier`` -- NOT companyHasPassAssessment,
-        which is narrower. The card-side CSS match misses it on most cards.
-        None when the detail page did not expose the flag."""
+
         gold_plus = (seller or {}).get("accountIsGoldPlusSupplier")
         if not isinstance(gold_plus, bool):
             return None
@@ -428,8 +468,7 @@ class AlibabaEngine:
         return "Gold Supplier" if supplier.get("gold_supplier") else "Standard"
 
     def _preview(self, m: dict, rv: dict) -> dict:
-        """The model as the adapter's filter will see it once ``rv`` is merged,
-        without mutating ``m`` (used for the early reject)."""
+
         sup = dict(m.get("supplier_details") or {})
         status = self._detail_verification(sup, rv.get("seller"))
         if status:
@@ -438,13 +477,10 @@ class AlibabaEngine:
                 "product_ex": rv.get("product_ex")}
 
     def _review_pages(self, cap: int | None = None):
-        """Further review pages a source may load. Always collects until the
-        source's own last page or until pages stop bringing new reviews;
-        ``cap`` (when given) is an internal safety bound on this loop only."""
+
         return itertools.count() if cap is None else range(max(0, cap))
 
     async def _throttle(self) -> None:
-        """Polite, randomized gap between navigations, shared across workers (as Amazon)."""
         async with self._nav_lock:
             loop = asyncio.get_event_loop()
             gap = random.uniform(self.cfg.min_delay_seconds, self.cfg.max_delay_seconds)
@@ -455,9 +491,7 @@ class AlibabaEngine:
 
     @staticmethod
     def _context_options() -> dict:
-        """Locale, timezone and language every context uses (fresh or persistent
-        profile), so dates, tab labels and prices render in the English the
-        parsers expect regardless of the machine's locale (as Amazon)."""
+
         return {
             "locale": "en-US",
             "timezone_id": "America/New_York",
@@ -519,8 +553,9 @@ class AlibabaEngine:
         await page.evaluate("window.scrollTo(0, 0)")
 
     async def _has_captcha(self, page) -> bool:
-        current_url = page.url
-        if "_____tmd_____" in current_url or "/trade/search/verify" in current_url:
+        if access_challenge.classify_response(
+            url=page.url, extra_captcha_url=_EXTRA_CAPTCHA_URL,
+        ).status is access_challenge.AccessStatus.CAPTCHA:
             return True
         try:
             if await page.locator("punish-component").count() > 0:
@@ -534,8 +569,10 @@ class AlibabaEngine:
         except Exception:
             pass
         try:
-            body_lower = (await page.inner_text("body")).lower()
-            if any(t in body_lower for t in _CAPTCHA_TEXTS):
+            body = await page.inner_text("body")
+            if access_challenge.classify_text(
+                body, extra_captcha=_EXTRA_CAPTCHA_TEXT,
+            ).status is access_challenge.AccessStatus.CAPTCHA:
                 return True
         except Exception:
             pass
@@ -546,27 +583,32 @@ class AlibabaEngine:
             return
         _log.warning("event=captcha_detected url=%s", page.url[:90])
         await asyncio.sleep(4)  # the slider sometimes clears on its own
-        if not await self._has_captcha(page) and "_____tmd_____" not in page.url:
+        if not await self._has_captcha(page):
+            _log.info("event=captcha_cleared")
+            return
+
+        async def _clear_check() -> bool:
+            return not await self._has_captcha(page)
+
+        detection = access_challenge.DetectionResult(
+            access_challenge.AccessStatus.CAPTCHA, reason="slider/verify challenge")
+        result = await challenge_resolution.resolve(
+            detection, attempt=1, max_retries=0, headless=self.cfg.headless,
+            wait_for_clear=_clear_check, max_wait_seconds=self.cfg.captcha_wait_seconds,
+            platform="alibaba",
+        )
+        if result.resolved:
             _log.info("event=captcha_cleared")
             return
         if self.cfg.headless:
             # Nobody can solve a slider in a headless browser; waiting would
             # only stall every remaining product for captcha_wait_seconds.
             raise BlockedError("CAPTCHA shown; run with a visible browser to solve it manually")
-        _log.warning("event=captcha_manual_required message=solve the slider in the browser window")
-        start = asyncio.get_event_loop().time()
-        while True:
-            if asyncio.get_event_loop().time() - start > self.cfg.captcha_wait_seconds:
-                raise BlockedError("CAPTCHA not solved in time")
-            if not await self._has_captcha(page) and "_____tmd_____" not in page.url:
-                break
-            await asyncio.sleep(2)
-        _log.info("event=captcha_cleared")
+        raise BlockedError("CAPTCHA not solved in time")
 
     async def _goto(self, page, url: str, *, wait_until: str = "domcontentloaded",
                     timeout_ms: int | None = None, settle_ms: int = 0) -> None:
-        """Navigate with retries and backoff (as Amazon), clearing any CAPTCHA.
-        Blocked / browser-closed errors are not retried."""
+
         last_err: Exception | None = None
         attempts = max(1, self.cfg.max_retries)
         for attempt in range(1, attempts + 1):
@@ -599,8 +641,7 @@ class AlibabaEngine:
         _log.error("event=run_aborted where=%s reason=%s", where, self.aborted)
 
     def _keep_card(self, card: dict, seen: set[str]) -> bool:
-        """Duplicate (across search pages), sponsored and excluded-keyword
-        screening on the search card, with per-reason counts (as Amazon)."""
+
         pid = product_id_from_href(card["href"])
         if pid in seen:
             self.skipped["duplicate"] += 1
@@ -616,8 +657,7 @@ class AlibabaEngine:
         return True
 
     async def _extract_page(self, page: Page, seen: set[str] | None = None) -> tuple[list[dict], int]:
-        """Product models for the kept cards, plus the number of cards found
-        before screening (0 means the page had no results)."""
+
         payload = await page.evaluate(scripts.EXTRACT_JS)
         items = payload["items"]
         seen = set() if seen is None else seen
@@ -673,13 +713,7 @@ class AlibabaEngine:
 
     async def _collect_all_feedback(self, page, cap: dict, tab_count: int,
                                     target: int = 0) -> tuple[list, int, str]:
-        """Replay the captured review API request for further pages.
-        Returns ``(items, pages_scraped, stop_reason)``.
 
-        ``target`` (``max(tab_count, product_review_summary.total_review_count)``)
-        is only a progress goal for logging, never a terminator: pagination
-        always runs until a true natural end (no next page, no pagination
-        parameter, or two consecutive pages with no new reviews)."""
         collected: dict[str, dict] = {}
         for it in _raw_review_items(cap["body"]):
             collected[_item_key(it)] = it
@@ -710,9 +744,9 @@ class AlibabaEngine:
 
         page_no = start_page
         empty_streak = 0
-        pages = 1  # the captured response is the first page
+        pages = 1
         stop = "reached max pages"
-        for _ in self._review_pages():
+        for _ in self._review_pages(cap=self.cfg.feedback_page_cap):
             page_no += 1
             new_url, new_post = _next_request(cap["url"], cap.get("post_data"), page_no)
             if new_url is None:
@@ -771,9 +805,7 @@ class AlibabaEngine:
 
     async def _paginate_review_dom(self, page, block: dict, tab_count: int,
                                    target: int = 0) -> dict:
-        """Click through review pages on the product page. Pages through fully
-        until the source's last page / no new reviews (tab_count/target is NOT
-        a terminator), capped at 40 clicks per call as an internal safety bound."""
+
         if block is None:
             return block
         target = max(target or 0, tab_count or 0)
@@ -824,10 +856,7 @@ class AlibabaEngine:
 
     @staticmethod
     def _merge_review_blocks(existing: dict | None, block: dict | None) -> dict | None:
-        """Union two review blocks of the same rtype instead of discarding the
-        smaller one: reviews (and native_items) are accumulated and de-duplicated
-        by content key, so multiple product-review tabs together yield the full
-        set rather than only the largest tab's."""
+
         if existing is None:
             return block
         if block is None:
@@ -1003,7 +1032,7 @@ class AlibabaEngine:
                                 "termination": "no_template", "pages": 0}
 
             no_new_streak = 0
-            for _ in self._review_pages():
+            for _ in self._review_pages(cap=self.cfg.feedback_page_cap):
                 pages += 1
                 try:
                     items = await page.evaluate(scripts.FEEDBACK_JS)
@@ -1100,10 +1129,7 @@ class AlibabaEngine:
                 self._feedback_inflight.pop(cid, None)
 
     async def _extract_description(self, page) -> dict | None:
-        """Supplier description and highlights (Amazon: description + feature
-        bullets). The module is lazy-rendered, so it is scrolled into view
-        first; the iframe layout is read from the frame's own document.
-        Best effort: returns None when the page has no description module."""
+
         try:
             module = page.locator('[data-module-name*="description" i]').first
             if await module.count() == 0:
@@ -1144,10 +1170,7 @@ class AlibabaEngine:
 
     async def _fetch_reviews(self, ctx, href: str,
                              precheck: Callable[[dict], bool] | None = None) -> dict:
-        """Product detail page: supplier / product data (``window.detailData``)
-        and both review sources. Fatal errors (blocked, browser closed)
-        propagate; any other error returns what was collected so far with an
-        ``error`` key, so the product is kept and the failure is reported."""
+
         page = await self._new_page(ctx)
         api_captures: list[dict] = []
 
@@ -1222,16 +1245,17 @@ class AlibabaEngine:
 
             result["product_description"] = await self._extract_description(page)
 
-            # The page's own reported product-review total is the completeness
-            # TARGET (used alongside each tab's displayed count). A review tab's
-            # "(N)" can understate the full set, so this keeps pagination going.
             prs = result.get("product_review_summary") or {}
             prod_total = parsing.to_int(prs.get("total_review_count")) or 0
 
             tabs: list[tuple[str, int, object]] = []
+            # Tabs sit near the top of the page layout in practice, so capping
+            # how many elements each selector scans keeps the generic "div"
+            # fallback from calling .inner_text() on every div on a dense page.
+            _TAB_SCAN_LIMIT = 300
             for sel in ('[role="tab"]', "li", "a", "button", "span", "div"):
                 try:
-                    for loc in await page.locator(sel).all():
+                    for loc in (await page.locator(sel).all())[:_TAB_SCAN_LIMIT]:
                         txt = (await loc.inner_text()).strip()
                         m = re.search(r"(.+?)\s*\((\d+)\)", txt)
                         if m and re.search(r"review|feedback|evaluate|store|product|supplier", m.group(1), re.I):
@@ -1264,10 +1288,6 @@ class AlibabaEngine:
                 try:
                     api_captures.clear()
                     await loc.scroll_into_view_if_needed()
-                    # The review XHR can fire well after the click and after a
-                    # short network-idle, so wait explicitly (bounded, best
-                    # effort) for a response whose URL looks like a review feed
-                    # before extracting, so feedback_cap is reliably populated.
                     try:
                         async with page.expect_response(
                             re.compile(r"feedback|review|evaluat|comment|rate", re.I),
@@ -1275,8 +1295,7 @@ class AlibabaEngine:
                             await loc.click()
                     except Exception:
                         pass
-                    # Widened settle window (from 6s) to catch late review XHRs
-                    # and let the response handler record the capture.
+
                     await self._wait_network_idle(page, timeout_ms=8_000)
                     await self._wait_review_anchors(page)
                 except Exception as e:
@@ -1292,8 +1311,6 @@ class AlibabaEngine:
                     block["tab_label"] = label
                     block["tab_count"] = cnt
                     if rtype == "product_reviews":
-                        # UNION every product-review tab (de-duped by content key)
-                        # instead of keeping only the largest and dropping the rest.
                         result[rtype] = self._merge_review_blocks(result[rtype], block)
                     else:
                         existing = result[rtype]
@@ -1365,15 +1382,19 @@ class AlibabaEngine:
                 mode, cfg.browser_channel, cfg.headless, cfg.chrome_profile_dir,
             )
             async def _do_launch():
+                nonlocal browser
                 if cfg.chrome_profile_dir:
                     Path(cfg.chrome_profile_dir).mkdir(parents=True, exist_ok=True)
                     return await pw.chromium.launch_persistent_context(
                         cfg.chrome_profile_dir, channel=cfg.browser_channel,
                         headless=cfg.headless, args=launch_args, proxy=proxy_settings(),
                         **self._context_options())
+                # Ephemeral path: keep the browser handle so it can be closed
+                # explicitly in the `finally` below.
                 browser_ = await pw.chromium.launch(
                     headless=cfg.headless, channel=cfg.browser_channel, args=launch_args,
                     proxy=proxy_settings())
+                browser = browser_
                 return await self._new_context(browser_)
 
             try:
@@ -1584,11 +1605,7 @@ class AlibabaEngine:
                   (pd.get("product_name") or "")[:60])
 
     async def _fill_quota(self, ctx, candidates: list[dict], remaining: int) -> list[dict]:
-        """Work through this page's cards in batches until ``remaining``
-        products pass ``cfg.accept`` (0 = no limit) or the page runs out, so a
-        filtered-out card is replaced by the next one instead of using up the
-        quota. Card-only products (detail page failed/skipped) are judged on
-        the card data, as the adapter would."""
+
         accept = self.cfg.accept
         kept: list[dict] = []
         queue = list(candidates)
@@ -1600,10 +1617,17 @@ class AlibabaEngine:
             if self.cfg.fetch_reviews:
                 await self._fetch_reviews_for(ctx, batch)
             for m in batch:
+                if m.get("detail_status") == "skipped_completed":
+                    # Already persisted by an earlier run (incremental resume):
+                    # neither kept nor rejected here, since re-fetching it to
+                    # evaluate filters is the cost resume exists to avoid. The
+                    # discovery loop pulls another candidate to fill the slot.
+                    continue
                 if m.get("detail_status") == "rejected_by_filters":
                     self.rejected_by_filters += 1
                 elif accept(m):
                     kept.append(m)
+                    await self._emit(m)
                 else:
                     self.rejected_by_filters += 1
                     _log.info("event=product_rejected product_id=%s detail_status=%s",
@@ -1613,16 +1637,17 @@ class AlibabaEngine:
         return kept
 
     async def _fetch_reviews_for(self, ctx, models: list[dict]) -> None:
-        """Detail page for every model. A product whose detail page fails is
-        kept with its search-card data and reported in ``failures``; a fatal
-        error (CAPTCHA not cleared, browser closed) stops the remaining ones."""
+
         sem = asyncio.Semaphore(max(1, self.cfg.review_concurrency))
 
         async def _one(m, slot_idx: int):
+            pid = m["product_details"]["product_id"]
+            if await self._already_completed(pid):
+                m["detail_status"] = "skipped_completed"
+                return
             if slot_idx > 0:
                 await asyncio.sleep(random.uniform(0.6, 1.2) * slot_idx)
             async with sem:
-                pid = m["product_details"]["product_id"]
                 if self.aborted:
                     m["detail_status"] = "skipped_run_stopped"
                     self._card_only_summary(m)
@@ -1664,8 +1689,7 @@ class AlibabaEngine:
         await asyncio.gather(*[_one(m, i) for i, m in enumerate(models)])
 
     async def _save_debug(self, page, name: str) -> None:
-        """Page HTML (and a screenshot) under debug_dir/alibaba for layout
-        diagnosis (as Amazon). Best effort; never raises."""
+
         if not self.cfg.debug_dir:
             return
         try:

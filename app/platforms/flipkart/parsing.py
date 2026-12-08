@@ -98,18 +98,12 @@ def section(text: str, start: str, ends=()) -> str:
 
 def group_offers(block: str, start_regex: str, min_segments: int = 1) -> list:
     # Section/button chrome that can trail onto the last real offer line
-    # within a block (confirmed live: "Bank offers" repeating as its own
-    # line, and a "View EMI offers"/"View non-EMI offers" toggle link, both
-    # getting silently appended to the previous offer's text via " | "
-    # instead of being dropped).
+    # within a block (a repeated section header, a "View EMI offers" toggle).
     skip = {"best value for you", "apply", "know more", "t&c", "",
             "bank offers", "emi offers", "additional benefits",
             "view emi offers", "view non-emi offers", "view all offers", "view more"}
-    # A "<total amount> off" badge (e.g. "₹0 off") sits right before the
-    # toggle link at the very end of the block regardless of which section
-    # this is (confirmed live on the EMI block, where it doesn't match
-    # start_regex's "/m" shape and so previously got silently appended onto
-    # the last real tile instead of being split off and dropped below).
+    # A "<total amount> off" badge sits right before the toggle link at the
+    # end of the block, in any section, and doesn't match start_regex's shape.
     badge_re = r"^₹[\d,]+\s*off$"
     offers, cur = [], []
     for line in (l.strip() for l in block.splitlines()):
@@ -121,15 +115,11 @@ def group_offers(block: str, start_regex: str, min_segments: int = 1) -> list:
         cur.append(line)
     if cur:
         offers.append(" | ".join(cur))
-    # The section header repeats itself as a trailing "<header>\n<total
-    # amount>\n<toggle link>" badge right after the last real tile (e.g.
-    # "Bank offers\n₹12,000 off\nView EMI offers"); the header and toggle
-    # line are already dropped via `skip` above, leaving a bogus one-segment
-    # offer that's just that total amount with no bank/card info attached -
-    # confirmed live every real bank/EMI/loan tile always carries at least
-    # one more segment (bank name, card type, tenure). Real single-segment
-    # offers (e.g. additional_benefits' "Unlock ..." entries) pass
-    # min_segments=1 (the default) so this never filters them.
+    # The section header can repeat as a trailing total-amount badge after
+    # the last real tile; `skip` drops the header/toggle lines but leaves a
+    # bogus one-segment offer with no bank/card info. Every real bank/EMI/loan
+    # tile carries at least one more segment, so min_segments filters it out
+    # without affecting genuine single-segment offers (min_segments=1 default).
     return [o for o in dict.fromkeys(offers) if o and o.count(" | ") + 1 >= min_segments]
 
 
@@ -228,15 +218,11 @@ SPEC_ROW_KEYS_NOT_HEADERS = {
     "other display features", "other details", "smart phone", "smartphone"
 }
 
-# Flipkart shows the legal/manufacturer-info block (generic name, country of
-# origin, manufacturer/packer/importer name & address, ...) under its own
-# collapsible tab; engine._expand_sections clicks this exact label ("Manufacturer
-# Info"/"Manufacturer Details", or "Manufacturing, Packaging and Import Info" on
-# some categories) to reveal it. It is a label-only sub-header introducing that
-# mini-table, never a key with a value of its own, so it must be recognized as a
-# header here too -- otherwise it gets consumed as the first row's KEY, shifting
-# every key/value pair in the block by one (e.g. "Generic Name" becomes the
-# value of a bogus "Manufacturer Info" row instead of the key for "Mobiles").
+# Flipkart's legal/manufacturer-info block sits under its own collapsible tab
+# (engine._expand_sections clicks "Manufacturer Info"/"Manufacturing, Packaging
+# and Import Info" to reveal it). It's a label-only sub-header, never a key
+# with its own value, so it must be recognized as a header here too, or it
+# gets consumed as the first row's key, shifting every pair after it by one.
 SPEC_LEGAL_SUBHEADER_RE = re.compile(
     r"^manufactur(?:er\s+(?:info|details)|ing,?\s*packaging\s*(?:and|&)\s*import\s+info)$", re.I)
 
@@ -297,9 +283,8 @@ def parse_spec_text(block: str) -> dict:
                     rows[k_clean] = v.strip()
                 i += 1
             elif not _is_valid_spec_key(line):
-                # A value-shaped / unrecognized sub-header line is a section
-                # break, not a row: skip just this line so it does not consume
-                # the next line as a bogus value and shift every later pair.
+                # A value-shaped / unrecognized line is a section break, not a
+                # row: skip it so it doesn't consume the next line as a value.
                 i += 1
             elif i + 1 < len(items):
                 rows[line] = items[i + 1]
@@ -444,15 +429,12 @@ def parse_reviews(text: str) -> list:
             "posted_date": posted_date,
             "posted_relative": posted_rel,
             "helpful_count": helpful,
-            # The second number near "Helpful" is the thumbs-down ("Not
-            # helpful") count Flipkart shows right next to it - previously
-            # parsed here and then silently dropped before reaching the
-            # output; now kept.
+            # The second number near "Helpful" is the thumbs-down ("Not helpful")
+            # count Flipkart shows right next to it.
             "not_helpful_count": second,
-            # Raw "Review for: <label> <value> • ..." text, when the card has
-            # one (certified-buyer reviews only) - additive; parsed into a
-            # proper attribute dict by parse_review_variant_text() below for
-            # review-to-variant matching (see flipkart/mapper.py).
+            # Raw "Review for: <label> <value> • ..." text (certified-buyer
+            # reviews only), parsed by parse_review_variant_text() for
+            # review-to-variant matching in mapper.py.
             "variant_text": variant_raw,
         })
     return reviews
@@ -713,11 +695,9 @@ def dedupe_images(urls):
 
 
 # ── per-review media (images / videos) ───────────────────────────────────────
-# Flipkart review photos use the rukminim "blobio/.../imr/blobio-imr_<id>" CDN
-# pattern (distinct from the product GALLERY "/image/.../" pattern). The same
-# photo is served at several sizes (180/188/360/376); the CDN also honours a
-# larger size segment, so review photos are normalised to 832x832 for the best
-# resolution and de-duplicated by their stable blobio-imr id.
+# Review photos use the rukminim "blobio/.../imr/blobio-imr_<id>" CDN pattern
+# (distinct from the product gallery's "/image/.../" pattern), served at
+# several sizes; normalised to 832x832 and de-duplicated by blobio-imr id.
 _IMR_RE = re.compile(r"blobio|/imr/", re.I)
 _IMR_ID_RE = re.compile(r"blobio-imr_[0-9a-fA-F]+\.[A-Za-z0-9]+", re.I)
 
@@ -796,25 +776,14 @@ def attach_review_media(reviews: list, cards: list) -> tuple:
 
 # ── independent per-variant scraping: combinations + review variant text ────
 #
-# Flipkart does not embed a single per-SKU attribute table the way Amazon's
-# twister JSON does. The real, verifiable sources it gives us instead are:
-#   1. the on-page swatches engine.py already discovers (JS_VARIANTS /
-#      `data["variants"]`): each option is a real link to another Flipkart
-#      product id/URL, but only for the ONE dimension that swatch belongs to
-#      (e.g. a storage/RAM swatch does not also tell us the colour of that
-#      SKU). Confirmed live on a Samsung Galaxy A36 5G listing: colour is NOT
-#      swatch-linked at all on that product's page (every colour is a fully
-#      separate, un-linked search result) - only a combined "Variant" swatch
-#      ("128 GB + 8 GB" / "256 GB + 8 GB") is. This is a genuine platform
-#      limitation, not a bug: combinations built from swatches alone only
-#      ever carry the dimension(s) actually swatch-linked on that page.
-#   2. each variant's OWN specification table, once its own page is visited
-#      (engine._scrape_variant_details) - "General | Color", "Memory &
-#      Storage Features | RAM", "... | Internal Storage" etc. are read
-#      directly off that SKU's own page, which is strictly more reliable
-#      than inferring attributes from swatch option text.
-# Both are merged (never fabricated) into one canonical attribute vocabulary
-# so they line up with each other and with review "Review for" text.
+# Flipkart has no single per-SKU attribute table (unlike Amazon's twister
+# JSON), so attributes come from two sources, merged together:
+#   1. on-page swatches (JS_VARIANTS / `data["variants"]`): each option links
+#      to another product id/URL, but only for the one dimension that swatch
+#      belongs to - some dimensions (e.g. colour) aren't swatch-linked at all
+#      on some listings, which is a platform limitation, not a bug.
+#   2. each variant's own specification table, read directly off that SKU's
+#      page once visited - more reliable than inferring from swatch text.
 
 _LABEL_CANON = {
     "color": "Colour", "colour": "Colour",
@@ -925,13 +894,10 @@ def sibling_combos(links: list[dict] | None, exclude_pid: str | None = None) -> 
     return out
 
 
-# Flipkart draws its own on-page swatch dimensions from a small, documented
-# set of labels (see JS_VARIANTS); the review "Review for:" line uses the same
-# vocabulary. Matching against that known vocabulary (rather than "the first
-# word before the first space") is required because a real label can be more
-# than one word ("Pack of") - confirmed live the single-word case ("Color",
-# "RAM", "Storage") parses correctly either way, but a generic first-space
-# split would mis-split any multi-word label if one is ever seen.
+# The review "Review for:" line uses the same label vocabulary as the on-page
+# swatches (see JS_VARIANTS). Matching against that known vocabulary, rather
+# than splitting on the first space, is needed because a real label can be
+# more than one word (e.g. "Pack of").
 _KNOWN_VARIANT_LABELS = sorted(set(_LABEL_CANON), key=len, reverse=True)
 _VARIANT_PART_RE = re.compile(
     r"(?i)^(" + "|".join(re.escape(w) for w in _KNOWN_VARIANT_LABELS) + r")\s+(.+)$"

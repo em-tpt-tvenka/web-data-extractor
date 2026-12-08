@@ -8,6 +8,7 @@ from app.core.logging import get_logger
 from app.reporting.repositories import (
     REPORT_ARTIFACTS,
     REPORT_INSIGHTS,
+    REPORT_REVIEW_SENTIMENTS,
     REPORT_SUMMARIES,
     REPORTS,
 )
@@ -38,6 +39,13 @@ _INDEXES = {
     REPORT_ARTIFACTS: [
         ([("report_id", ASCENDING)], {"name": "report_id"}),
         ([("tenant_id", ASCENDING), ("project_id", ASCENDING)], {"name": "tenant_project"}),
+    ],
+    REPORT_REVIEW_SENTIMENTS: [
+        ([("review_id", ASCENDING)], {"name": "review_id"}),
+        ([("platform", ASCENDING), ("product_id", ASCENDING)], {"name": "platform_product"}),
+        ([("brand", ASCENDING)], {"name": "brand"}),
+        ([("tenant_id", ASCENDING), ("project_id", ASCENDING)], {"name": "tenant_project"}),
+        ([("sentiment", ASCENDING)], {"name": "sentiment"}),
     ],
 }
 

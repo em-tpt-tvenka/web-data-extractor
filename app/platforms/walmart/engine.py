@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import json
 import random
-import re
 from dataclasses import dataclass, field
 from datetime import date
 
@@ -11,8 +10,9 @@ from playwright.async_api import Page, async_playwright
 
 from app.core.config import settings
 from app.core.logging import get_logger
-from app.platforms import net_routing
+from app.platforms import access_challenge, net_routing
 from app.platforms.browser import random_user_agent
+from app.platforms.perf import RunStats
 from app.platforms.walmart import parsing
 
 _log = get_logger("walmart.engine")
@@ -25,7 +25,9 @@ _STEALTH = """
 Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
 window.chrome = { runtime: {} };
 """
-_BLOCK_RE = re.compile(r"robot or human|verify your identity|verify you are|captcha|unusual traffic|press & hold", re.I)
+# Access-challenge detection is centralized in app.platforms.access_challenge;
+# these are Walmart-specific phrasings not already in the shared baseline.
+_EXTRA_CAPTCHA_TEXT = ("verify your identity", "verify you are")
 
 _JS_CARDS = r"""
 () => {
@@ -66,12 +68,53 @@ class EngineConfig:
     chrome_profile_dir: str | None = None
     nav_timeout_ms: int = 60_000
     debug_dir: str | None = None
+    # Concurrent products (new tab per product, same browser context, same
+    # bounded-semaphore pattern used elsewhere in this codebase). Default 1
+    # (= today's fully sequential behaviour, zero change) since this platform
+    # has not been live-validated for anti-bot impact under concurrency --
+    # raise it deliberately once that's checked, same reasoning as Samsung's
+    # equivalent setting.
+    product_concurrency: int = 1
 
 
 class WalmartEngine:
     def __init__(self, cfg: EngineConfig) -> None:
         self.cfg = cfg
         self.pages_processed = 0
+        self.requests_sent = 0
+        self.stats = RunStats()
+        # Optional orchestrator hooks (incremental storage / resume); see
+        # app.storage.incremental.
+        self.hooks = None
+        self.emit_filter = None  # adapter post-filter: products it would drop are not stored
+
+    async def _already_completed(self, product_id: str) -> bool:
+        """Resume: a product an earlier run finished (recently) is not
+        scraped again. Walmart's search cards already carry the real
+        product_id, so this is a true skip, not a guess."""
+        if self.hooks is None or not product_id:
+            return False
+        try:
+            done = await self.hooks.product_completed("walmart", product_id)
+        except Exception as exc:
+            _log.warning("event=resume_check_failed product_id=%s error=%s", product_id, exc)
+            return False
+        if done:
+            self.stats.product(product_id).finish("skipped_completed")
+            _log.info("event=product_skipped_completed product_id=%s", product_id)
+        return bool(done)
+
+    async def _emit(self, model: dict) -> None:
+        """Hand a finished product to incremental storage; never fails the run."""
+        if self.hooks is None:
+            return
+        try:
+            if self.emit_filter is not None and not self.emit_filter(model):
+                return
+            await self.hooks.product_scraped("walmart", model)
+        except Exception as exc:
+            _log.warning("event=incremental_store_failed product_id=%s error=%s",
+                         model.get("product_id"), exc)
 
     async def run(self) -> list[dict]:
         cfg = self.cfg
@@ -93,24 +136,42 @@ class WalmartEngine:
             try:
                 products = await self._search(ctx)
                 _log.info("event=discovery_done products=%d", len(products))
-                for base in products:
-                    if cfg.max_products > 0 and len(models) >= cfg.max_products:
-                        break
-                    page = await ctx.new_page()
-                    try:
-                        model = await self._scrape_product(page, base)
-                        if model and model.get("product_name"):
-                            models.append(model)
-                            _log.info("event=product_done id=%s reviews=%d",
-                                      model.get("product_id"), len(model.get("reviews", [])))
-                    except Exception as exc:
-                        _log.error("event=product_failed id=%s error=%s", base.get("product_id"), exc)
-                    finally:
+                target = products[:cfg.max_products] if cfg.max_products > 0 else products
+                sem = asyncio.Semaphore(max(1, cfg.product_concurrency))
+
+                async def _scrape_one(base: dict) -> dict | None:
+                    pid = base.get("product_id")
+                    if await self._already_completed(pid):
+                        return None
+                    ps = self.stats.product(pid or "unknown")
+                    requests_before = self.requests_sent
+                    async with sem:
+                        page = await ctx.new_page()
                         try:
-                            await page.close()
-                        except Exception:
-                            pass
-                    await asyncio.sleep(random.uniform(1.0, 2.0))
+                            model = await self._scrape_product(page, base)
+                            if model and model.get("product_name"):
+                                ps.reviews_extracted = len(model.get("reviews", []))
+                                ps.requests = self.requests_sent - requests_before
+                                ps.finish("done")
+                                model["scrape_stats"] = ps.as_dict()
+                                _log.info("event=product_done id=%s reviews=%d",
+                                          model.get("product_id"), len(model.get("reviews", [])))
+                                await self._emit(model)
+                                return model
+                            ps.finish("failed")
+                        except Exception as exc:
+                            ps.finish("failed")
+                            _log.error("event=product_failed id=%s error=%s", base.get("product_id"), exc)
+                        finally:
+                            try:
+                                await page.close()
+                            except Exception:
+                                pass
+                            await asyncio.sleep(random.uniform(1.0, 2.0))
+                        return None
+
+                results = await asyncio.gather(*(_scrape_one(b) for b in target))
+                models.extend(m for m in results if m is not None)
             finally:
                 try:
                     await ctx.close()
@@ -123,7 +184,11 @@ class WalmartEngine:
                         pass
                 _log.info("event=browser_closed")
 
-        _log.info("event=engine_done products=%d", len(models))
+        run = self.stats.summary(self.requests_sent)
+        _log.info("event=engine_done products=%d requests=%d reviews_scraped=%d seconds=%s "
+                  "reviews_per_minute=%s avg_seconds_per_product=%s",
+                  len(models), self.requests_sent, run["reviews_scraped"], run["execution_seconds"],
+                  run["reviews_per_minute"], run["avg_seconds_per_product"])
         return models
 
     async def _search(self, ctx) -> list[dict]:
@@ -137,11 +202,12 @@ class WalmartEngine:
                 _log.info("event=search_page page=%d url=%s", page_no, url[:110])
                 try:
                     await page.goto(url, wait_until="domcontentloaded", timeout=cfg.nav_timeout_ms)
+                    self.requests_sent += 1
                     await page.wait_for_timeout(3000)
                 except Exception as exc:
                     _log.warning("event=search_page_failed page=%d error=%s", page_no, exc)
                     continue
-                if _BLOCK_RE.search(await self._text(page)):
+                if access_challenge.classify_text(await self._text(page), extra_captcha=_EXTRA_CAPTCHA_TEXT).blocked:
                     if not await self._wait_manual_solve(page):
                         _log.warning("event=search_blocked page=%d (captcha/verification)", page_no)
                         break
@@ -185,9 +251,10 @@ class WalmartEngine:
         if not url:
             return None
         await page.goto(url, wait_until="domcontentloaded", timeout=cfg.nav_timeout_ms)
+        self.requests_sent += 1
         await page.wait_for_timeout(2500)
         body = await self._text(page)
-        if _BLOCK_RE.search(body):
+        if access_challenge.classify_text(body, extra_captcha=_EXTRA_CAPTCHA_TEXT).blocked:
             if not await self._wait_manual_solve(page):
                 _log.warning("event=product_blocked id=%s", base.get("product_id"))
                 return None
@@ -197,6 +264,7 @@ class WalmartEngine:
         detail = parsing.detail_fields(product_data) if product_data else {}
         media = await self._eval(page, _JS_MEDIA, {"images": [], "videos": []}) or {"images": [], "videos": []}
         rating = parsing.rating_from_text(body)
+        seller = detail.get("seller") or parsing.seller_from_text(body)
 
         model = {
             "url": url,
@@ -226,6 +294,7 @@ class WalmartEngine:
                 "total_reviews": parsing.first_value(detail.get("total_reviews"), base.get("total_reviews"), rating.get("total_reviews")),
             },
             "reviews": [],
+            "seller": seller,
         }
 
         if cfg.fetch_reviews:
@@ -242,11 +311,12 @@ class WalmartEngine:
             url = parsing.review_url(product_id, page_no, cfg.review_sort)
             try:
                 await page.goto(url, wait_until="domcontentloaded", timeout=cfg.nav_timeout_ms)
+                self.requests_sent += 1
                 await page.wait_for_timeout(2000)
             except Exception:
                 break
             body = await self._text(page)
-            if _BLOCK_RE.search(body):
+            if access_challenge.classify_text(body, extra_captcha=_EXTRA_CAPTCHA_TEXT).blocked:
                 break
             props = await self._next_data(page)
             raws = parsing.find_review_array(props) if props else []
@@ -291,7 +361,7 @@ class WalmartEngine:
             await page.wait_for_timeout(5000)
             waited += 5
             try:
-                if not _BLOCK_RE.search(await self._text(page)):
+                if not access_challenge.classify_text(await self._text(page), extra_captcha=_EXTRA_CAPTCHA_TEXT).blocked:
                     _log.info("event=captcha_cleared waited=%ds", waited)
                     return True
             except Exception:

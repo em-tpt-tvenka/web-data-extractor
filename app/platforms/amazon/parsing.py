@@ -8,6 +8,7 @@ from urllib.parse import urljoin
 
 from bs4 import BeautifulSoup
 
+from app.platforms import access_challenge
 from app.platforms.common import clean_text, country_code, dedupe, iso_date
 
 ASIN_RE = re.compile(r"^[A-Z0-9]{10}$")
@@ -16,10 +17,8 @@ REVIEW_ID_RE = re.compile(r"^R[A-Z0-9]{8,}$")
 _CURRENCY_SYMBOLS = (("A$", "AUD"), ("C$", "CAD"), ("CA$", "CAD"), ("₹", "INR"),
                      ("£", "GBP"), ("€", "EUR"), ("$", "USD"))
 
-_BLOCK_MARKERS = (
-    "/errors/validateCaptcha", "Enter the characters you see below",
-    "Type the characters you see in this image", "api-services-support@amazon.com",
-)
+# Amazon-specific markers not already in the shared access_challenge baseline.
+_EXTRA_CAPTCHA_TEXT = ("/errors/validatecaptcha", "api-services-support@amazon.com")
 
 
 # ── Generic helpers ──────────────────────────────────────────────────────────
@@ -101,16 +100,8 @@ def _decode_parsejson_after(html: str, pattern: str):
 
 
 def looks_blocked(html: str) -> bool:
-    return any(marker in (html or "") for marker in _BLOCK_MARKERS)
-
-
-# Amazon's throttling page ("Oops! It's rush hour and traffic is piling up on
-# that page. Please try again in a short while.", HTTP 503) - a rate limit for
-# this session / IP, not a CAPTCHA and not an empty result.
-_THROTTLE_MARKERS = (
-    "It's rush hour and traffic is piling up", "It&#39;s rush hour and traffic is piling up",
-    "rush hour and traffic is piling up", "503 - Service Unavailable Error",
-)
+    result = access_challenge.classify_text(html, extra_captcha=_EXTRA_CAPTCHA_TEXT)
+    return result.status is access_challenge.AccessStatus.CAPTCHA
 
 
 _NOT_FOUND_MARKERS = ("not a functioning page on our site", "Looking for something?")
@@ -127,9 +118,11 @@ def looks_not_found(html: str | None, url: str = "", status: int | None = None) 
 
 
 def looks_throttled(html: str | None, status: int | None = None) -> bool:
-    if status in (429, 503):
-        return True
-    return any(marker in (html or "") for marker in _THROTTLE_MARKERS)
+    """Amazon's throttling page ("Oops! It's rush hour and traffic is piling up
+    on that page. Please try again in a short while.", HTTP 503) - a rate limit
+    for this session/IP, not a CAPTCHA and not an empty result."""
+    result = access_challenge.classify_response(html, status=status)
+    return result.status is access_challenge.AccessStatus.RATE_LIMITED
 
 
 def is_signin_page(html: str, url: str = "") -> bool:
@@ -1173,6 +1166,10 @@ def parse_product_page(html: str, asin: str, base_url: str, default_currency: st
         "thumbnails": media["thumbnails"],
         "videos": media["videos"],
         "variants": extract_variants(html, base_url),
+        # Computed here, from the html already in hand, so the engine doesn't
+        # re-decode the same embedded twister JSON a second time -- popped back
+        # out by the engine right after use, not part of the stored record.
+        "variant_combinations": extract_variant_combinations(html, base_url),
         # ── attributes Amazon exposes directly
         # "Model Name" (e.g. "Galaxy S26 5G") is a different, marketing-name
         # field from "Item model number"/"Model Number" (e.g. "SM-S938B") and
