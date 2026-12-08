@@ -128,7 +128,8 @@ class EngineConfig:
     max_pages: int = 1
     sort_by: str = "relevance"
     include_comments: bool = True
-    max_comments: int = 50
+    max_comments: int | None = None  # None = all comments
+    max_comment_pages: int = 200       # safety bound per post (~15 comments per page)
     fetch_profiles: bool = True
     # Adapter filter: returns None to keep a post, or a short rejection reason.
     keep: Callable[[dict], str | None] | None = None
@@ -480,9 +481,10 @@ class InstagramEngine:
                 self.rejected[reason] = self.rejected.get(reason, 0) + 1
                 _log.info("event=post_rejected shortcode=%s reason=%s", code, reason)
                 continue
-            if cfg.include_comments and cfg.max_comments > 0:
+            if cfg.include_comments and cfg.max_comments != 0:
                 await self._load_comments(page, post)
-                post["comments"] = (post.get("comments") or [])[: cfg.max_comments]
+                if cfg.max_comments is not None:
+                    post["comments"] = (post.get("comments") or [])[: cfg.max_comments]
             if cfg.fetch_profiles:
                 post["author_profile"] = await self._author_profile(page, post)
             reason = cfg.keep_final(post) if cfg.keep_final else None
@@ -506,13 +508,15 @@ class InstagramEngine:
         await self._check_blocked(page)
         await page.wait_for_timeout(2500)
         post = self.posts.get(code)
-        if post is None or not post.get("caption"):
-            for text in await self._eval(page, _JS_JSON_SCRIPTS, []) or []:
-                try:
-                    self.ingest(json.loads(text))
-                except ValueError:
-                    continue
-            post = self.posts.get(code)
+        # Always read the post page's embedded JSON: grid/XHR sightings often lack
+        # fields only the post page carries (reshare_count, media_repost_count...).
+        # merge_post only fills gaps, so nothing already known is overwritten.
+        for text in await self._eval(page, _JS_JSON_SCRIPTS, []) or []:
+            try:
+                self.ingest(json.loads(text))
+            except ValueError:
+                continue
+        post = self.posts.get(code)
         if post is None or post.get("taken_at") is None:
             # Last resort: the web media-info endpoint the app itself calls.
             data = await self._fetch_json(
@@ -524,23 +528,81 @@ class InstagramEngine:
         return post
 
     async def _load_comments(self, page: Page, post: dict) -> None:
-        want = self.cfg.max_comments
+        """All comments and their replies, paged through Instagram's comments
+        API like the app does (scrolling only surfaces the first ~15). Falls
+        back to scrolling the page when the API is unavailable."""
+        limit = self.cfg.max_comments  # None = all
+        if post.get("post_id") and (post.get("comment_count") or 0) > 0:
+            fetched = await self._fetch_all_comments(page, post["post_id"], limit)
+            if fetched is not None:
+                post["comments"] = parsing.merge_comments(post.get("comments") or [], fetched)
+                post["comments_source"] = "api"
+                return
         stall = 0
         for _ in range(12):
             have = len(post.get("comments") or [])
-            if have >= want:
+            if limit is not None and have >= limit:
                 return
             await self._eval(page, _JS_MORE_COMMENTS, 0)
             await page.wait_for_timeout(int(random.uniform(1200, 2200)))
             stall = stall + 1 if len(post.get("comments") or []) == have else 0
             if stall >= 3:
                 break
-        if not post.get("comments") and post.get("post_id") and (post.get("comment_count") or 0) > 0:
+        post["comments_source"] = "page_scroll"
+
+    async def _fetch_all_comments(self, page: Page, media_id: str, limit: int | None) -> list[dict] | None:
+        """Top-level comments (min_id paging) then replies (child_comments,
+        head and tail cursors). None when the first API call fails."""
+        out: list[dict] = []
+        parents: list[tuple[str, int]] = []
+        cursor = None
+        for page_no in range(self.cfg.max_comment_pages):
+            url = f"{BASE}/api/v1/media/{media_id}/comments/?can_support_threading=true&permalink_enabled=false"
+            if cursor:
+                url += f"&min_id={quote(cursor)}"
+            data = await self._fetch_json(page, url)
+            if data is None:
+                return None if page_no == 0 else out
+            for raw in data.get("comments") or []:
+                out.append(parsing.parse_comment(raw))
+                if raw.get("child_comment_count"):
+                    parents.append((str(raw.get("pk")), int(raw["child_comment_count"])))
+            if limit is not None and len(out) >= limit:
+                return out[:limit]
+            cursor = data.get("next_min_id")
+            if not cursor:
+                break
+            await asyncio.sleep(random.uniform(0.8, 1.6))
+        for parent_id, expected in parents:
+            if limit is not None and len(out) >= limit:
+                break
+            out.extend(await self._fetch_replies(page, media_id, parent_id, expected))
+        return out[:limit] if limit is not None else out
+
+    async def _fetch_replies(self, page: Page, media_id: str, parent_id: str, expected: int) -> list[dict]:
+        replies: list[dict] = []
+        params, seen = [""], set()
+        for _ in range(max(1, min(50, expected // 3 + 2))):
+            if not params:
+                break
+            q = params.pop(0)
+            if q in seen:
+                continue
+            seen.add(q)
             data = await self._fetch_json(
-                page, f"{BASE}/api/v1/media/{post['post_id']}/comments/?can_support_threading=true")
-            if data:
-                comments = [parsing.parse_comment(c) for c in parsing.iter_comments(data)]
-                post["comments"] = parsing.merge_comments([], comments)
+                page, f"{BASE}/api/v1/media/{media_id}/comments/{parent_id}/child_comments/{q}")
+            if data is None:
+                break
+            for raw in data.get("child_comments") or []:
+                c = parsing.parse_comment(raw)
+                c["parent_comment_id"] = c.get("parent_comment_id") or parent_id
+                replies.append(c)
+            if data.get("has_more_tail_child_comments") and data.get("next_max_child_cursor"):
+                params.append(f"?max_id={quote(str(data['next_max_child_cursor']))}")
+            if data.get("has_more_head_child_comments") and data.get("next_min_child_cursor"):
+                params.append(f"?min_id={quote(str(data['next_min_child_cursor']))}")
+            await asyncio.sleep(random.uniform(0.5, 1.0))
+        return replies
 
     async def _author_profile(self, page: Page, post: dict) -> dict | None:
         username = (post.get("owner") or {}).get("username")

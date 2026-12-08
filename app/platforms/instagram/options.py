@@ -45,7 +45,8 @@ class InstagramOptions(BaseModel):
     include_videos: bool = True
     include_engagement: bool = True
     include_comments: bool = True
-    max_comments_per_post: int = Field(default=50, ge=0, le=500)
+    # None (default) = every comment and reply Instagram serves; 0 = none.
+    max_comments_per_post: int | None = Field(default=None, ge=0)
     include_product_specs: bool = True
     perform_sentiment_analysis: bool = True
     detect_influencer: bool = True
@@ -90,7 +91,7 @@ _FLAG_DOCS = {
     "include_images": "Store image URLs of the post (all carousel slides).",
     "include_videos": "Store video URLs of reels / video posts.",
     "include_engagement": "Store likes, comment count and video views.",
-    "include_comments": "Collect the post's comments (up to max_comments_per_post).",
+    "include_comments": "Collect the post's comments and replies (all of them unless max_comments_per_post is set).",
     "include_product_specs": "Extract specifications mentioned in the caption (RAM, storage, display, camera, battery...).",
     "perform_sentiment_analysis": "Classify caption and comment sentiment (positive/negative/neutral/mixed).",
     "detect_influencer": "Fetch author profiles and classify influencer tier (nano/micro/macro/mega) and sponsorship.",
@@ -122,7 +123,8 @@ def config_schema() -> PlatformConfigSchema:
     fields += [
         ConfigField(
             name="max_comments_per_post", label="Max comments per post", type=FieldType.integer,
-            default=50, validation=ValidationRule(minimum=0, maximum=500),
+            default=None, validation=ValidationRule(minimum=0),
+            description="Empty = all comments and replies; 0 = none.",
         ),
         ConfigField(
             name="influencer_min_followers", label="Influencer minimum followers", type=FieldType.integer,

@@ -3,6 +3,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 
 import pytest
+
+from app.core.config import settings
 from pydantic import ValidationError
 
 from app.core.periods import resolve_window
@@ -286,3 +288,118 @@ def test_caption_not_counted_as_comment():
     ]
     d = mapper.build_records(post, _request(), "ig_job_test")[0].to_mongo()
     assert [r["review_id"] for r in d["reviews"]] == ["x1"]
+
+
+def test_shares_and_reposts():
+    raw = {**V1_CAROUSEL, "reshare_count": 356, "media_repost_count": 24, "share_count_disabled": False}
+    p = parsing.parse_media_item(raw)
+    assert (p["share_count"], p["repost_count"]) == (356, 24)
+    d = mapper.build_records(p | {"scraped_at": "2026-12-08"}, _request(), "ig_job_t")[0].to_mongo()
+    assert d["metrics"]["engagement"]["shares"] == 356
+    assert d["metrics"]["repost"] == 24
+    hidden = parsing.parse_media_item({**raw, "share_count_disabled": True})
+    assert hidden["share_count"] is None and hidden["repost_count"] == 24     # hidden = unknown, not 0
+    zero = parsing.parse_media_item({**raw, "reshare_count": 0, "media_repost_count": 0})
+    assert (zero["share_count"], zero["repost_count"]) == (0, 0)
+    off = mapper.build_records(p | {"scraped_at": "2026-12-08"}, _request(include_engagement=False),
+                               "ig_job_t")[0].to_mongo()
+    assert off["metrics"]["repost"] is None and off["metrics"]["engagement"]["shares"] is None
+
+
+def test_all_comments_paged_through_api(monkeypatch):
+    """3 top-level pages + replies paged both ways; limit respected."""
+    import asyncio as _asyncio
+
+    def c(pk, kids=0):
+        return {"pk": pk, "text": f"comment {pk}", "created_at": NOW_TS,
+                "user": {"username": f"u{pk}"}, "child_comment_count": kids}
+
+    pages = {
+        None: {"comments": [c("1"), c("2", kids=3)], "next_min_id": "A"},
+        "A": {"comments": [c("3"), c("4")], "next_min_id": "B"},
+        "B": {"comments": [c("5")]},                                   # no cursor -> last page
+    }
+    replies = {
+        "": {"child_comments": [c("2a")], "has_more_tail_child_comments": True, "next_max_child_cursor": "T",
+             "has_more_head_child_comments": True, "next_min_child_cursor": "H"},
+        "?max_id=T": {"child_comments": [c("2b")]},
+        "?min_id=H": {"child_comments": [c("2c")]},
+    }
+    calls = []
+
+    async def fake_fetch(self, page, url):
+        calls.append(url)
+        if "/child_comments/" in url:
+            return replies[url.split("/child_comments/")[1]]
+        cur = url.split("min_id=")[1] if "min_id=" in url else None
+        return pages[cur]
+
+    async def no_sleep(*a, **k):
+        return None
+
+    monkeypatch.setattr(InstagramEngine, "_fetch_json", fake_fetch)
+    monkeypatch.setattr("app.platforms.instagram.engine.asyncio.sleep", no_sleep)
+
+    eng = InstagramEngine(EngineConfig())
+    got = _asyncio.run(eng._fetch_all_comments(None, "999", None))
+    ids = [x["comment_id"] for x in got]
+    assert ids[:5] == ["1", "2", "3", "4", "5"] and set(ids[5:]) == {"2a", "2b", "2c"}
+    assert all(x["parent_comment_id"] == "2" for x in got[5:])
+
+    limited = _asyncio.run(eng._fetch_all_comments(None, "999", 3))
+    assert [x["comment_id"] for x in limited] == ["1", "2", "3"]
+
+    async def failing(self, page, url):
+        return None
+    monkeypatch.setattr(InstagramEngine, "_fetch_json", failing)
+    assert _asyncio.run(eng._fetch_all_comments(None, "999", None)) is None   # -> scroll fallback
+
+
+# ── language detection & social-only fields ────────────────────────────────
+
+@pytest.mark.parametrize("text,expected", [
+    ("SAMSUNG CRYSTAL UHD 4K TV 75inches BEI 2,950,000 Simu 0765870358", "en"),       # was 'de'
+    ("Samsung crystal 4k vision ai 108cm (43inches) tv #unboxing #samsung #samsungtv", "en"),  # was 'sv'
+    ('Welcome to samsung OLED TV 0676760026 55"....4,000,000/= #samsung #tech', "en"),  # was 'tl'
+    ("Este televisor Samsung tiene una imagen increíble y el sonido es muy bueno para el precio", "es"),
+    ("सैमसंग का नया टीवी बहुत अच्छा है, तस्वीर और आवाज़ दोनों शानदार हैं", "hi"),
+    ("🔥🔥🔥", None),
+])
+def test_caption_language(text, expected):
+    assert parsing.detect_post_language(text, "en") == expected
+
+
+def test_language_on_record_and_comments():
+    post = _post()
+    post["caption"] = "SAMSUNG CRYSTAL UHD 4K TV 75inches BEI 2,950,000 Simu 0765870358 #samsungtv iphone 16"
+    d = mapper.build_records(post, _request(), "ig_job_t")[0].to_mongo()
+    assert d["content"]["language"] == d["content"]["original_language"] == "en"
+    assert all("language" in c for c in d["reviews"])
+
+
+def test_social_fields_only_on_social_platforms():
+    rec = mapper.build_records(_post(), _request(), "ig_job_t")[0]
+    social = rec.to_mongo()
+    assert "engagement" in social["metrics"] and "hashtags" in social["content"]
+    assert "repost" in social["metrics"]
+
+    rec.source.platform = "amazon"           # same record shape, e-commerce platform
+    ecommerce = rec.to_mongo()
+    for block, field in (("metrics", "engagement"), ("metrics", "author_followers"), ("metrics", "reach"),
+                         ("content", "hashtags"), ("content", "mentions")):
+        assert field not in ecommerce[block], f"{block}.{field} leaked into e-commerce output"
+    assert "rating" in ecommerce["metrics"] and "text" in ecommerce["content"]   # normal fields stay
+
+
+def test_ecommerce_spreadsheet_has_no_social_columns(tmp_path, monkeypatch):
+    import openpyxl
+    from app.storage.local_storage import LocalStorage
+    monkeypatch.setattr(settings, "export_excel", True)
+    rec = mapper.build_records(_post(), _request(), "amz_job_t")[0]
+    rec.source.platform = "amazon"
+    paths = LocalStorage(str(tmp_path)).export_records("amazon", "amz_job_t", [rec], "phone",
+                                                       json_file=False, csv_file=True)
+    header = next(openpyxl.load_workbook(paths["excel"], read_only=True).active.iter_rows(values_only=True))
+    csv_header = open(paths["csv"], encoding="utf-8-sig").readline()
+    for col in ("metrics.engagement.shares", "metrics.author_followers", "content.hashtags", "metrics.repost"):
+        assert col not in header and col not in csv_header

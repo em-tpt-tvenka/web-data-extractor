@@ -14,7 +14,7 @@ from pydantic import BaseModel
 
 from app.core.config import settings
 from app.core.logging import get_logger
-from app.schemas.record import SocialMentionRecord
+from app.schemas.record import SOCIAL_ONLY_FIELDS, SocialMentionRecord, is_social_platform
 
 _log = get_logger("local_storage")
 
@@ -175,7 +175,11 @@ class LocalStorage:
         stem = "_".join(p for p in parts if p)
 
         dicts = [r.to_mongo() for r in records]
-        columns = _RECORD_COLUMNS + (_extra_columns(dicts) if platform in _EXTRA_FIELD_PLATFORMS else [])
+        if is_social_platform(platform):
+            columns = _RECORD_COLUMNS + (_extra_columns(dicts) if platform in _EXTRA_FIELD_PLATFORMS else [])
+        else:  # e-commerce: no empty social-only columns (engagement, followers, hashtags...)
+            social = tuple(f"{b}.{f}" for b, f in SOCIAL_ONLY_FIELDS)
+            columns = [c for c in _RECORD_COLUMNS if not c.startswith(social)]
 
         if want_json:
             # A single JSON file per job: the full normalized records (the

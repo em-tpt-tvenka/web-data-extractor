@@ -286,6 +286,12 @@ def parse_media_item(d: dict) -> dict:
                              _edge_count(d, "edge_media_preview_like", "edge_liked_by")),
         "comment_count": _first(_int(d.get("comment_count")), _edge_count(
             d, "edge_media_to_parent_comment", "edge_media_to_comment", "edge_media_preview_comment")),
+        # Shares (sends) and reposts, as Instagram's own media JSON reports them
+        # (live-confirmed keys: reshare_count, media_repost_count). A hidden
+        # share count (share_count_disabled) is unknown, not zero.
+        "share_count": None if d.get("share_count_disabled") else _first(
+            *(_int(d.get(k)) for k in ("reshare_count", "share_count", "shares_count"))),
+        "repost_count": _first(*(_int(d.get(k)) for k in ("media_repost_count", "repost_count"))),
         "view_count": _first(*(_int(d.get(k)) for k in ("play_count", "ig_play_count", "view_count",
                                                       "video_view_count", "video_play_count"))),
         "owner": _owner(d),
@@ -675,3 +681,65 @@ def social_sentiment(text: str | None) -> str | None:
     if neg:
         return "negative"
     return None
+
+
+# ── caption language ────────────────────────────────────────────────────────
+
+_LANG_NOISE_RE = re.compile(
+    r"#\S+|@[\w.]+|(?:https?://|www\.)\S+"           # hashtags, mentions, links
+    r"|\b[a-z]*\d[\w./,=-]*"                          # numbers, prices, phone numbers, model codes
+    r"|[₹$€£¥]",
+    re.I,
+)
+_MIN_WORDS_FOR_DETECTION = 6
+_MIN_CONFIDENCE = 0.90
+
+
+def _script_share(text: str) -> tuple[float, str | None]:
+    """(share of letters that are non-Latin, dominant non-Latin script name)."""
+    counts: dict[str, int] = {}
+    latin = 0
+    for ch in text:
+        if not ch.isalpha():
+            continue
+        if ch.isascii() or "LATIN" in unicodedata.name(ch, ""):
+            latin += 1
+        else:
+            script = unicodedata.name(ch, "OTHER").split(" ")[0]
+            counts[script] = counts.get(script, 0) + 1
+    other = sum(counts.values())
+    total = latin + other
+    if not total:
+        return 0.0, None
+    return other / total, max(counts, key=counts.get) if counts else None
+
+
+def detect_post_language(text: str | None, hint: str | None = None) -> str | None:
+    """Language of a caption/comment. Product codes, prices, phone numbers,
+    hashtags and emoji make raw detection guess wildly (a Samsung price list
+    came out as 'de', 'sv', 'tl'...), so noise is removed first and a guess is
+    only accepted when confident on enough real words; otherwise the request's
+    language (default 'en')."""
+    fallback = (hint or "en").strip().lower() or "en"
+    if not text or not text.strip():
+        return None
+    clean = _LANG_NOISE_RE.sub(" ", text)
+    clean = "".join(ch if ch.isalpha() or ch.isspace() or ch in "'-" else " " for ch in clean)
+    words = re.findall(r"[^\W\d_]{2,}", clean)
+    if not words:
+        return None  # emoji / numbers only: no language to report
+    share, _script = _script_share(clean)
+    try:
+        from langdetect import DetectorFactory, LangDetectException, detect_langs
+        DetectorFactory.seed = 0
+        if share >= 0.5:  # mostly Devanagari / Tamil / Arabic ...: the script is a strong signal
+            best = detect_langs(clean)[0]
+            return {"zh-cn": "zh", "zh-tw": "zh"}.get(best.lang, best.lang)
+        if len(words) < _MIN_WORDS_FOR_DETECTION:
+            return fallback
+        best = detect_langs(" ".join(words))[0]
+    except LangDetectException:
+        return fallback
+    if best.lang == fallback or best.prob >= _MIN_CONFIDENCE:
+        return {"zh-cn": "zh", "zh-tw": "zh"}.get(best.lang, best.lang)
+    return fallback

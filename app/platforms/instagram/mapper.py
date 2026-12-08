@@ -19,7 +19,6 @@ from app.platforms.categories import RECORD_TYPE_MENTION
 from app.platforms.common import canonical_ids, infer_industry, media_items
 from app.platforms.instagram import parsing
 from app.platforms.instagram.options import ElectronicsCategory, InstagramOptions
-from app.processing.language import detect_language
 from app.schemas.record import (
     AuthorBlock,
     BrandEntity,
@@ -222,9 +221,11 @@ class _PostContext:
         eng = EngagementMetric()
         if self.opts.include_engagement:
             eng = EngagementMetric(likes=self.m.get("like_count"), comments=self.m.get("comment_count"),
-                                   views=self.m.get("view_count"))
+                                   shares=self.m.get("share_count"), views=self.m.get("view_count"))
         metrics = MetricsBlock(engagement=eng, author_followers=self.followers,
                                reach=self.m.get("view_count") if self.opts.include_engagement else None)
+        # Reposts (Instagram's repost feature), a key of its own under metrics.
+        metrics.repost = self.m.get("repost_count") if self.opts.include_engagement else None
         if self.opts.include_engagement and self.followers:
             interactions = (self.m.get("like_count") or 0) + (self.m.get("comment_count") or 0)
             metrics.engagement_rate = round(interactions / self.followers * 100, 3)
@@ -275,6 +276,7 @@ class _PostContext:
                 "review_id": c.get("comment_id"),
                 "review_type": "comment",
                 "review_text": text,
+                "language": parsing.detect_post_language(text, self.request.search.language),
                 "reviewer_name": c.get("username"),
                 "reviewer_verified": c.get("user_is_verified"),
                 "posted_at": c.get("created_at"),
@@ -289,12 +291,21 @@ class _PostContext:
                 item["sentiment"] = sentiment_of(text)
                 counts[item["sentiment"]] += 1
             out.append(item)
+        available = self.m.get("comment_count")
+        replies = sum(1 for c in out if c.get("parent_comment_id"))
         summary = {
-            "comments_available": self.m.get("comment_count"),
+            "comments_available": available,
             "comments_extracted": len(out),
-            "coverage_percent": (round(len(out) / self.m["comment_count"] * 100, 1)
-                                 if self.m.get("comment_count") else None),
+            "top_level_extracted": len(out) - replies,
+            "replies_extracted": replies,
+            "coverage_percent": round(len(out) / available * 100, 1) if available else None,
+            "collection_method": self.m.get("comments_source"),
         }
+        if available and len(out) < available and self.m.get("comments_source") == "api" \
+                and self.opts.max_comments_per_post is None:
+            # Everything the API pages through was taken; the rest of Instagram's
+            # count is comments it does not serve (filtered/hidden/restricted/deleted).
+            summary["not_served_by_instagram"] = available - len(out)
         if self.opts.perform_sentiment_analysis:
             summary["sentiment_distribution"] = dict(counts)
         return out, summary
@@ -313,7 +324,8 @@ def _post_record(model: dict, request: ScrapeJobRequest, run_id: str) -> SocialM
     ctx = _PostContext(model, request, opts)
     scraped_at = model.get("scraped_at") or _now_iso()
     caption = ctx.caption or None
-    language = detect_language(caption)
+    # Noise-aware detection (codes/prices/hashtags removed), request language as fallback.
+    language = parsing.detect_post_language(caption, request.search.language)
     record_id = identifiers.record_id(PLATFORM)
     fingerprint = caption_fingerprint(caption)
     content_hash = identifiers.content_hash(PLATFORM, fingerprint or model.get("shortcode") or "")
