@@ -5,6 +5,8 @@ import asyncio
 from pymongo.errors import DuplicateKeyError
 
 from app.core import identifiers
+from app.core.config import settings
+from app.storage import local_state
 from app.storage.database import get_db
 
 _CONTEXT_ID = "default"
@@ -22,6 +24,14 @@ class ProvisioningRepository:
         return get_db().provisioning
 
     async def get_or_create_context(self) -> dict:
+        if not settings.use_mongodb:
+            # Local-only mode: the file is the cache (not memoised here, so a
+            # changed jobs_dir is honoured).
+            return local_state.provisioning_context(lambda: {
+                "_id": _CONTEXT_ID,
+                "tenant_id": identifiers.tenant_id(),
+                "project_id": identifiers.project_id(),
+            })
         global _cached_context
         if _cached_context is not None:
             return _cached_context
