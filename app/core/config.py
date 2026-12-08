@@ -45,15 +45,11 @@ class Settings(BaseSettings):
     us_route_max_retries: int = 2
     us_ip_validation_enabled: bool = True
     us_ip_check_url: str = "https://ipinfo.io/json"
-    # Bounded retries of the IP-validation check itself (a transient check
-    # failure, e.g. a slow ipinfo.io response, used to abandon an otherwise
-    # working proxy/VPN route immediately) before that route is given up on.
+
     us_ip_validation_max_retries: int = 2
 
     rotate_user_agents: bool = True
-    # Default 1 (fully sequential) for both -- not yet live-validated for
-    # anti-bot impact under concurrency (same reasoning as Samsung's
-    # equivalent setting).
+    # Default 1 (sequential) -- not yet live-validated under concurrency.
     walmart_product_concurrency: int = 1
     bestbuy_product_concurrency: int = 1
     # Previously only a dataclass default, never wired from settings, so it
@@ -108,19 +104,12 @@ class Settings(BaseSettings):
     language_workers: int | None = None
     resume_completed_within_hours: float = 24.0
 
-    # Whole-job auto-retry: if a job fails with a transient error (browser
-    # crash, CDP connect timeout, network blip), the orchestrator re-runs it
-    # under the same job_id automatically (platforms with incremental storage
-    # resume from checkpoint rather than restarting). Never retries a known
-    # non-retryable condition such as an explicit rate-limit cooldown, where
-    # retrying immediately would only extend the block.
+    # Auto-retry a job that failed with a transient error (browser crash,
+    # CDP timeout, network blip) under the same job_id.
     job_auto_retry_max: int = 2
     job_auto_retry_backoff_seconds: float = 30.0
 
-    # On shutdown, the inline executor's in-flight jobs (tracked in
-    # job_manager._INLINE_TASKS) are given up to this long to finish on their
-    # own before the process exits. A restart with no drain previously killed
-    # whatever was running outright, discarding all progress on that job.
+    # Grace period for in-flight inline jobs to finish before shutdown kills them.
     shutdown_drain_seconds: float = 60.0
 
     alibaba_max_retries: int = 3

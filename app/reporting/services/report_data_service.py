@@ -17,8 +17,10 @@ from app.core.logging import get_logger
 from app.reporting import AGGREGATION_VERSION
 from app.reporting.nlp.aspect_extractor import extract_aspects, extract_complaints
 from app.reporting.nlp.sentiment_classifier import classify
+from app.reporting.repositories.review_sentiment_repository import ReviewSentimentRepository
 from app.reporting.schemas.report_request import SummaryFiltersIn
-from app.reporting.utils.report_helpers import parse_review_date
+from app.reporting.schemas.review_sentiment import ReviewSentiment
+from app.reporting.utils.report_helpers import now_iso, parse_review_date
 from app.storage.database import get_db
 
 _log = get_logger("reporting.data")
@@ -38,6 +40,9 @@ class DataBundle:
 
 
 class ReportDataService:
+    def __init__(self) -> None:
+        self.sentiments = ReviewSentimentRepository()
+
     @property
     def _db(self):
         return get_db()
@@ -87,6 +92,8 @@ class ReportDataService:
         end: date | None = dr.end if dr else None
 
         enriched: list[dict] = []
+        sentiment_rows: list[ReviewSentiment] = []
+        computed_at = now_iso()
         products_seen: set[tuple[str, str]] = set()
         count = 0
         last_seen_max = ""
@@ -123,11 +130,15 @@ class ReportDataService:
                 rating = None
             text = rv.get("review_text") or rv.get("title") or ""
             sentiment = classify(rating, text)
+            aspects = extract_aspects(text, sentiment)
+            complaints = extract_complaints(text, sentiment)
+            review_id = str(rv.get("review_id") or rv.get("_id"))
+            platform = rv.get("platform")
 
             enriched.append({
-                "review_id": rv.get("review_id") or rv.get("_id"),
+                "review_id": review_id,
                 "source_record_id": rv.get("source_record_id"),
-                "platform": rv.get("platform"),
+                "platform": platform,
                 "product_id": rv.get("product_id"),
                 "brand": brand,
                 "category": category,
@@ -144,19 +155,42 @@ class ReportDataService:
                 "helpful_votes": rv.get("helpful_votes"),
                 "language": rv.get("language"),
                 "sentiment": sentiment,
-                "aspects": extract_aspects(text, sentiment),
-                "complaints": extract_complaints(text, sentiment),
+                "aspects": aspects,
+                "complaints": complaints,
             })
+            sentiment_rows.append(ReviewSentiment(
+                # review_id alone is not always globally unique: a pre-fix
+                # Best Buy/Walmart generated id (app/tools/audit_generated_review_ids.py)
+                # hashes reviewer+date+text but not product_id, so the same
+                # value can legitimately appear under two different products.
+                _id=f"{platform}:{rv.get('product_id')}:{review_id}",
+                review_id=review_id,
+                tenant_id=filters.tenant_id,
+                project_id=filters.project_id,
+                platform=platform,
+                product_id=rv.get("product_id"),
+                brand=brand,
+                category=category,
+                rating=rating,
+                sentiment=sentiment,
+                aspects=aspects,
+                complaints=complaints,
+                review_date=d.isoformat() if d else None,
+                language=rv.get("language"),
+                aggregation_version=AGGREGATION_VERSION,
+                computed_at=computed_at,
+            ))
             products_seen.add(key)
 
+        written = await self.sentiments.upsert_many(sentiment_rows)
         sig_src = (
             f"{filters.model_dump_json()}|{AGGREGATION_VERSION}|"
             f"n={len(enriched)}|scan={count}|ls={last_seen_max}"
         )
         signature = "snap:" + hashlib.sha256(sig_src.encode()).hexdigest()[:24]
         _log.info(
-            "event=data_fetched scanned=%d matched=%d products=%d",
-            count, len(enriched), len(products_seen),
+            "event=data_fetched scanned=%d matched=%d products=%d sentiments_stored=%d",
+            count, len(enriched), len(products_seen), written,
         )
         return DataBundle(
             reviews=enriched,
