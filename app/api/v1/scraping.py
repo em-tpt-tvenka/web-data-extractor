@@ -7,6 +7,7 @@ from app.schemas.scraping import (
     _AMAZON_REQUEST_EXAMPLE,
     _INSTAGRAM_REQUEST_EXAMPLE,
     _REQUEST_EXAMPLE,
+    _TWITTER_REQUEST_EXAMPLE,
     JobCreatedResponse,
     ScrapeJobRequest,
 )
@@ -51,6 +52,10 @@ _EXAMPLES = {
                 }
             },
         },
+    },
+    "twitter": {
+        "summary": "Twitter/X electronics social media scrape",
+        "value": _TWITTER_REQUEST_EXAMPLE,
     },
 }
 

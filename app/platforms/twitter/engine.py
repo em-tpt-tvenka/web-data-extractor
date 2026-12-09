@@ -1,0 +1,1730 @@
+from __future__ import annotations
+
+import asyncio
+import random
+import re
+from dataclasses import dataclass, field
+from datetime import date, datetime, timezone
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlencode, urljoin, urlparse
+
+from playwright.async_api import (
+    BrowserContext,
+    Error as PlaywrightError,
+    Locator,
+    Page,
+    Response,
+    TimeoutError as PlaywrightTimeoutError,
+    async_playwright,
+)
+
+from app.core.config import settings
+from app.core.exceptions import ScrapingError
+from app.core.logging import get_logger
+from app.platforms.browser import proxy_settings, random_user_agent
+from app.platforms.browser_launch import with_chrome_fallback
+from app.platforms.twitter.auth import ensure_authenticated
+from app.platforms.twitter.analysis import (
+    account_post_counts,
+    classify_account,
+    engagement_rate,
+    extract_brand,
+    extract_price,
+    extract_product_specs,
+    product_relevance,
+    review_category,
+    sentiment,
+)
+from app.platforms.twitter.transcription import VideoTranscriptionError, transcribe_video
+
+_log = get_logger("twitter.engine")
+
+_STEALTH = """
+Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+window.chrome = { runtime: {} };
+"""
+
+_TWITTER_HOSTS = {"x.com", "www.x.com", "twitter.com", "www.twitter.com", "t.co", "mobile.twitter.com"}
+
+
+def _parse_twitter_date(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    for fmt in ("%a %b %d %H:%M:%S %z %Y",):
+        try:
+            return datetime.strptime(raw, fmt).astimezone(timezone.utc).isoformat()
+        except ValueError:
+            pass
+    try:
+        return datetime.fromisoformat(raw.replace("Z", "+00:00")).astimezone(timezone.utc).isoformat()
+    except ValueError:
+        return None
+
+
+def _normalize_external_url(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    candidate = raw.strip().rstrip(".,;:!?)")
+    if not candidate or candidate.startswith(("@", "#", "/")):
+        return None
+    if not re.match(r"^https?://", candidate, re.I):
+        if re.match(r"^[a-z0-9.-]+\.[a-z]{2,}(?:/\S*)?$", candidate, re.I):
+            candidate = f"https://{candidate}"
+        else:
+            return None
+    parsed = urlparse(candidate)
+    host = (parsed.hostname or "").lower()
+    if not host or host in _TWITTER_HOSTS or host.endswith(".twimg.com"):
+        return None
+    return candidate
+
+
+async def _first_visible_locator(
+    root: Page | Locator, selectors: tuple[str, ...], timeout_ms: int
+) -> Locator | None:
+    for selector in selectors:
+        locator = root.locator(selector)
+        try:
+            await locator.first.wait_for(state="visible", timeout=timeout_ms)
+        except PlaywrightTimeoutError:
+            continue
+        return locator
+    return None
+
+
+def _parse_count(value: str | None) -> int | None:
+    if not value:
+        return None
+    match = re.search(r"([\d,.]+)\s*([KMB])?", value, re.I)
+    if not match:
+        return None
+    try:
+        number = float(match.group(1).replace(",", ""))
+    except ValueError:
+        return None
+    multiplier = {"K": 1_000, "M": 1_000_000, "B": 1_000_000_000}.get(
+        (match.group(2) or "").upper(), 1
+    )
+    return int(number * multiplier)
+
+
+def _visible_reply_text(full_text: str, display_range: Any) -> str:
+    """Drop the leading "@user @user" reply prefix X hides in the app.
+
+    ``display_text_range`` marks the visible part; only a prefix made purely of
+    @mentions is removed, so post text is never cut."""
+    text = full_text.strip()
+    if not (isinstance(display_range, list) and display_range and isinstance(display_range[0], int)):
+        return text
+    start = display_range[0]
+    prefix = full_text[:start]
+    if start > 0 and re.fullmatch(r"(?:\s*@\w+)+\s*", prefix):
+        return full_text[start:].strip()
+    return text
+
+
+def _first_not_none(*values: Any) -> Any:
+    return next((value for value in values if value is not None), None)
+
+
+def _gql_screen_name(user: dict[str, Any]) -> str:
+    """@handle of a GraphQL User node (X moved it from ``legacy`` to ``core``)."""
+    legacy = user.get("legacy") or {}
+    core = user.get("core") or {}
+    return str(legacy.get("screen_name") or core.get("screen_name") or "").strip()
+
+
+_ENGAGEMENT_KEYS = ("comments", "reposts", "quotes", "likes", "bookmarks", "views")
+
+_METRIC_RE = re.compile(
+    r"([\d][\d,.]*\s*[KMB]?)\s+"
+    r"(repl(?:y|ies)|reposts?|retweets?|quotes?|quote posts?|likes?|bookmarks?|views?)\b",
+    re.I,
+)
+
+
+def _metrics_from_label(label: str) -> dict[str, int]:
+    """Counts from X aria-labels, e.g. the action bar's
+    "12 replies, 30 reposts, 451 likes, 9 bookmarks, 20482 views"."""
+    metrics: dict[str, int] = {}
+    for match in _METRIC_RE.finditer(label or ""):
+        count = _parse_count(match.group(1))
+        if count is None:
+            continue
+        kind = match.group(2).lower()
+        key = (
+            "comments" if kind.startswith("repl") else
+            "quotes" if kind.startswith("quote") else
+            "reposts" if kind.startswith(("repost", "retweet")) else
+            "likes" if kind.startswith("like") else
+            "bookmarks" if kind.startswith("bookmark") else
+            "views"
+        )
+        metrics.setdefault(key, count)
+    return metrics
+
+
+def _merge_engagement_counts(
+    dom_metrics: dict[str, int], graphql_metrics: dict[str, int], *, dom_is_complete: bool = False
+) -> dict[str, int]:
+    """Combine the counts X renders with the GraphQL payload counts.
+
+    When the DOM action bar label was read (``dom_is_complete``) it is exactly
+    what X displays for the post, so it wins; GraphQL only fills metrics the
+    label does not carry. Otherwise GraphQL (exact integers) wins over the
+    per-button labels, which X sometimes omits or abbreviates.
+    """
+    graphql_metrics = {k: v for k, v in graphql_metrics.items() if v is not None}
+    if dom_is_complete:
+        return {**graphql_metrics, **dom_metrics}
+    merged = dict(dom_metrics)
+    for key, value in graphql_metrics.items():
+        # A stale payload's 0 must not erase a real count the page shows.
+        if value == 0 and (merged.get(key) or 0) > 0:
+            continue
+        merged[key] = value
+    return merged
+
+
+def _profile_counts_from_links(links: list[dict[str, str]], handle: str) -> dict[str, int | None]:
+    follower_count = None
+    following_count = None
+    posts_count = None
+    normalized_handle = handle.casefold()
+    for link in links:
+        parts = link.get("path", "").strip("/").casefold().split("/")
+        text = link.get("text") or ""
+        label = link.get("label") or ""
+        if len(parts) == 1 and parts[0] == normalized_handle and "post" in (
+            text or label
+        ).casefold():
+            posts_count = _parse_count(text) or _parse_count(label)
+        elif len(parts) == 2 and parts[0] == normalized_handle:
+            if parts[1] in {"followers", "verified_followers"}:
+                follower_count = _parse_count(text) or _parse_count(label)
+            elif parts[1] == "following":
+                following_count = _parse_count(text) or _parse_count(label)
+    return {
+        "follower_count": follower_count,
+        "following_count": following_count,
+        "posts_count": posts_count,
+    }
+
+
+@dataclass(frozen=True)
+class TwitterEngineConfig:
+    search_text: str
+    search_product: str
+    search_brand: str | None
+    search_category: str | None
+    search_keywords: list[str]
+    product_aliases: list[str]
+    min_relevance_score: float
+    max_products: int
+    max_pages: int
+    search_tab: str
+    start_date: date
+    end_date: date
+    exclude_keywords: list[str]
+    include_images: bool
+    include_videos: bool
+    include_engagement: bool
+    include_product_urls: bool
+    remove_duplicates: bool
+    include_comments: bool
+    max_comments_per_post: int
+    include_reviews: bool
+    include_sentiment_analysis: bool
+    filter_unrelated_tweets: bool
+    filter_unrelated_replies: bool
+    collect_commenter_profiles: bool
+    collect_author_followers: bool
+    collect_verified_status: bool
+    calculate_engagement_rate: bool
+    detect_influencer: bool
+    scrape_account_details: bool
+    influencer_min_followers: int
+    base_url: str
+    headless: bool
+    browser_channel: str
+    profile_dir: str
+    nav_timeout_ms: int
+    captcha_wait_seconds: int
+    include_product_specs: bool = True
+    min_price: float | None = None
+    max_price: float | None = None
+    currency: str | None = None
+    require_price: bool = False
+    target_accounts: list[str] = field(default_factory=list)
+    include_quote_tweets: bool = False
+    transcribe_videos: bool = True
+    transcription_language: str | None = None
+
+
+class TwitterEngine:
+    def __init__(self, config: TwitterEngineConfig):
+        self.cfg = config
+        self.warnings: list[str] = []
+        self._gql_tweets: dict[str, dict[str, Any]] = {}
+        self._gql_users: dict[str, dict[str, Any]] = {}
+        self._graphql_tasks: set[asyncio.Task] = set()
+        self.video_transcription_stats = {
+            "attempted": 0,
+            "completed": 0,
+            "failed": 0,
+            "no_speech_detected": 0,
+        }
+        self.relevance_stats = {
+            "evaluated": 0,
+            "accepted": 0,
+            "rejected": 0,
+            "rejection_samples": [],
+        }
+        self.reply_collection_stats = {
+            "collected": 0,
+            "conversation_mismatch": 0,
+            "conversation_id_missing": 0,
+            "duplicates": 0,
+            "mismatch_samples": [],
+        }
+
+    async def _goto_with_retry(self, page: Page, url: str, tweet_id: str | None = None) -> Response | None:
+        last_error: PlaywrightError | None = None
+        for attempt in range(3):
+            try:
+                response = await page.goto(url, wait_until="domcontentloaded")
+                if response and response.status == 429:
+                    _log.warning(
+                        "event=twitter_rate_limited tweet_id=%s attempt=%d url=%s",
+                        tweet_id or "search",
+                        attempt + 1,
+                        url,
+                    )
+                    if attempt < 2:
+                        await asyncio.sleep(random.uniform(2, 5))
+                        continue
+                    raise ScrapingError(
+                        f"X rate-limited tweet {tweet_id or 'search'} after 3 attempts."
+                    )
+                if response and response.status >= 500:
+                    if attempt < 2:
+                        _log.warning(
+                            "event=twitter_http_retry tweet_id=%s attempt=%d status=%d",
+                            tweet_id or "search",
+                            attempt + 1,
+                            response.status,
+                        )
+                        await asyncio.sleep(random.uniform(2, 5))
+                        continue
+                    raise ScrapingError(
+                        f"X returned HTTP {response.status} for tweet {tweet_id or 'search'} after 3 attempts."
+                    )
+                if response and response.status in {401, 403, 404}:
+                    raise ScrapingError(
+                        f"X returned HTTP {response.status}; tweet {tweet_id or 'search'} is unavailable."
+                    )
+                current_url = (getattr(page, "url", "") or "").casefold()
+                if "/i/flow/login" in current_url or current_url.rstrip("/").endswith("/login"):
+                    raise ScrapingError(
+                        f"X displayed a login wall while loading tweet {tweet_id or 'search'}."
+                    )
+                return response
+            except PlaywrightError as exc:
+                last_error = exc
+                _log.warning(
+                    "event=twitter_navigation_retry tweet_id=%s attempt=%d error=%s",
+                    tweet_id or "search",
+                    attempt + 1,
+                    exc,
+                )
+                if attempt < 2:
+                    await asyncio.sleep(random.uniform(2, 5))
+        if last_error is not None:
+            raise last_error
+        return None
+
+    def _attach_graphql_listener(self, page: Page) -> None:
+        if not hasattr(page, "on"):
+            return
+
+        async def _on_response(response: Response) -> None:
+            url = response.url or ""
+            if "/i/api/graphql/" not in url and "/graphql/" not in url:
+                return
+            if response.status != 200:
+                return
+            try:
+                payload = await response.json()
+            except Exception as exc:
+                _log.warning(
+                    "event=twitter_graphql_parse_failed url=%s error=%s",
+                    url,
+                    exc,
+                )
+                return
+            self._ingest_graphql_node(payload)
+
+        def _schedule_response(response: Response) -> None:
+            task = asyncio.create_task(_on_response(response))
+            self._graphql_tasks.add(task)
+            task.add_done_callback(self._graphql_tasks.discard)
+
+        page.on("response", _schedule_response)
+
+    async def _flush_graphql_responses(self) -> None:
+        await asyncio.sleep(0)
+        pending = tuple(self._graphql_tasks)
+        if pending:
+            await asyncio.gather(*pending)
+
+    def _ingest_graphql_node(self, node: Any) -> None:
+        if isinstance(node, list):
+            for item in node:
+                self._ingest_graphql_node(item)
+            return
+        if not isinstance(node, dict):
+            return
+
+        typename = node.get("__typename")
+        if typename == "User" or (
+            isinstance(node.get("legacy"), dict)
+            and "screen_name" in node["legacy"]
+            and "followers_count" in node["legacy"]
+        ):
+            self._ingest_gql_user(node)
+
+        if typename == "Tweet" or (
+            isinstance(node.get("legacy"), dict)
+            and "full_text" in node["legacy"]
+            and node.get("rest_id")
+        ):
+            self._ingest_gql_tweet(node)
+
+        for value in node.values():
+            if isinstance(value, (dict, list)):
+                self._ingest_graphql_node(value)
+
+    def _ingest_gql_user(self, node: dict[str, Any]) -> None:
+        legacy = node.get("legacy") or {}
+        core = node.get("core") or {}
+        handle = _gql_screen_name(node)
+        if not handle:
+            return
+        website = None
+        url_entities = ((legacy.get("entities") or {}).get("url") or {}).get("urls") or []
+        if url_entities and isinstance(url_entities[0], dict):
+            website = url_entities[0].get("expanded_url") or url_entities[0].get("url")
+        if not website:
+            website = legacy.get("url")
+        prof = node.get("professional") or {}
+        prof_cats = [c.get("name") for c in (prof.get("category") or []) if isinstance(c, dict) and c.get("name")]
+        location = legacy.get("location")
+        if not location and isinstance(node.get("location"), dict):
+            location = node["location"].get("location")
+        avatar = (
+            legacy.get("profile_image_url_https")
+            or (node.get("avatar") or {}).get("image_url")
+            or ""
+        )
+        verification = node.get("verification") or {}
+        # X moved user counts out of ``legacy`` into ``relationship_counts`` /
+        # ``tweet_counts`` (exact integers); read both shapes.
+        relationship = node.get("relationship_counts") or {}
+        tweet_counts = node.get("tweet_counts") or {}
+        user_data = {
+            "user_id": str(node.get("rest_id")) if node.get("rest_id") else None,
+            "username": handle,
+            "display_name": legacy.get("name") or core.get("name"),
+            "profile_url": f"{self.cfg.base_url.rstrip('/')}/{handle}",
+            "bio": legacy.get("description") or (node.get("profile_bio") or {}).get("description"),
+            "follower_count": _first_not_none(
+                legacy.get("followers_count"), relationship.get("followers")
+            ),
+            "following_count": _first_not_none(
+                legacy.get("friends_count"), relationship.get("following")
+            ),
+            "posts_count": _first_not_none(
+                legacy.get("statuses_count"), tweet_counts.get("tweets")
+            ),
+            "location": location or None,
+            "website": website,
+            "joined_at": _parse_twitter_date(legacy.get("created_at") or core.get("created_at")),
+            "is_verified": bool(
+                node.get("is_blue_verified")
+                or legacy.get("verified")
+                or verification.get("verified")
+            ),
+            "verified_type": legacy.get("verified_type") or verification.get("verified_type"),
+            "professional_category": prof_cats[0] if prof_cats else None,
+            "profile_image_url": avatar.replace("_normal.", "_400x400.") or None,
+            "profile_banner_url": legacy.get("profile_banner_url"),
+        }
+        existing = self._gql_users.get(handle.casefold()) or {}
+        merged = {**existing, **{k: v for k, v in user_data.items() if v is not None}}
+        self._gql_users[handle.casefold()] = merged
+
+    def _ingest_gql_tweet(self, node: dict[str, Any]) -> None:
+        tweet_id = str(node.get("rest_id") or "").strip()
+        legacy = node.get("legacy") or {}
+        if not tweet_id:
+            tweet_id = str(legacy.get("id_str") or "").strip()
+        if not tweet_id:
+            return
+
+        note_text = (
+            ((node.get("note_tweet") or {}).get("note_tweet_results") or {}).get("result") or {}
+        ).get("text")
+        text = (note_text or legacy.get("full_text") or "").strip()
+        if not note_text:
+            text = _visible_reply_text(legacy.get("full_text") or "", legacy.get("display_text_range"))
+
+        user_result = ((node.get("core") or {}).get("user_results") or {}).get("result") or {}
+        if isinstance(user_result, dict) and user_result:
+            self._ingest_gql_user(user_result)
+        user_legacy = user_result.get("legacy") or {}
+        user_core = user_result.get("core") or {}
+        author_handle = _gql_screen_name(user_result) or None
+        author_name = (user_legacy.get("name") or user_core.get("name") or "").strip() or None
+        author_user_id = str(user_result.get("rest_id")) if user_result.get("rest_id") else None
+        author_followers = _first_not_none(
+            user_legacy.get("followers_count"),
+            (user_result.get("relationship_counts") or {}).get("followers"),
+        )
+
+        images: list[str] = []
+        videos: list[str] = []
+        gifs: list[str] = []
+        media_items: list[dict[str, Any]] = []
+        media_alt_texts: list[str] = []
+        media_list = (legacy.get("extended_entities") or legacy.get("entities") or {}).get("media") or []
+        for item in media_list:
+            if not isinstance(item, dict):
+                continue
+            mtype = item.get("type")
+            alt_text = item.get("ext_alt_text") or item.get("alt_text")
+            if alt_text:
+                media_alt_texts.append(str(alt_text))
+            thumbnail_url = item.get("media_url_https")
+            if mtype == "photo":
+                if thumbnail_url:
+                    images.append(thumbnail_url)
+                    media_items.append(
+                        {"media_type": "image", "url": thumbnail_url, "thumbnail_url": None}
+                    )
+            elif mtype in {"video", "animated_gif"}:
+                variants = (item.get("video_info") or {}).get("variants") or []
+                mp4s = [v for v in variants if isinstance(v, dict) and v.get("content_type") == "video/mp4" and v.get("url")]
+                if mp4s:
+                    mp4s.sort(key=lambda v: v.get("bitrate") or 0, reverse=True)
+                    media_url = mp4s[0]["url"]
+                else:
+                    media_url = thumbnail_url
+                if media_url:
+                    if mtype == "animated_gif":
+                        gifs.append(media_url)
+                    else:
+                        videos.append(media_url)
+                    media_items.append(
+                        {
+                            "media_type": "gif" if mtype == "animated_gif" else "video",
+                            "url": media_url,
+                            "thumbnail_url": thumbnail_url,
+                        }
+                    )
+
+        product_urls: list[str] = []
+        for url_obj in (legacy.get("entities") or {}).get("urls") or []:
+            if isinstance(url_obj, dict):
+                expanded = _normalize_external_url(url_obj.get("expanded_url") or url_obj.get("url"))
+                if expanded:
+                    product_urls.append(expanded)
+
+        views = node.get("views")
+        views_raw = views.get("count") if isinstance(views, dict) else None
+        views_count = _parse_count(str(views_raw)) if views_raw is not None else None
+        if views_count is None:
+            for key in ("view_count", "views_count"):
+                views_raw = legacy.get(key)
+                views_count = _parse_count(str(views_raw)) if views_raw is not None else None
+                if views_count is not None:
+                    break
+        # X's displayed "Reposts" count is retweets + quote posts (verified
+        # against the action bar), so the same sum is used here.
+        reposts = None
+        if legacy.get("retweet_count") is not None:
+            reposts = int(legacy["retweet_count"]) + int(legacy.get("quote_count") or 0)
+        engagement = {
+            "likes": legacy.get("favorite_count"),
+            "comments": legacy.get("reply_count"),
+            "reposts": reposts,
+            "quotes": legacy.get("quote_count"),
+            "views": views_count,
+            "bookmarks": legacy.get("bookmark_count"),
+        }
+        engagement = {k: v for k, v in engagement.items() if v is not None}
+        # "Who can reply" restriction: X still shows the post but limits replies.
+        comments_disabled = bool(
+            legacy.get("conversation_control") or node.get("conversation_control")
+        ) if ("full_text" in legacy) else None
+
+        tweet_data = {
+            "post_id": tweet_id,
+            "text": text,
+            "published_at": _parse_twitter_date(legacy.get("created_at")),
+            "author_name": author_name,
+            "author_handle": author_handle,
+            "author_user_id": author_user_id,
+            "author_followers": author_followers,
+            "comments_disabled": comments_disabled,
+            "author_following_count": _first_not_none(user_legacy.get("friends_count"), (user_result.get("relationship_counts") or {}).get("following")),
+            "author_posts_count": _first_not_none(user_legacy.get("statuses_count"), (user_result.get("tweet_counts") or {}).get("tweets")),
+            "in_reply_to_status_id": legacy.get("in_reply_to_status_id_str"),
+            "conversation_id": (
+                str(legacy.get("conversation_id_str") or legacy.get("conversation_id"))
+                if legacy.get("conversation_id_str") or legacy.get("conversation_id")
+                else None
+            ),
+            "is_retweet": bool(
+                legacy.get("retweeted_status_id_str")
+                or legacy.get("retweeted_status_result")
+                or node.get("retweeted_status_result")
+            ),
+            "is_quote_tweet": bool(
+                legacy.get("is_quote_status")
+                or legacy.get("quoted_status_id_str")
+                or legacy.get("quoted_status_result")
+            ),
+            "author_profile": (
+                self._gql_users.get(author_handle.casefold(), {})
+                if author_handle
+                else {}
+            ),
+            "engagement": engagement,
+            "images": list(dict.fromkeys(images)),
+            "videos": list(dict.fromkeys(videos)),
+            "gifs": list(dict.fromkeys(gifs)),
+            "media": media_items,
+            "media_alt_texts": list(dict.fromkeys(media_alt_texts)),
+            "product_urls": list(dict.fromkeys(product_urls)),
+        }
+        existing = self._gql_tweets.get(tweet_id) or {}
+        merged = dict(existing)
+        for key, value in tweet_data.items():
+            if key == "engagement":
+                merged[key] = {**(existing.get(key) or {}), **value}
+            elif key == "media":
+                items = [*(existing.get(key) or []), *value]
+                unique_items: list[dict[str, Any]] = []
+                seen_items: set[tuple[str, str]] = set()
+                for item in items:
+                    item_key = (str(item.get("media_type")), str(item.get("url")))
+                    if item_key not in seen_items:
+                        seen_items.add(item_key)
+                        unique_items.append(item)
+                merged[key] = unique_items
+            elif key in {"images", "videos", "gifs", "media", "media_alt_texts", "product_urls"}:
+                merged[key] = list(dict.fromkeys([*(existing.get(key) or []), *value]))
+            elif value is not None and value != "" and value != {}:
+                merged[key] = value
+        self._gql_tweets[tweet_id] = merged
+
+    async def run(self) -> list[dict]:
+        async with async_playwright() as pw:
+            proxy = proxy_settings("twitter")
+            args = ["--disable-blink-features=AutomationControlled"]
+
+            async def launch():
+                Path(self.cfg.profile_dir).mkdir(parents=True, exist_ok=True)
+                return await pw.chromium.launch_persistent_context(
+                    self.cfg.profile_dir,
+                    channel=self.cfg.browser_channel,
+                    chromium_sandbox=True,
+                    headless=self.cfg.headless,
+                    proxy=proxy,
+                    viewport={"width": 1440, "height": 900},
+                    args=args,
+                )
+
+            context = await with_chrome_fallback(
+                launch,
+                platform="twitter",
+                pw=pw,
+                profile_dir=self.cfg.profile_dir,
+                headless=self.cfg.headless,
+                user_agent=random_user_agent(),
+                proxy=proxy,
+                viewport={"width": 1440, "height": 900},
+                extra_args=args,
+            )
+            await context.add_init_script(_STEALTH)
+            try:
+                page = context.pages[0] if context.pages else await context.new_page()
+                page.set_default_navigation_timeout(self.cfg.nav_timeout_ms)
+                self._attach_graphql_listener(page)
+                authenticated = await ensure_authenticated(
+                    context,
+                    page,
+                    base_url=self.cfg.base_url,
+                    username=settings.twitter_username,
+                    password=settings.twitter_password,
+                    email=settings.twitter_email,
+                    auth_token=settings.twitter_auth_token,
+                    ct0=settings.twitter_ct0,
+                    headless=self.cfg.headless,
+                    captcha_wait_seconds=self.cfg.captcha_wait_seconds,
+                )
+                if not authenticated:
+                    raise ScrapingError(
+                        "Twitter/X requires an authenticated browser session. Run "
+                        "`python -m app.platforms.twitter.auth` once with a visible browser."
+                    )
+
+                posts: list[dict] = []
+                seen_ids: set[str] = set()
+
+                if self.cfg.max_pages > 0 or not self.cfg.target_accounts:
+                    search_url = self._search_url()
+                    await self._goto_with_retry(page, search_url)
+                    await page.wait_for_timeout(300)
+                    await self._flush_graphql_responses()
+                    articles = await _first_visible_locator(
+                        page,
+                        ("article[data-testid='tweet']", "article"),
+                        self.cfg.nav_timeout_ms,
+                    )
+                    if articles is None:
+                        self.warnings.append("X returned no visible posts for this search.")
+                    else:
+                        await self._flush_graphql_responses()
+                        page_limit = self.cfg.max_pages if self.cfg.max_pages > 0 else 50
+                        stalled_scrolls = 0
+                        for page_number in range(page_limit):
+                            before_seen = len(seen_ids)
+                            count = await articles.count()
+                            for index in range(count):
+                                article = articles.nth(index)
+                                try:
+                                    post = await self._extract_post(article)
+                                except Exception as exc:
+                                    tweet_id = await self._loggable_tweet_id(article)
+                                    _log.error(
+                                        "event=twitter_post_extract_failed tweet_id=%s error=%s",
+                                        tweet_id,
+                                        exc,
+                                    )
+                                    continue
+                                if not post or post["post_id"] in seen_ids:
+                                    continue
+                                seen_ids.add(post["post_id"])
+                                if not self._is_searchable_original(post):
+                                    continue
+                                if not self._matches_filters(post):
+                                    continue
+                                posts.append(post)
+                                if len(posts) >= self.cfg.max_products:
+                                    break
+
+                            if len(posts) >= self.cfg.max_products:
+                                break
+                            if page_number + 1 >= page_limit:
+                                break
+                            stalled_scrolls = stalled_scrolls + 1 if len(seen_ids) == before_seen else 0
+                            if stalled_scrolls >= 3:
+                                break
+                            await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+                            await asyncio.sleep(random.uniform(2, 5))
+                            await self._flush_graphql_responses()
+
+                if self.cfg.target_accounts and len(posts) < self.cfg.max_products:
+                    for handle in self.cfg.target_accounts:
+                        if len(posts) >= self.cfg.max_products:
+                            break
+                        account_url = f"{self.cfg.base_url.rstrip('/')}/{handle}"
+                        try:
+                            await self._goto_with_retry(page, account_url)
+                            articles = await _first_visible_locator(
+                                page,
+                                ("article[data-testid='tweet']", "article"),
+                                min(self.cfg.nav_timeout_ms, 10_000),
+                            )
+                            if articles is None:
+                                continue
+                            await self._flush_graphql_responses()
+                            count = await articles.count()
+                            for index in range(count):
+                                article = articles.nth(index)
+                                try:
+                                    post = await self._extract_post(article)
+                                except Exception as exc:
+                                    tweet_id = await self._loggable_tweet_id(article)
+                                    _log.error(
+                                        "event=twitter_post_extract_failed tweet_id=%s handle=%s error=%s",
+                                        tweet_id,
+                                        handle,
+                                        exc,
+                                    )
+                                    continue
+                                if not post or post["post_id"] in seen_ids:
+                                    continue
+                                seen_ids.add(post["post_id"])
+                                if not self._is_searchable_original(post):
+                                    continue
+                                if not self._matches_filters(post):
+                                    continue
+                                posts.append(post)
+                                if len(posts) >= self.cfg.max_products:
+                                    break
+                        except (PlaywrightError, ScrapingError) as exc:
+                            self.warnings.append(f"Could not read account timeline for @{handle}: {exc}")
+                            _log.error(
+                                "event=twitter_account_timeline_failed tweet_id=unknown handle=%s error=%s",
+                                handle,
+                                exc,
+                            )
+
+                if posts and (
+                    self.cfg.include_comments
+                    or self.cfg.scrape_account_details
+                    or self.cfg.collect_author_followers
+                    or self.cfg.detect_influencer
+                    or self.cfg.transcribe_videos
+                ):
+                    await self._enrich_posts(context, posts)
+                posts[:] = [post for post in posts if not post.get("_unavailable")]
+                return posts
+            finally:
+                await context.close()
+
+    async def _enrich_posts(self, context: BrowserContext, posts: list[dict]) -> None:
+        page = await context.new_page()
+        page.set_default_navigation_timeout(self.cfg.nav_timeout_ms)
+        self._attach_graphql_listener(page)
+        profile_cache: dict[str, dict | None] = {}
+        transcript_cache: dict[str, dict] = {}
+        try:
+            for post in posts:
+                handle = post.get("author_handle")
+                if handle:
+                    cache_key = handle.casefold()
+                    if cache_key not in profile_cache:
+                        try:
+                            profile_cache[cache_key] = await self._extract_profile(page, handle)
+                        except Exception as exc:
+                            profile_cache[cache_key] = None
+                            _log.error(
+                                "event=twitter_profile_extract_failed tweet_id=%s username=%s error=%s",
+                                post.get("post_id", "unknown"),
+                                handle,
+                                exc,
+                            )
+                    profile = profile_cache[cache_key]
+                    if profile:
+                        profile_data = {
+                            **(post.get("author_profile") or {}),
+                            **{key: value for key, value in profile.items() if value is not None},
+                        }
+                        followers = profile_data.get("follower_count")
+                        if followers is None:
+                            followers = post.get("author_followers")
+                        post["author_user_id"] = (
+                            profile_data.get("user_id") or post.get("author_user_id")
+                        )
+                        post["author_followers"] = (
+                            followers if self.cfg.collect_author_followers else None
+                        )
+                        if self.cfg.scrape_account_details:
+                            post["author_following_count"] = (
+                                profile_data.get("following_count")
+                                if profile_data.get("following_count") is not None
+                                else post.get("author_following_count")
+                            )
+                            post["author_posts_count"] = (
+                                profile_data.get("posts_count")
+                                if profile_data.get("posts_count") is not None
+                                else post.get("author_posts_count")
+                            )
+                            post["author_profile"] = profile_data
+                        post["_follower_count_for_classification"] = followers
+                        post["_profile_for_classification"] = profile_data
+                    elif post.get("author_followers") is not None:
+                        post["_follower_count_for_classification"] = post[
+                            "author_followers"
+                        ]
+                        if not self.cfg.collect_author_followers:
+                            post["author_followers"] = None
+
+                if self.cfg.include_comments:
+                    try:
+                        comments = await self._extract_comments(page, post)
+                    except Exception as exc:
+                        comments = []
+                        self.warnings.append(
+                            f"Could not collect replies for X post {post.get('post_id', 'unknown')}: {exc}"
+                        )
+                        _log.error(
+                            "event=twitter_reply_collection_failed tweet_id=%s error=%s",
+                            post.get("post_id", "unknown"),
+                            exc,
+                        )
+                    for comment in (
+                        comments if self.cfg.collect_commenter_profiles else []
+                    ):
+                        commenter = comment.get("commenter_username")
+                        if not commenter:
+                            continue
+                        commenter_key = commenter.casefold()
+                        if commenter_key not in profile_cache:
+                            try:
+                                profile_cache[commenter_key] = await self._extract_profile(
+                                    page, commenter
+                                )
+                            except Exception as exc:
+                                profile_cache[commenter_key] = None
+                                _log.error(
+                                    "event=twitter_commenter_profile_failed tweet_id=%s username=%s error=%s",
+                                    post.get("post_id", "unknown"),
+                                    commenter,
+                                    exc,
+                                )
+                        commenter_profile = profile_cache[commenter_key]
+                        if commenter_profile and not comment.get("author_location"):
+                            comment["author_location"] = commenter_profile.get("location")
+                        comment.pop("commenter_username", None)
+                    post["comments"] = comments
+
+                if self.cfg.transcribe_videos and post.get("videos"):
+                    transcripts = []
+                    for video_url in post["videos"]:
+                        if video_url not in transcript_cache:
+                            self.video_transcription_stats["attempted"] += 1
+                            try:
+                                transcript_cache[video_url] = await transcribe_video(
+                                    video_url,
+                                    language=self.cfg.transcription_language,
+                                )
+                                transcript_cache[video_url]["media_url"] = video_url
+                                transcript_cache[video_url]["status"] = (
+                                    transcript_cache[video_url].get("status")
+                                    or "completed"
+                                )
+                                self.video_transcription_stats[
+                                    transcript_cache[video_url]["status"]
+                                ] += 1
+                            except VideoTranscriptionError as exc:
+                                transcript_cache[video_url] = {
+                                    "media_url": video_url,
+                                    "transcript": None,
+                                    "language": None,
+                                    "status": "failed",
+                                    "error": str(exc),
+                                }
+                                self.video_transcription_stats["failed"] += 1
+                                self.warnings.append(
+                                    f"Video transcription failed for tweet "
+                                    f"{post['post_id']}: {exc}"
+                                )
+                        transcripts.append(transcript_cache[video_url])
+                    post["video_transcripts"] = transcripts
+
+            post_counts = account_post_counts(posts)
+            review_counts: dict[str, int] = {}
+            engagement_totals: dict[str, list[int]] = {}
+            for post in posts:
+                handle = (post.get("author_handle") or "").casefold()
+                if not handle:
+                    continue
+                if post.get("is_customer_review"):
+                    review_counts[handle] = review_counts.get(handle, 0) + 1
+                metrics = post.get("engagement") or {}
+                available_metrics = [
+                    metrics.get(key)
+                    for key in ("likes", "comments", "reposts", "quotes")
+                    if metrics.get(key) is not None
+                ]
+                if available_metrics:
+                    interactions = sum(int(value) for value in available_metrics)
+                    engagement_totals.setdefault(handle, []).append(interactions)
+
+            for post in posts:
+                handle = (post.get("author_handle") or "").casefold()
+                profile = (
+                    post.get("_profile_for_classification")
+                    or post.get("author_profile")
+                    or {}
+                )
+                followers = post.get("_follower_count_for_classification")
+                classification = (
+                    classify_account(
+                        display_name=post.get("author_name"),
+                        username=post.get("author_handle"),
+                        bio=profile.get("bio"),
+                        verified=profile.get("is_verified"),
+                        follower_count=followers,
+                        relevant_post_count=post_counts.get(handle, 0),
+                        customer_review_count=review_counts.get(handle, 0),
+                        influencer_min_followers=self.cfg.influencer_min_followers,
+                        brand=self.cfg.search_brand,
+                    )
+                    if self.cfg.detect_influencer
+                    else {"account_type": "Other", "is_influencer": False}
+                )
+                post["account_classification"] = classification["account_type"]
+                profile_terms = set(
+                    re.findall(r"[a-z0-9]+", (profile.get("bio") or "").casefold())
+                )
+                evidence = []
+                if profile_terms & {
+                    "tech", "technology", "electronics", "gadget", "reviewer"
+                }:
+                    evidence.append("technology_or_review_profile")
+                if post_counts.get(handle, 0) >= 2:
+                    evidence.append("multiple_relevant_posts")
+                if review_counts.get(handle, 0):
+                    evidence.append("product_review_experience")
+                post["influencer_details"] = {
+                    "is_influencer": classification["is_influencer"],
+                    "account_type": classification["account_type"],
+                    "followers_threshold": self.cfg.influencer_min_followers,
+                    "relevant_product_tweet_count": post_counts.get(handle, 0),
+                    "average_engagement_on_relevant_tweets": (
+                        round(sum(engagement_totals.get(handle, []))
+                              / len(engagement_totals[handle]), 2)
+                        if engagement_totals.get(handle)
+                        else None
+                    ),
+                    "classification_evidence": evidence,
+                }
+                if self.cfg.calculate_engagement_rate:
+                    post["engagement_rate"] = engagement_rate(
+                        post.get("engagement") or {}, followers
+                    )
+                post.pop("_profile_for_classification", None)
+                post.pop("_follower_count_for_classification", None)
+        finally:
+            await page.close()
+
+    async def _extract_profile(self, page: Page, handle: str) -> dict | None:
+        profile_url = f"{self.cfg.base_url.rstrip('/')}/{handle}"
+        cached = self._gql_users.get(handle.casefold())
+        if (
+            cached
+            and cached.get("follower_count") is not None
+            and cached.get("following_count") is not None
+            and cached.get("bio") is not None
+        ):
+            return {
+                **cached,
+                "is_verified": cached.get("is_verified") if self.cfg.collect_verified_status else None,
+            }
+        try:
+            await asyncio.sleep(random.uniform(2, 5))
+            await self._goto_with_retry(page, profile_url)
+            await page.wait_for_timeout(250)
+            await self._flush_graphql_responses()
+            user_name = await _first_visible_locator(
+                page, ('[data-testid="UserName"]',), min(self.cfg.nav_timeout_ms, 10_000)
+            )
+            await self._flush_graphql_responses()
+        except PlaywrightTimeoutError:
+            user_name = None
+        cached = self._gql_users.get(handle.casefold()) or cached
+        if user_name is None:
+            if cached:
+                return {
+                    **cached,
+                    "is_verified": cached.get("is_verified") if self.cfg.collect_verified_status else None,
+                }
+            self.warnings.append(f"Could not read the X profile for @{handle}.")
+            return None
+
+        async def text_for(selector: str) -> str | None:
+            locator = page.locator(selector).first
+            if not await locator.count():
+                return None
+            try:
+                value = (await locator.inner_text(timeout=2_000)).strip()
+            except PlaywrightTimeoutError:
+                return None
+            return value or None
+
+        links = await page.locator("a[href]").evaluate_all(
+            """nodes => nodes.map(node => ({
+                path: new URL(node.href).pathname.replace(/\\/$/, ''),
+                text: node.innerText || '',
+                label: node.getAttribute('aria-label') || ''
+            }))"""
+        )
+        counts = _profile_counts_from_links(links, handle)
+
+        verified = await user_name.locator('[data-testid="icon-verified"]').count() > 0
+        user_id = await user_name.get_attribute("data-user-id")
+        website_locator = page.locator('[data-testid="UserUrl"] a').first
+        website = (
+            await website_locator.get_attribute("href")
+            if await website_locator.count()
+            else None
+        )
+        profile_image = page.locator('img[src*="profile_images"]').first
+        profile_image_url = (
+            await profile_image.get_attribute("src")
+            if await profile_image.count()
+            else None
+        )
+        dom_profile = {
+            "profile_url": profile_url,
+            "bio": await text_for('[data-testid="UserDescription"]'),
+            **counts,
+            "user_id": user_id,
+            "location": await text_for('[data-testid="UserLocation"]'),
+            "website": website,
+            "joined_at": await text_for('[data-testid="UserJoinDate"]'),
+            "is_verified": verified if self.cfg.collect_verified_status else None,
+            "profile_image_url": profile_image_url,
+        }
+        if cached:
+            for k, v in cached.items():
+                if dom_profile.get(k) is None and v is not None:
+                    dom_profile[k] = v
+            # The profile page abbreviates counts ("171K Followers"); GraphQL
+            # carries the exact integers, so those always win.
+            for k in ("follower_count", "following_count", "posts_count", "location"):
+                if cached.get(k) is not None:
+                    dom_profile[k] = cached[k]
+            if not self.cfg.collect_verified_status:
+                dom_profile["is_verified"] = None
+        return dom_profile
+
+    async def _load_more_replies(self, page: Page, tweet_id: str) -> bool:
+        if not hasattr(page, "get_by_role"):
+            return False
+        buttons = page.get_by_role(
+            "button",
+            name=re.compile(
+                r"show more replies|show additional replies|show probable spam|show replies",
+                re.I,
+            ),
+        )
+        if not await buttons.count():
+            return False
+        button = buttons.first
+        if not await button.is_visible():
+            return False
+        try:
+            await button.click(timeout=2_000)
+        except PlaywrightTimeoutError as exc:
+            _log.warning(
+                "event=twitter_show_more_replies_failed tweet_id=%s error=%s",
+                tweet_id,
+                exc,
+            )
+            return False
+        await asyncio.sleep(random.uniform(2, 5))
+        await self._flush_graphql_responses()
+        return True
+
+    async def _extract_comments(self, page: Page, post: dict) -> list[dict]:
+        post_id = str(post["post_id"])
+        try:
+            await asyncio.sleep(random.uniform(2, 5))
+            await self._goto_with_retry(page, post["url"], post_id)
+            await page.wait_for_timeout(300)
+            await self._flush_graphql_responses()
+        except (PlaywrightTimeoutError, ScrapingError) as exc:
+            self.warnings.append(f"Could not open replies for X post {post_id}: {exc}")
+            if isinstance(exc, ScrapingError) and "unavailable" in str(exc).casefold():
+                post["_unavailable"] = True
+            _log.error(
+                "event=twitter_replies_open_failed tweet_id=%s error=%s",
+                post_id,
+                exc,
+            )
+            return []
+
+        articles = await _first_visible_locator(
+            page,
+            ("article[data-testid='tweet']", "article"),
+            min(self.cfg.nav_timeout_ms, 10_000),
+        )
+        if articles is None:
+            # Slow render or a transient wall: keep the post (its search-page
+            # data is valid) and report that replies could not be read.
+            self.warnings.append(f"Replies for X post {post_id} did not render.")
+            _log.warning(
+                "event=twitter_tweet_unavailable tweet_id=%s reason=no_visible_tweet",
+                post_id,
+            )
+            return []
+        await self._flush_graphql_responses()
+        await self._refresh_focal_post(articles, post)
+
+        comments: list[dict] = []
+        root_conversation_id = str(post.get("conversation_id") or post_id)
+        seen_ids = {post_id}
+        seen_dom_ids = {post_id}
+        seen_graphql_ids: set[str] = set()
+
+        def append_reply(item: dict[str, Any]) -> bool:
+            reply_id = str(item.get("post_id") or "")
+            if not reply_id or reply_id == post_id:
+                return False
+            if reply_id in seen_ids:
+                self.reply_collection_stats["duplicates"] += 1
+                return False
+            conversation_id = item.get("conversation_id")
+            if not self._belongs_to_conversation(item, root_conversation_id):
+                if conversation_id is None:
+                    self.reply_collection_stats["conversation_id_missing"] += 1
+                else:
+                    self.reply_collection_stats["conversation_mismatch"] += 1
+                if len(self.reply_collection_stats["mismatch_samples"]) < 10:
+                    self.reply_collection_stats["mismatch_samples"].append(
+                        {
+                            "tweet_id": post_id,
+                            "reply_id": reply_id,
+                            "conversation_id": conversation_id,
+                            "parent_tweet_id": (
+                                item.get("parent_tweet_id")
+                                or item.get("in_reply_to_status_id")
+                            ),
+                        }
+                    )
+                return False
+
+            parent_id = (
+                item.get("parent_tweet_id")
+                or item.get("in_reply_to_status_id")
+            )
+            engagement = item.get("engagement") or {}
+            author_handle = item.get("author_handle")
+            gql_reply = self._gql_tweets.get(reply_id) or {}
+            author_profile = (
+                self._gql_users.get((author_handle or "").casefold())
+                or item.get("author_profile")
+                or {}
+            )
+            comments.append(
+                {
+                    "review_id": reply_id,
+                    "review_text": str(gql_reply.get("text") or item.get("text") or ""),
+                    "author_handle": author_handle,
+                    "author_name": item.get("author_name"),
+                    "author_user_id": (
+                        item.get("author_user_id") or author_profile.get("user_id")
+                    ),
+                    "author_location": author_profile.get("location"),
+                    "posted_at": item.get("published_at"),
+                    "like_count": engagement.get("likes"),
+                    "parent_id": str(parent_id) if parent_id else None,
+                    "images": list(item.get("images") or gql_reply.get("images") or []),
+                    "videos": list(item.get("videos") or gql_reply.get("videos") or []),
+                    "commenter_username": author_handle,
+                }
+            )
+            seen_ids.add(reply_id)
+            self.reply_collection_stats["collected"] += 1
+            return True
+
+        stalled_scrolls = 0
+        more_clicks = 0
+        while True:
+            more_loaded = await self._load_more_replies(page, post_id)
+            more_clicks += int(more_loaded)
+            newly_seen = 0
+            for article in await articles.all():
+                try:
+                    item = await self._extract_post(article)
+                except Exception as exc:
+                    reply_id = await self._loggable_tweet_id(article)
+                    _log.error(
+                        "event=twitter_reply_extract_failed tweet_id=%s reply_id=%s error=%s",
+                        post_id,
+                        reply_id,
+                        exc,
+                    )
+                    continue
+                if not item:
+                    continue
+                reply_id = str(item["post_id"])
+                if reply_id == post_id:
+                    continue
+                if reply_id in seen_dom_ids:
+                    self.reply_collection_stats["duplicates"] += 1
+                    continue
+                seen_dom_ids.add(reply_id)
+                newly_seen += int(append_reply(item))
+                if (
+                    self.cfg.max_comments_per_post > 0
+                    and len(comments) >= self.cfg.max_comments_per_post
+                ):
+                    return comments
+
+            for reply_id, gql_item in list(self._gql_tweets.items()):
+                if reply_id in seen_graphql_ids or reply_id == post_id:
+                    continue
+                seen_graphql_ids.add(reply_id)
+                conversation_id = gql_item.get("conversation_id")
+                if (
+                    conversation_id is not None
+                    and str(conversation_id) != root_conversation_id
+                ):
+                    continue
+                parent_id = gql_item.get("in_reply_to_status_id")
+                if not parent_id and str(conversation_id or "") != root_conversation_id:
+                    continue
+                item = {
+                    **gql_item,
+                    "post_id": reply_id,
+                    "parent_tweet_id": parent_id,
+                }
+                newly_seen += int(append_reply(item))
+                if (
+                    self.cfg.max_comments_per_post > 0
+                    and len(comments) >= self.cfg.max_comments_per_post
+                ):
+                    return comments
+
+            stalled_scrolls = stalled_scrolls + 1 if not newly_seen and not more_loaded else 0
+            if more_clicks >= 100:
+                _log.warning(
+                    "event=twitter_show_more_replies_limit tweet_id=%s clicks=%d",
+                    post_id,
+                    more_clicks,
+                )
+                break
+            if stalled_scrolls >= 2:
+                break
+            await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+            await asyncio.sleep(random.uniform(2, 5))
+            await self._flush_graphql_responses()
+        return comments
+
+    async def _refresh_focal_post(self, articles: Locator, post: dict) -> None:
+        """Re-read the post's own counts on its detail page.
+
+        The search page can be minutes older than the detail visit, and the
+        detail page's TweetDetail payload carries the authoritative counts
+        (including views), so the post's engagement is updated from there.
+        """
+        post_id = str(post["post_id"])
+        gql = self._gql_tweets.get(post_id) or {}
+        if gql.get("comments_disabled") is not None:
+            post["comments_disabled"] = gql["comments_disabled"]
+        if not getattr(self.cfg, "include_engagement", False):
+            return
+        dom_metrics: dict[str, int] = {}
+        dom_complete = False
+        try:
+            for article in (await articles.all())[:5]:
+                article_id, _ = await self._article_status(article)
+                if article_id == post_id:
+                    dom_metrics, dom_complete = await self._engagement(article)
+                    break
+        except (PlaywrightError, AttributeError, TypeError) as exc:
+            _log.warning(
+                "event=twitter_focal_metrics_failed tweet_id=%s error=%s", post_id, exc
+            )
+        fresh = _merge_engagement_counts(
+            dom_metrics, gql.get("engagement") or {}, dom_is_complete=dom_complete
+        )
+        if fresh:
+            post["engagement"] = {**(post.get("engagement") or {}), **fresh}
+
+    def _belongs_to_conversation(self, item: dict[str, Any], root_id: str) -> bool:
+        conversation_id = item.get("conversation_id")
+        if conversation_id is not None:
+            return str(conversation_id) == root_id
+
+        parent_id = str(item.get("parent_tweet_id") or "")
+        visited: set[str] = set()
+        while parent_id and parent_id not in visited:
+            if parent_id == root_id:
+                return True
+            visited.add(parent_id)
+            parent = self._gql_tweets.get(parent_id)
+            if not parent:
+                return False
+            parent_conversation_id = parent.get("conversation_id")
+            if (
+                parent_conversation_id is not None
+                and str(parent_conversation_id) != root_id
+            ):
+                return False
+            parent_id = str(parent.get("in_reply_to_status_id") or "")
+        return False
+
+    def _search_url(self) -> str:
+        tab_filter = {"top": "top", "latest": "live", "media": "media"}.get(
+            self.cfg.search_tab
+        )
+        params = {"q": self.cfg.search_text, "src": "typed_query"}
+        if tab_filter:
+            params["f"] = tab_filter
+        return f"{self.cfg.base_url.rstrip('/')}/search?{urlencode(params)}"
+
+    def _is_searchable_original(self, post: dict[str, Any]) -> bool:
+        if not post.get("is_original") or post.get("is_promoted") or post.get("is_retweet"):
+            return False
+        if str(post.get("conversation_id") or "") != str(post.get("post_id") or ""):
+            return False
+        if post.get("is_quote_tweet") and not getattr(self.cfg, "include_quote_tweets", False):
+            return False
+        return True
+
+    def _matches_filters(self, post: dict) -> bool:
+        if not self._is_searchable_original(post):
+            return False
+        text = post["text"]
+        relevance_text = " ".join(
+            [text, *[str(value) for value in post.get("media_alt_texts", [])]]
+        )
+        relevance = product_relevance(
+            relevance_text,
+            product=self.cfg.search_product,
+            brand=self.cfg.search_brand,
+            category=self.cfg.search_category,
+            keywords=self.cfg.search_keywords,
+            aliases=self.cfg.product_aliases,
+            minimum_score=self.cfg.min_relevance_score,
+        )
+        post.update(
+            relevance_score=relevance["score"],
+            matched_product_keywords=relevance["matched_keywords"],
+            matched_product_terms=relevance["matched_terms"],
+            relevance_reason=relevance["reason"],
+            is_relevant=relevance["is_relevant"],
+        )
+        review = review_category(text)
+        extracted_brand = extract_brand(relevance_text, preferred_brand=self.cfg.search_brand)
+        extracted_price = extract_price(relevance_text)
+        extracted_specs = (
+            extract_product_specs(relevance_text)
+            if getattr(self.cfg, "include_product_specs", False)
+            else {}
+        )
+        post.update(
+            brand=extracted_brand,
+            price=extracted_price,
+            specifications=extracted_specs,
+            review_category=review["category"] if self.cfg.include_reviews else None,
+            is_customer_review=(
+                review["is_customer_review"] if self.cfg.include_reviews else False
+            ),
+            sentiment=(
+                review["sentiment"] if self.cfg.include_sentiment_analysis else None
+            ),
+        )
+
+        self.relevance_stats["evaluated"] += 1
+        rejection_reason = None
+        lowered = text.casefold()
+        excluded = next(
+            (
+                term for term in self.cfg.exclude_keywords
+                if term and term.casefold() in lowered
+            ),
+            None,
+        )
+        if excluded:
+            rejection_reason = f"excluded keyword: {excluded}"
+
+        min_price = getattr(self.cfg, "min_price", None)
+        max_price = getattr(self.cfg, "max_price", None)
+        req_currency = getattr(self.cfg, "currency", None)
+        require_price = getattr(self.cfg, "require_price", False)
+        if not rejection_reason and (require_price or min_price is not None or max_price is not None):
+            if extracted_price is None:
+                if require_price:
+                    rejection_reason = "missing required price"
+            else:
+                amount = extracted_price.get("amount")
+                price_curr = (extracted_price.get("currency") or "").upper()
+                if req_currency and price_curr and price_curr != req_currency.upper():
+                    rejection_reason = f"currency mismatch ({price_curr} != {req_currency.upper()})"
+                elif min_price is not None and amount is not None and amount < min_price:
+                    rejection_reason = f"price below min_price ({amount} < {min_price})"
+                elif max_price is not None and amount is not None and amount > max_price:
+                    rejection_reason = f"price above max_price ({amount} > {max_price})"
+
+        published_at = post.get("published_at")
+        if not rejection_reason and published_at:
+            try:
+                post_date = datetime.fromisoformat(published_at.replace("Z", "+00:00")).date()
+            except ValueError:
+                post_date = None
+            if post_date and not self.cfg.start_date <= post_date <= self.cfg.end_date:
+                rejection_reason = "published date outside requested range"
+        if not rejection_reason and not relevance.get("matched_terms"):
+            rejection_reason = "no configured product keyword or synonym in the main post"
+        elif not rejection_reason and not relevance["is_relevant"]:
+            rejection_reason = relevance["reason"]
+
+        if rejection_reason:
+            self.relevance_stats["rejected"] += 1
+            if len(self.relevance_stats["rejection_samples"]) < 25:
+                self.relevance_stats["rejection_samples"].append(
+                    {
+                        "tweet_id": post["post_id"],
+                        "relevance_score": relevance["score"],
+                        "reason": rejection_reason,
+                    }
+                )
+            post["is_relevant"] = False
+            post["relevance_reason"] = rejection_reason
+            return False
+
+        self.relevance_stats["accepted"] += 1
+        return True
+
+    async def _article_status(self, article: Locator) -> tuple[str | None, str | None]:
+        post_id = None
+        post_url = None
+        for link in await article.locator("a[href*='/status/']").all():
+            href = await link.get_attribute("href")
+            match = re.search(r"/status/(\d+)", href or "")
+            if not match:
+                continue
+            candidate = (
+                match.group(1),
+                urljoin(self.cfg.base_url.rstrip("/") + "/", href or ""),
+            )
+            if post_id is None:
+                post_id, post_url = candidate
+            if await link.locator("time").count():
+                return candidate
+        return post_id, post_url
+
+    async def _loggable_tweet_id(self, article: Locator) -> str:
+        try:
+            return (await self._article_status(article))[0] or "unknown"
+        except Exception as exc:
+            _log.error("event=twitter_tweet_id_lookup_failed error=%s", exc)
+            return "unknown"
+
+    async def _extract_post(self, article: Locator) -> dict | None:
+        post_id, post_url = await self._article_status(article)
+        if not post_id or not post_url:
+            return None
+        gql = getattr(self, "_gql_tweets", {}).get(post_id) or {}
+
+        # Text: GraphQL full_text/note_tweet is complete (the DOM truncates long
+        # posts behind "Show more"); the DOM is the fallback. Media-only or
+        # emoji-only posts legitimately have no text and are still kept.
+        text = ""
+        text_locator = article.locator("[data-testid='tweetText']")
+        if await text_locator.count():
+            try:
+                text = (await text_locator.first.inner_text(timeout=3_000)).strip()
+            except PlaywrightTimeoutError:
+                text = ""
+        context_locator = article.locator("[data-testid='socialContext']")
+        social_context = (
+            (await context_locator.first.inner_text(timeout=1_000)).strip()
+            if await context_locator.count()
+            else ""
+        )
+        context_lower = social_context.casefold()
+        is_retweet = bool(gql.get("is_retweet")) or any(
+            marker in context_lower for marker in ("retweeted", "reposted")
+        )
+        is_promoted = "promoted" in context_lower or "promoted" in context_lower.split()
+        if await article.locator('span:has-text("Promoted")').count():
+            is_promoted = True
+        is_quote_tweet = bool(gql.get("is_quote_tweet"))
+        if await article.locator('[data-testid="quoteTweet"]').count():
+            is_quote_tweet = True
+
+        user_block = article.locator("[data-testid='User-Name']")
+        author_text = (
+            await user_block.first.inner_text()
+            if await user_block.count()
+            else ""
+        )
+        handle_match = re.search(r"@([A-Za-z0-9_]+)", author_text)
+        author_handle = (handle_match.group(1) if handle_match else None) or gql.get("author_handle")
+        author_name = (
+            (author_text.splitlines()[0].strip() if author_text and author_text.splitlines() else None)
+            or gql.get("author_name")
+        )
+        if not author_handle:
+            for link in await article.locator("a[href]").all():
+                href = await link.get_attribute("href") or ""
+                path = urlparse(href).path.strip("/")
+                if re.fullmatch(r"[A-Za-z0-9_]{1,15}", path):
+                    author_handle = path
+                    author_name = (await link.inner_text()).strip() or author_name
+                    break
+
+        time_element = article.locator("time").first
+        published_at = (
+            await time_element.get_attribute("datetime") if await time_element.count() else None
+        ) or gql.get("published_at")
+        metrics: dict[str, int] = {}
+        if self.cfg.include_engagement:
+            dom_metrics, dom_complete = await self._engagement(article)
+            metrics = _merge_engagement_counts(
+                dom_metrics, gql.get("engagement") or {}, dom_is_complete=dom_complete
+            )
+
+        images: list[str] = []
+        if self.cfg.include_images:
+            images = list(gql.get("images") or [])
+            dom_images = await article.locator("img[src*='pbs.twimg.com/media']").evaluate_all(
+                "(nodes) => nodes.map((node) => node.src).filter(Boolean)"
+            )
+            images.extend(dom_images)
+
+        videos: list[str] = []
+        gifs: list[str] = []
+        if self.cfg.include_videos:
+            videos = list(gql.get("videos") or [])
+            gifs = list(gql.get("gifs") or [])
+            dom_videos = await article.locator("video").evaluate_all(
+                "(nodes) => nodes.map((node) => {"
+                "  const src = node.currentSrc || node.src || '';"
+                "  return (src && !src.startsWith('blob:')) ? src : (node.poster || '');"
+                "}).filter(Boolean)"
+            )
+            if not videos:
+                videos.extend(dom_videos)
+
+        media_items = list(gql.get("media") or [])
+        if self.cfg.include_images:
+            media_items.extend(
+                {"media_type": "image", "url": url, "thumbnail_url": None}
+                for url in images
+            )
+        if self.cfg.include_videos:
+            media_items.extend(
+                {"media_type": "video", "url": url, "thumbnail_url": None}
+                for url in videos
+            )
+            media_items.extend(
+                {"media_type": "gif", "url": url, "thumbnail_url": None}
+                for url in gifs
+            )
+        unique_media: list[dict[str, Any]] = []
+        seen_media: set[tuple[str, str]] = set()
+        for item in media_items:
+            key = (str(item.get("media_type")), str(item.get("url")))
+            if key[1] and key not in seen_media:
+                seen_media.add(key)
+                unique_media.append(item)
+        dom_alt_texts = await article.locator(
+            "img[src*='pbs.twimg.com/media'][alt]"
+        ).evaluate_all("(nodes) => nodes.map((node) => node.alt).filter(Boolean)")
+        media_alt_texts = list(
+            dict.fromkeys([*(gql.get("media_alt_texts") or []), *dom_alt_texts])
+        )
+
+        product_urls: list[str] = []
+        if self.cfg.include_product_urls:
+            product_urls = list(gql.get("product_urls") or [])
+            link_infos = await article.locator("a[href]").evaluate_all(
+                "(nodes) => nodes.map((node) => ({"
+                "  href: node.href || '',"
+                "  text: (node.innerText || '').trim(),"
+                "  title: (node.getAttribute('title') || '').trim()"
+                "}))"
+            )
+            for info in link_infos:
+                href = info.get("href") or ""
+                parsed = urlparse(href)
+                if parsed.scheme in {"http", "https"} and parsed.hostname not in _TWITTER_HOSTS:
+                    product_urls.append(urljoin(self.cfg.base_url, href))
+                elif parsed.hostname == "t.co":
+                    for candidate in (info.get("title"), info.get("text")):
+                        norm = _normalize_external_url(candidate)
+                        if norm:
+                            product_urls.append(norm)
+                            break
+
+        if not self.cfg.include_engagement:
+            metrics = {}
+        gql_user = self._gql_users.get((author_handle or "").casefold(), {})
+        conversation_id = (
+            str(gql["conversation_id"]) if gql.get("conversation_id") is not None else None
+        )
+
+        return {
+            "post_id": post_id,
+            "url": post_url,
+            "text": gql.get("text") or text,
+            "comments_disabled": gql.get("comments_disabled"),
+            "media_alt_texts": media_alt_texts,
+            "author_name": author_name,
+            "author_handle": author_handle,
+            "author_user_id": gql.get("author_user_id"),
+            "author_url": f"{self.cfg.base_url.rstrip('/')}/{author_handle}" if author_handle else None,
+            "author_followers": (
+                gql.get("author_followers")
+                if gql.get("author_followers") is not None
+                else gql_user.get("follower_count")
+            ),
+            "author_following_count": (
+                gql_user.get("following_count")
+                if gql_user.get("following_count") is not None
+                else gql.get("author_following_count")
+            ),
+            "author_posts_count": (
+                gql_user.get("posts_count")
+                if gql_user.get("posts_count") is not None
+                else gql.get("author_posts_count")
+            ),
+            "author_profile": dict(gql_user) or None,
+            "published_at": published_at,
+            "engagement": metrics,
+            "images": list(dict.fromkeys(images)),
+            "videos": list(dict.fromkeys(videos)),
+            "gifs": list(dict.fromkeys(gifs)),
+            "media": unique_media,
+            "product_urls": list(dict.fromkeys(product_urls)),
+            "parent_tweet_id": gql.get("in_reply_to_status_id"),
+            "conversation_id": conversation_id,
+            "is_original": (
+                not gql.get("in_reply_to_status_id")
+                and conversation_id == post_id
+                and not is_retweet
+                and "replying to @" not in context_lower
+            ),
+            "is_retweet": is_retweet,
+            "is_quote_tweet": is_quote_tweet,
+            "is_promoted": is_promoted,
+            "comments": [],
+        }
+
+    @staticmethod
+    async def _engagement(article: Locator) -> tuple[dict[str, int], bool]:
+        """Counts X renders for this article's own action bar.
+
+        Returns ``(metrics, complete)``. ``complete`` is True when the action
+        bar's ``role=group`` aria-label was read: X lists every non-zero metric
+        there as an exact integer, so a metric missing from it is a real 0.
+        Otherwise per-button / analytics-link labels are used and missing
+        metrics stay unknown.
+        """
+        labels = await article.evaluate(
+            """root => {
+                const own = el => el.closest('article') === root;
+                const group = Array.from(root.querySelectorAll('[role="group"][aria-label]'))
+                    .find(own);
+                const parts = Array.from(root.querySelectorAll(
+                        'button[aria-label], a[aria-label][href*="/analytics"]'))
+                    .filter(own)
+                    .map(el => el.getAttribute('aria-label'))
+                    .filter(Boolean);
+                return {group: group ? group.getAttribute('aria-label') : null, parts};
+            }"""
+        )
+        group_label = (labels or {}).get("group")
+        if group_label and group_label.strip():
+            metrics = _metrics_from_label(group_label)
+            for key in ("comments", "reposts", "likes", "bookmarks"):
+                metrics.setdefault(key, 0)
+            # Views are absent from the label (not zero) when X hides them.
+            return metrics, True
+        metrics: dict[str, int] = {}
+        for label in (labels or {}).get("parts") or []:
+            for key, value in _metrics_from_label(label).items():
+                metrics.setdefault(key, value)
+        return metrics, False

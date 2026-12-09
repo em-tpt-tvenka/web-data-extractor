@@ -23,6 +23,23 @@ def _evict_closed_loops() -> None:
     _clients = still_open
 
 def get_client() -> AsyncIOMotorClient:
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = asyncio.get_event_loop()
+    key = id(loop)
+    client = _clients.get(key)
+    if client is None:
+        kwargs: dict = {"serverSelectionTimeoutMS": settings.mongo_timeout_ms}
+        if settings.mongo_uri.startswith("mongodb+srv://"):
+            try:
+                import certifi
+
+                kwargs["tlsCAFile"] = certifi.where()
+            except ImportError:
+                pass
+        client = AsyncIOMotorClient(settings.mongo_uri, **kwargs)
+        _clients[key] = client
     loop = asyncio.get_event_loop()
     _evict_closed_loops()
     for existing_loop, client in _clients:

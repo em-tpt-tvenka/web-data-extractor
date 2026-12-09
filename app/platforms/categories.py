@@ -14,6 +14,9 @@ def is_social_platform(platform: str | None) -> bool:
 class MentionKind:
     CUSTOMER_REVIEW = "customer_review"
     SUPPLIER_FEEDBACK = "supplier_feedback"
+    SOCIAL_POST = "social_post"
+    SOCIAL_COMMENT = "social_comment"
+    ACCOUNT_PROFILE = "account_profile"
     YOUTUBE_VIDEO = "youtube_video"
     YOUTUBE_COMMENT = "youtube_comment"
 
@@ -22,6 +25,9 @@ _CLASSIFICATION = {
     MentionKind.SUPPLIER_FEEDBACK: ("supplier_feedback", "supplier_feedback", "feedback"),
     MentionKind.YOUTUBE_VIDEO: ("youtube_video", "social_video", "video"),
     MentionKind.YOUTUBE_COMMENT: ("youtube_comment", "social_comment", "comment"),
+    MentionKind.SOCIAL_POST: ("tweet", "social_media", "social_post"),
+    MentionKind.SOCIAL_COMMENT: ("comment", "social_media", "social_comment"),
+    MentionKind.ACCOUNT_PROFILE: ("account_profile", "social_media", "account_profile"),
 }
 
 def classify_mention(kind: str) -> tuple[str, str, str]:

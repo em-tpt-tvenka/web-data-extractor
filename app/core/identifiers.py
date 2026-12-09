@@ -18,6 +18,7 @@ PLATFORM_CODES: dict[str, str] = {
     "samsung": "sms",
     "instagram": "ig",
     "youtube": "ytb",
+    "twitter": "tw",
 }
 
 def platform_code(platform: str) -> str:

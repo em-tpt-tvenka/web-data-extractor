@@ -151,6 +151,21 @@ class Settings(BaseSettings):
     instagram_max_delay_seconds: float = 7.0
     instagram_max_comments_default: int = 50
 
+    # Twitter / X engine (social media scraping via dedicated dummy account
+    # session). Sign in manually once in `twitter_profile_dir` (recommended) or
+    # configure dummy account credentials / session cookies in `.env`.
+    twitter_base_url: str = "https://x.com"
+    twitter_profile_dir: str | None = str(PROJECT_ROOT / "local_data" / "profiles" / "twitter")
+    twitter_username: str | None = None
+    twitter_password: str | None = None
+    twitter_email: str | None = None
+    twitter_auth_token: str | None = None
+    twitter_ct0: str | None = None
+    twitter_max_retries: int = 3
+    twitter_min_delay_seconds: float = 1.5
+    twitter_max_delay_seconds: float = 3.5
+    twitter_influencer_min_followers: int = 10_000
+
     debug_dir: str = str(PROJECT_ROOT / "local_data" / "debug")
 
     export_dir: str = str(PROJECT_ROOT / "local_data" / "exports")
@@ -166,9 +181,9 @@ class Settings(BaseSettings):
 
     report_reuse_summaries: bool = True
     report_evidence_per_section: int = 6
-    risk_growth_qoq_threshold: float = 20.0     
-    risk_negative_share_threshold: float = 55.0  
-    risk_min_volume: int = 10                   
+    risk_growth_qoq_threshold: float = 20.0
+    risk_negative_share_threshold: float = 55.0
+    risk_min_volume: int = 10
 
     llm_provider: str = "fallback"
     llm_timeout: int = 120

@@ -229,6 +229,19 @@ class Orchestrator:
                                     "(enable storage.json / storage.csv or export_excel)")
         if store is not None and exports.get("reviews"):
             store.discard_partial_file()
+            exports = self.local.export_records(
+                request.platform.value,
+                job_id,
+                records,
+                label=request.search.product,
+                output_options=(
+                    request.output_options.model_dump()
+                    if request.platform.value == "twitter" and request.output_options
+                    else None
+                ),
+            )
+            if store is not None and exports.get("reviews"):
+                store.discard_partial_file()
 
         await self.jobs.mark_status(
             job_id, JobStatus.completed, finished_at=_now(),

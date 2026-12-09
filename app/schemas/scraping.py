@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import date, datetime
 from decimal import Decimal
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -16,6 +16,7 @@ class Platform(str, Enum):
     walmart = "walmart"
     youtube = "youtube"
     instagram = "instagram"
+    twitter = "twitter"
 
 class SortBy(str, Enum):
     relevance = "relevance"
@@ -35,6 +36,7 @@ class DateRange(BaseModel):
     type: DateRangeType = DateRangeType.last_1_year
     start_date: date | None = None
     end_date: date | None = None
+    date_field: str | None = None
 
     @model_validator(mode="after")
     def _check_custom(self) -> DateRange:
@@ -47,9 +49,10 @@ class DateRange(BaseModel):
 
 class SearchParams(BaseModel):
     product: str = Field(min_length=1)
+    category: str | None = None
     brand: str | None = None
     keywords: list[str] = Field(default_factory=list)
-    marketplace: str = Field(min_length=1)
+    marketplace: str = Field(default="")
     language: str | None = None
 
 class CommonFilters(BaseModel):
@@ -57,6 +60,7 @@ class CommonFilters(BaseModel):
     max_price: Decimal | None = Field(default=None, ge=0)
     currency: str | None = None
     exclude_keywords: list[str] = Field(default_factory=list)
+    min_relevance_score: float | None = Field(default=None, ge=0, le=1)
 
     @model_validator(mode="after")
     def _price_order(self) -> CommonFilters:
@@ -80,6 +84,23 @@ class ScrapingOptions(BaseModel):
             "products from an e-commerce platform. Defaults to settings.youtube_enrichment_enabled."
         ),
     )
+    include_reviews: bool | None = None
+    include_comments: bool | None = None
+    include_author_profiles: bool | None = None
+    include_commenter_profiles: bool | None = None
+    include_influencer_details: bool | None = None
+    include_engagement_metrics: bool | None = None
+    include_sentiment_analysis: bool | None = None
+    max_comments_per_post: int | None = Field(default=None, ge=0, le=5000)
+
+
+class OutputOptions(BaseModel):
+    formats: list[Literal["json", "csv", "excel"]] = Field(
+        default_factory=lambda: ["json", "csv"]
+    )
+    include_scraping_timestamp: bool = True
+    preserve_search_result_order: bool = True
+    remove_duplicate_posts: bool = True
 
 class TrackingOptions(BaseModel):
     save_history: bool = True
@@ -206,11 +227,88 @@ _INSTAGRAM_REQUEST_EXAMPLE = {
 }
 
 
+_TWITTER_REQUEST_EXAMPLE = {
+    "platform": "twitter",
+    "search": {
+        "product": "iQOO Z10x",
+        "category": "smartphones",
+        "brand": "iQOO",
+        "keywords": [
+            "iQOO Z10x review",
+            "iQOO Z10x battery",
+            "iQOO Z10x camera",
+            "iQOO Z10x performance",
+            "iQOO Z10x complaints",
+        ],
+        "marketplace": "x.com",
+        "language": "en",
+    },
+    "filters": {
+        "exclude_keywords": ["movie review", "film review", "movie trailer", "spam"],
+        "min_relevance_score": 0.75,
+    },
+    "scraping_options": {
+        "max_products": 20,
+        "max_pages": 3,
+        "sort_by": "relevance",
+        "date_range": {
+            "type": "last_1_year",
+            "start_date": None,
+            "end_date": None,
+            "date_field": "created_at",
+        },
+        "include_reviews": True,
+        "include_comments": True,
+        "include_author_profiles": True,
+        "include_commenter_profiles": False,
+        "include_influencer_details": True,
+        "include_engagement_metrics": True,
+        "include_sentiment_analysis": True,
+        "max_comments_per_post": 200,
+    },
+    "platform_options": {
+        "twitter": {
+            "search_type": ["keyword", "hashtag", "product"],
+            "review_sort": "recent",
+            "include_product_urls": True,
+            "include_images": True,
+            "include_videos": True,
+            "include_engagement": True,
+            "include_comments": True,
+            "perform_sentiment_analysis": True,
+            "detect_influencer": True,
+            "remove_duplicates": True,
+            "scrape_account_details": True,
+            "target_accounts": [],
+            "max_comments_per_post": 200,
+            "influencer_min_followers": 1_000,
+            "collect_tweet_replies": True,
+            "collect_commenter_profiles": True,
+            "collect_author_followers": True,
+            "collect_verified_status": True,
+            "influencer_identification": True,
+            "filter_unrelated_tweets": True,
+            "filter_unrelated_replies": False,
+            "calculate_engagement_rate": True,
+            "transcribe_videos": True,
+            "transcription_language": None,
+        }
+    },
+    "output_options": {
+        "formats": ["json", "csv"],
+        "include_scraping_timestamp": True,
+        "preserve_search_result_order": True,
+        "remove_duplicate_posts": True,
+    },
+}
+
+
 class ScrapeJobRequest(BaseModel):
     platform: Platform
     search: SearchParams
     filters: CommonFilters = Field(default_factory=CommonFilters)
     scraping_options: ScrapingOptions = Field(default_factory=ScrapingOptions)
+    output_options: OutputOptions | None = None
     platform_options: dict[str, dict[str, Any]] = Field(
         default_factory=dict,
         description=(
@@ -225,6 +323,16 @@ class ScrapeJobRequest(BaseModel):
         default=None,
         description="Optional per-job storage choice: {mongodb, csv, json}; omitted = service defaults.",
     )
+
+    @model_validator(mode="after")
+    def _validate_marketplace_for_platform(self) -> ScrapeJobRequest:
+        mp = (self.search.marketplace or "").strip()
+        if self.platform is Platform.twitter:
+            if not mp:
+                self.search.marketplace = "x.com"
+        elif not mp:
+            raise ValueError("search.marketplace is required (must be at least 1 character)")
+        return self
 
     @field_validator("platform_options")
     @classmethod

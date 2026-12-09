@@ -8,6 +8,7 @@ from app.platforms.bestbuy.adapter import BestBuyAdapter
 from app.platforms.flipkart.adapter import FlipkartAdapter
 from app.platforms.instagram.adapter import InstagramAdapter
 from app.platforms.samsung.adapter import SamsungAdapter
+from app.platforms.twitter.adapter import TwitterAdapter
 from app.platforms.walmart.adapter import WalmartAdapter
 from app.platforms.youtube.adapter import YouTubeAdapter
 
@@ -22,6 +23,7 @@ _ADAPTERS: dict[str, PlatformAdapter] = {
         WalmartAdapter(),
         YouTubeAdapter(),
         InstagramAdapter(),
+        TwitterAdapter(),
     )
 }
 
