@@ -65,14 +65,16 @@ Open http://127.0.0.1:8000/docs to try `POST /api/v1/scraping/jobs`.
 Scrape jobs are dispatched to a Celery worker, so start one in a second terminal:
 
 ```bash
-# Windows: use the solo pool (the default prefork pool is unsupported on Windows)
-celery -A app.workers.celery_app worker --loglevel=info --pool=solo
+# Windows: run from the repo root, using the same Python environment as the API
+.\.venv\Scripts\python.exe -m celery -A app.workers.celery_app worker --loglevel=info --pool=solo
 
 # Linux/macOS
-celery -A app.workers.celery_app worker --loglevel=info
+python -m celery -A app.workers.celery_app worker --loglevel=info
 ```
 
 Without a running worker, jobs are accepted and stay `queued` but never run.
+Restart the worker after code or option changes; stale workers can reject newer
+job options. Keep only one worker per configured node name.
 
 ### Alternative: no worker / no broker
 
@@ -90,9 +92,47 @@ Registered platforms are listed at `GET /api/v1/platforms`; each platform's
 - `search.marketplace` accepts `x.com` or `twitter.com` (defaults to `x.com`).
 - Twitter/X requires an authenticated browser profile. Run
   `python -m app.platforms.twitter.auth` once to sign in interactively.
-- The adapter collects posts, author names, post dates, media, product links, and
-  engagement counts. Unsupported requested features are listed in job
-  `execution_meta.warnings`.
+  If the profile is already signed in as another account, run
+  `python -m app.platforms.twitter.auth --switch-account` to clear cookies
+  from the dedicated Twitter profile and sign in again.
+- Search results are checked as original posts before relevance is evaluated.
+  Replies, promoted posts, and pure reposts are not top-level records; quote
+  tweets are excluded unless `include_quote_tweets` is enabled. Relevance uses
+  only the main post's text and media alt text, never its replies. Searches use
+  product, brand, category, synonyms, aliases, and keywords, then apply an
+  explainable product-relevance score (default minimum `0.75`) so a shared
+  keyword alone does not qualify a post. Broad category searches such as
+  `smartphones` also match common singular forms like `smartphone`; `washing
+  machine` also matches common terms such as `washer`. A brand value of `all`
+  is treated as no brand filter. The score, matched terms, decision, sentiment,
+  and review category are kept in the job metadata. Relevance is deterministic
+  text/context matching, not an external AI classification.
+- Each accepted post becomes one record. Its replies are stored only in
+  `reviews`; replies are never keyword-filtered or turned into records.
+  Collection follows the post's conversation, deduplicates reply IDs, and
+  counts top-level replies vs nested replies in `review_summary`. The default
+  cap is 200 replies per post. X may restrict the replies visible to the
+  authenticated account.
+- Public author and commenter profiles are cached per scrape. Follower and
+  following counts, tweet metrics, and reply engagement are stored only when
+  X exposes them; unavailable values remain null.
+- Twitter output is a JSON array in `local_data/exports/twitter/` (same
+  naming as other platforms) and follows the standard social-mention record
+  exactly (`STANDARD_SOCIAL_RECORD` in `app/schemas/record.py`): every key is
+  always present, in order, null when X does not show the value, and nothing
+  else is emitted. An Excel file is always written next to it (like other
+  platforms): a `records` sheet in the same column order and a `reviews` sheet
+  with one row per comment; CSV is added when `output_options.formats` asks.
+- With `search_tab: "auto"`, a newest-first sort uses X's Latest tab only when
+  comments are not requested; Latest returns minutes-old posts with no replies,
+  so comment runs use Top. Set `search_tab: "latest"` to force it.
+- Engagement: `likes`, `comments` (reply count), `shares` (X's displayed
+  "Reposts" = retweets + quote posts) and `views` come from the post's action
+  bar on its detail page, falling back to X's GraphQL payload. Follower counts
+  come from GraphQL (exact), never the abbreviated profile text ("15.9K").
+- Profile/reply collection uses the authenticated browser session and retries
+  transient navigation errors. X can restrict or change what its pages expose;
+  unavailable fields are not fabricated.
 
 ### Amazon
 
@@ -161,7 +201,7 @@ in `products` and stored within `resume_completed_within_hours` (24); an
 interrupted product is scraped again and its reviews are upserted on the unique
 review key, so retries and re-runs never duplicate reviews.
 
-Each job's JSON export (every platform) is one folder,
+For platforms other than Twitter, each job's JSON export is one folder,
 `<platform>_<time>_<product>_<job id>/`, holding `products.json`,
 `retailers.json` and `reviews.json` - the three collections exactly as stored
 in MongoDB (the full records stay in MongoDB's `records` collection; no

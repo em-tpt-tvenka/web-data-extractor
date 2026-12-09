@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import csv
 import json
 import re
 import types
@@ -13,7 +14,7 @@ from pydantic import BaseModel
 
 from app.core.config import settings
 from app.core.logging import get_logger
-from app.schemas.record import SocialMentionRecord
+from app.schemas.record import STANDARD_SOCIAL_RECORD, SocialMentionRecord
 
 _log = get_logger("local_storage")
 
@@ -83,6 +84,26 @@ def _ordered_columns(schema_columns: list[str]) -> list[str]:
 # Computed once: the canonical Excel column order for every exported record.
 _RECORD_COLUMNS: list[str] = _ordered_columns(_schema_columns(SocialMentionRecord))
 
+def _template_columns(template: dict, prefix: str = "") -> list[str]:
+    """Dotted leaf paths of a standard-record template; nested lists of
+    objects (media, brands, reviews, ...) stay one JSON column."""
+    columns: list[str] = []
+    for key, child in template.items():
+        col = f"{prefix}.{key}" if prefix else key
+        if isinstance(child, dict):
+            columns.extend(_template_columns(child, col))
+        else:
+            columns.append(col)
+    return columns
+
+
+# Twitter (standard social record) columns, in the agreed schema order.
+_STANDARD_SOCIAL_COLUMNS: list[str] = [
+    c for c in _template_columns(STANDARD_SOCIAL_RECORD) if c != "reviews"
+]
+_STANDARD_REVIEW_COLUMNS: list[str] = _template_columns(STANDARD_SOCIAL_RECORD["reviews"][0])
+
+
 def _get_by_path(data: dict, dotted: str) -> Any:
     current: Any = data
     for part in dotted.split("."):
@@ -125,9 +146,20 @@ class LocalStorage:
         run_id: str,
         records: list[SocialMentionRecord],
         label: str | None = None,
+        output_options: dict[str, Any] | None = None,
     ) -> dict[str, str]:
         paths: dict[str, str] = {}
-        if not (settings.export_json or settings.export_excel):
+        requested_formats = set((output_options or {}).get("formats") or [])
+        use_requested_formats = bool(output_options and requested_formats)
+        export_json = "json" in requested_formats if use_requested_formats else settings.export_json
+        export_excel = "excel" in requested_formats if use_requested_formats else settings.export_excel
+        export_csv = "csv" in requested_formats
+        is_twitter = platform == "twitter"
+        if is_twitter:
+            # Same deliverables as every other platform: JSON + Excel always
+            # (CSV additionally when the request asks for it).
+            export_json, export_excel = True, True
+        if not (export_json or export_excel or export_csv):
             return paths
 
         target = self.platform_dir(platform)
@@ -139,8 +171,18 @@ class LocalStorage:
         stem = "_".join(p for p in parts if p)
 
         dicts = [r.to_mongo() for r in records]
+        if (
+            not is_twitter
+            and output_options
+            and not output_options.get("include_scraping_timestamp", True)
+        ):
+            for data in dicts:
+                (data.get("source") or {}).pop("collected_at", None)
+                (data.get("provenance") or {}).pop("ingestion_timestamp", None)
+                (data.get("lifecycle") or {}).pop("first_seen_at", None)
+                (data.get("lifecycle") or {}).pop("last_seen_at", None)
 
-        if settings.export_json:
+        if export_json:
             # A single JSON file per job: the full normalized records (the
             # "full-record array" reference format) with embedded reviews.
             # The DB still writes products/retailers/reviews to their own tables
@@ -150,13 +192,35 @@ class LocalStorage:
             except Exception as exc:
                 _log.error("event=export_json_failed platform=%s run_id=%s error=%s",
                            platform, run_id, exc)
+                if output_options is not None:
+                    raise
 
-        if settings.export_excel:
+        if export_excel:
             try:
-                paths["excel"] = self._write_excel(target / f"{stem}.xlsx", dicts)
+                paths["excel"] = self._write_excel(
+                    target / f"{stem}.xlsx",
+                    dicts,
+                    columns=_STANDARD_SOCIAL_COLUMNS if is_twitter else None,
+                    review_sheet=is_twitter,
+                )
             except Exception as exc:
                 _log.error("event=export_excel_failed platform=%s run_id=%s error=%s",
                            platform, run_id, exc)
+                if output_options is not None:
+                    raise
+
+        if export_csv:
+            try:
+                paths["csv"] = self._write_csv(
+                    target / f"{stem}.csv",
+                    dicts,
+                    columns=_STANDARD_SOCIAL_COLUMNS if is_twitter else None,
+                )
+            except Exception as exc:
+                _log.error("event=export_csv_failed platform=%s run_id=%s error=%s",
+                           platform, run_id, exc)
+                if output_options is not None:
+                    raise
 
         if paths:
             _log.info("event=export_done platform=%s run_id=%s records=%d files=%s",
@@ -170,8 +234,13 @@ class LocalStorage:
         return str(path)
 
     @staticmethod
-    def _write_excel(path: Path, dicts: list[dict]) -> str:
-        columns = _RECORD_COLUMNS
+    def _write_excel(
+        path: Path,
+        dicts: list[dict],
+        columns: list[str] | None = None,
+        review_sheet: bool = False,
+    ) -> str:
+        columns = columns or _RECORD_COLUMNS
         wb = Workbook(write_only=True)
         ws = wb.create_sheet(title="records")
         ws.freeze_panes = "A2"  # keep the header row visible while scrolling
@@ -182,5 +251,37 @@ class LocalStorage:
                 _excel_cell(_product_name(data)),
                 *(_excel_cell(_get_by_path(data, col)) for col in columns),
             ])
+        if review_sheet:
+            # One row per embedded review/comment, linked back to its record.
+            rs = wb.create_sheet(title="reviews")
+            rs.freeze_panes = "A2"
+            rs.append(["record_id", "source_item_id", "source_url", *_STANDARD_REVIEW_COLUMNS])
+            for data in dicts:
+                source = data.get("source") or {}
+                for review in data.get("reviews") or []:
+                    rs.append([
+                        _excel_cell(data.get("_id")),
+                        _excel_cell(source.get("source_item_id")),
+                        _excel_cell(source.get("source_url")),
+                        *(_excel_cell(_get_by_path(review, col)) for col in _STANDARD_REVIEW_COLUMNS),
+                    ])
         wb.save(path)
+        return str(path)
+
+    @staticmethod
+    def _write_csv(path: Path, dicts: list[dict], columns: list[str] | None = None) -> str:
+        record_columns = columns or _RECORD_COLUMNS
+        with path.open("w", encoding="utf-8-sig", newline="") as fh:
+            writer = csv.writer(fh)
+            writer.writerow(["product_name", *record_columns])
+            for data in dicts:
+                values = [
+                    _excel_cell(_product_name(data)),
+                    *(_excel_cell(_get_by_path(data, col)) for col in record_columns),
+                ]
+                writer.writerow([
+                    "'" + value if isinstance(value, str) and value.startswith(("=", "+", "-", "@"))
+                    else value
+                    for value in values
+                ])
         return str(path)

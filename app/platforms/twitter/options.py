@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from enum import Enum
+from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -57,11 +58,29 @@ class TwitterOptions(BaseModel):
 
     scrape_account_details: bool = True
     target_accounts: list[str] = Field(default_factory=list)
-    max_comments_per_post: int = Field(default=20, ge=0, le=200)
+    max_comments_per_post: int = Field(default=200, ge=0, le=5000)
     electronics_only: bool = True
     require_price: bool = False
-    influencer_min_followers: int = Field(default=10_000, ge=0)
+    influencer_min_followers: int = Field(default=1_000, ge=0)
     search_tab: TwitterSearchTab = TwitterSearchTab.auto
+    search_type: list[Literal["keyword", "hashtag", "product"]] = Field(
+        default_factory=lambda: ["keyword", "product"]
+    )
+    review_sort: Literal["recent", "relevance"] | None = None
+    collect_tweet_replies: bool | None = None
+    collect_commenter_profiles: bool = True
+    collect_author_followers: bool = True
+    collect_verified_status: bool = True
+    influencer_identification: bool | None = None
+    filter_unrelated_tweets: bool = True
+    filter_unrelated_replies: bool = False
+    calculate_engagement_rate: bool = True
+    transcribe_videos: bool = True
+    transcription_language: str | None = None
+    product_aliases: list[str] = Field(default_factory=list)
+    synonyms: list[str] = Field(default_factory=list)
+    industry: str | None = None
+    include_quote_tweets: bool = False
 
     model_config = {"extra": "forbid"}
 
@@ -113,7 +132,14 @@ def config_schema() -> PlatformConfigSchema:
             label="Include comments/replies",
             type=FieldType.boolean,
             default=True,
-            description="Collect replies/comments on each post as embedded review/comment records.",
+            description="Collect public replies on each accepted post as reviews; replies are never searched as posts.",
+        ),
+        ConfigField(
+            name="collect_tweet_replies",
+            label="Collect tweet replies",
+            type=FieldType.boolean,
+            default=None,
+            description="Compatibility alias for include_comments; when set, this value takes precedence.",
         ),
         ConfigField(
             name="include_product_specs",
@@ -134,21 +160,28 @@ def config_schema() -> PlatformConfigSchema:
             label="Detect influencers",
             type=FieldType.boolean,
             default=True,
-            description="Identify tech influencers/creators and account tier based on followers, verification, and bio signals.",
+            description="Check post authors' follower counts and identify accounts above the configured influencer threshold.",
+        ),
+        ConfigField(
+            name="influencer_identification",
+            label="Identify influencers",
+            type=FieldType.boolean,
+            default=None,
+            description="Compatibility alias for detect_influencer; profile/posting signals are considered, not followers alone.",
         ),
         ConfigField(
             name="remove_duplicates",
             label="Remove duplicates",
             type=FieldType.boolean,
             default=True,
-            description="Deduplicate identical or near-duplicate posts/reposts by tweet ID and normalized content hash.",
+            description="Deduplicate repeated search cards by tweet ID; different tweets with identical text remain separate.",
         ),
         ConfigField(
             name="scrape_account_details",
             label="Scrape full account page details",
             type=FieldType.boolean,
             default=True,
-            description="Visit/capture full Twitter account profile details (bio, followers, following, posts count, verified badge, location, website, joined date).",
+            description="Collect public author profile details, including counts and bio, when X exposes them.",
         ),
         ConfigField(
             name="target_accounts",
@@ -159,12 +192,117 @@ def config_schema() -> PlatformConfigSchema:
             description="Optional list of @handles or profile URLs to scrape directly alongside search.",
         ),
         ConfigField(
+            name="search_type",
+            label="Search types",
+            type=FieldType.array,
+            item_type=FieldType.string,
+            default=["keyword", "product"],
+            description="Use keyword/product text search and/or add hashtag variants.",
+        ),
+        ConfigField(
+            name="review_sort",
+            label="Post search sort",
+            type=FieldType.enum,
+            default=None,
+            description="Optional search order override ('recent' or 'relevance').",
+            options=[
+                FieldOption(value="recent", label="Recent"),
+                FieldOption(value="relevance", label="Relevance"),
+            ],
+        ),
+        ConfigField(
+            name="collect_author_followers",
+            label="Collect author follower counts",
+            type=FieldType.boolean,
+            default=True,
+            description="Store author follower counts when they are publicly visible.",
+        ),
+        ConfigField(
+            name="collect_verified_status",
+            label="Collect verified status",
+            type=FieldType.boolean,
+            default=True,
+            description="Store profile verification status when visible.",
+        ),
+        ConfigField(
             name="max_comments_per_post",
             label="Max comments per post",
             type=FieldType.integer,
-            default=20,
-            description="Maximum replies/comments collected per tweet when include_comments is enabled.",
-            validation=ValidationRule(minimum=0, maximum=200),
+            default=200,
+            description="Maximum replies per tweet; defaults to 200.",
+            validation=ValidationRule(minimum=0, maximum=5000),
+        ),
+        ConfigField(
+            name="collect_commenter_profiles",
+            label="Collect commenter profiles",
+            type=FieldType.boolean,
+            default=True,
+            description="Read public follower/following counts for reply authors, caching each profile per scrape.",
+        ),
+        ConfigField(
+            name="filter_unrelated_tweets",
+            label="Filter unrelated posts",
+            type=FieldType.boolean,
+            default=True,
+            description="Compatibility setting; original posts must match a configured product term regardless of this value.",
+        ),
+        ConfigField(
+            name="filter_unrelated_replies",
+            label="Filter unrelated replies",
+            type=FieldType.boolean,
+            default=False,
+            description="Deprecated compatibility option. Replies are never filtered by product keywords.",
+        ),
+        ConfigField(
+            name="calculate_engagement_rate",
+            label="Calculate engagement rate",
+            type=FieldType.boolean,
+            default=True,
+            description="Calculate (likes + reply count) as a percentage of followers when all counts are available.",
+        ),
+        ConfigField(
+            name="transcribe_videos",
+            label="Transcribe videos locally",
+            type=FieldType.boolean,
+            default=True,
+            description="Download X-hosted video media and transcribe speech locally with the tiny Whisper model.",
+        ),
+        ConfigField(
+            name="transcription_language",
+            label="Video transcription language",
+            type=FieldType.string,
+            default=None,
+            description="Optional ISO language code (for example en or hi); leave blank to auto-detect.",
+        ),
+        ConfigField(
+            name="product_aliases",
+            label="Product name aliases",
+            type=FieldType.array,
+            item_type=FieldType.string,
+            default=[],
+            description="Optional alternate product names and spellings used in relevance matching.",
+        ),
+        ConfigField(
+            name="synonyms",
+            label="Product synonyms",
+            type=FieldType.array,
+            item_type=FieldType.string,
+            default=[],
+            description="Alternate product terms used in the original-post relevance check.",
+        ),
+        ConfigField(
+            name="industry",
+            label="Industry",
+            type=FieldType.string,
+            default=None,
+            description="Industry value to store in the normalized taxonomy.",
+        ),
+        ConfigField(
+            name="include_quote_tweets",
+            label="Include quote tweets",
+            type=FieldType.boolean,
+            default=False,
+            description="Allow quote tweets as top-level records; replies and pure reposts are always excluded.",
         ),
         ConfigField(
             name="electronics_only",
@@ -184,8 +322,8 @@ def config_schema() -> PlatformConfigSchema:
             name="influencer_min_followers",
             label="Influencer minimum followers",
             type=FieldType.integer,
-            default=10_000,
-            description="Minimum follower count threshold for classifying an author as an influencer.",
+            default=1_000,
+            description="Follower threshold used by the optional account classification metadata.",
             validation=ValidationRule(minimum=0),
         ),
         ConfigField(

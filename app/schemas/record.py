@@ -37,6 +37,149 @@ from app.schemas.review import (
 
 SCHEMA_VERSION = "1.0"
 
+# Standard social-mention output shape (the reference record agreed for social
+# platforms). A record is projected onto it key-for-key: every key below is
+# always present, in this order, and nothing outside it is emitted. ``None``
+# marks a leaf (copied as-is, null when absent); a dict is a nested block; a
+# one-item list is "a list of items shaped like this".
+_MONEY = {"amount": None, "currency": None}
+STANDARD_SOCIAL_RECORD: dict[str, Any] = {
+    "_id": None,
+    "schema_version": None,
+    "record_type": None,
+    "tenant": {"tenant_id": None, "project_id": None, "report_scope_ids": None},
+    "source": {
+        "platform": None, "channel": None, "source_type": None, "source_item_id": None,
+        "source_url": None, "parent_item_id": None, "published_at": None,
+        "collected_at": None, "updated_at": None, "country_code": None, "marketplace": None,
+    },
+    "content": {
+        "title": None, "text": None, "language": None, "original_language": None,
+        "content_type": None, "media": [{"media_type": None, "url": None}],
+        "hashtags": None, "mentions": None, "keywords": None,
+    },
+    "entities": {
+        "brands": [{"brand_id": None, "brand_name": None, "brand_role": None}],
+        "products": [{
+            "product_id": None, "product_name": None, "sku": None, "model_number": None,
+            "product_url": None, "canonical_product_id": None, "variant_key": None,
+        }],
+        "retailer": {"retailer_id": None, "retailer_name": None},
+    },
+    "taxonomy": {
+        "industry": None, "category": None, "subcategory": None, "product_type": None,
+        "taxonomy_version": None, "mapping_method": None, "mapping_status": None,
+    },
+    "product_attributes": {
+        "model_number": None, "model_name": None,
+        "capacity": {"value": None, "unit": None},
+        "color": None, "energy_rating": None, "highlights": None, "variants": None,
+        "manufacturer": None, "specifications": None, "variant_details": None,
+    },
+    "commercial": {
+        "price": {
+            "listed_price": _MONEY, "selling_price": _MONEY, "original_price": _MONEY,
+            "discount_amount": None, "discount_percentage": None, "price_type": None,
+            "price_observed_at": None, "lowest_price_with_offers": _MONEY,
+            "offer_discount_amount": None, "extra_discount_amount": None,
+            "bank_offer_adjusted_price": _MONEY, "coupon_adjusted_price": _MONEY,
+            "exchange_adjusted_price": _MONEY, "final_effective_price": _MONEY,
+        },
+        "price_range": {
+            "minimum": None, "maximum": None, "currency": None,
+            "period_start": None, "period_end": None,
+        },
+        "promotion": {
+            "is_promotional": None, "promotion_type": None, "promotion_name": None,
+            "coupon_available": None, "coupon_code": None,
+        },
+        "payment_options": {
+            "emi_available": None, "no_cost_emi": None, "bank_offer_available": None,
+            "exchange_offer_available": None, "cash_on_delivery": None,
+        },
+        "availability": {"status": None, "stock_quantity": None},
+        "delivery": {
+            "delivery_charge": _MONEY, "estimated_delivery_date": None, "delivery_type": None,
+        },
+        "warranty": {"duration_months": None, "warranty_type": None},
+        "offers_detail": None,
+    },
+    "metrics": {
+        "rating": {"value": None, "scale_min": None, "scale_max": None},
+        "engagement": {
+            "likes": None, "comments": None, "shares": None, "views": None, "reactions": None,
+        },
+        "helpful_votes": None, "review_count": None, "author_followers": None,
+        "reach": None, "overall_rating": None, "total_ratings": None,
+        "total_reviews": None, "rating_distribution": None,
+    },
+    "author": {
+        "source_author_id_hash": None, "display_name": None, "author_type": None,
+        "is_verified_purchase": None, "profile_url": None, "follower_count": None,
+        "seller_rating": None, "badge": None, "location": None, "author_id": None,
+        "username": None, "avatar_url": None, "verified": None,
+    },
+    "campaign": {
+        "campaign_name": None, "campaign_type": None, "event_name": None, "campaign_id": None,
+    },
+    "deduplication": {
+        "content_hash": None, "duplicate_status": None,
+        "canonical_record_id": None, "duplicate_of": None,
+    },
+    "provenance": {
+        "collection_run_id": None, "connector_name": None, "connector_version": None,
+        "normalizer_version": None, "source_payload_ref": None, "ingestion_timestamp": None,
+    },
+    "quality": {
+        "status": None, "is_valid": None, "is_relevant": None,
+        "validation_errors": None, "missing_optional_fields": None,
+    },
+    "lifecycle": {"first_seen_at": None, "last_seen_at": None, "record_status": None},
+    "review_summary": {
+        "average_rating": None, "total_reviews": None, "total_ratings": None,
+        "rating_breakdown": None, "aspect_ratings": None, "total_photo_count": None,
+        "total_video_count": None, "recommended_count": None, "helpful_vote_count": None,
+        "reviews_collected": None, "reviews_outside_date_range": None,
+        "reviews_before_date_filter": None, "reviews_in_output": None, "date_window": None,
+        "top_level_reviews": None, "replies": None, "comments_disabled": None,
+    },
+    "reviews": [{
+        "reviewer_name": None, "rating": None, "title": None, "review_text": None,
+        "verified_purchase": None, "posted_date": None, "posted_relative": None,
+        "helpful_count": None, "review_id": None, "reviewer_location": None,
+        "country_code": None, "variant": None, "sub_ratings": None, "images": None,
+        "videos": None, "reviewer_id_hash": None, "parent_product_id": None,
+        "variant_id": None, "platform_variant_id": None, "variant_name": None,
+        "variant_attributes": None,
+        "variant_mapping": {"status": None, "method": None, "confidence": None},
+    }],
+}
+
+# Leaves that are lists in the standard shape: an absent value becomes [] not null.
+_LIST_LEAVES = {
+    "report_scope_ids", "hashtags", "mentions", "keywords", "highlights", "variants",
+    "variant_details", "validation_errors", "missing_optional_fields", "images", "videos",
+}
+
+
+def _project(template: Any, value: Any, key: str | None = None) -> Any:
+    if isinstance(template, dict):
+        source = value if isinstance(value, dict) else {}
+        return {k: _project(t, source.get(k), k) for k, t in template.items()}
+    if isinstance(template, list):
+        items = value if isinstance(value, list) else []
+        return [_project(template[0], item) for item in items]
+    if value is None and key in _LIST_LEAVES:
+        return []
+    if value is None and key == "specifications":
+        return {}
+    return value
+
+
+def project_standard_social_record(data: dict[str, Any]) -> dict[str, Any]:
+    """Return ``data`` reshaped to exactly ``STANDARD_SOCIAL_RECORD``."""
+    return _project(STANDARD_SOCIAL_RECORD, data)
+
 class TenantBlock(BaseModel):
     model_config = ConfigDict(extra="allow")
 
@@ -124,6 +267,8 @@ class SocialMentionRecord(BaseModel):
         d = self.model_dump(by_alias=True)
         if d.get("location") is None:
             d.pop("location", None)
+        if (d.get("source") or {}).get("platform") == "twitter":
+            d = project_standard_social_record(d)
         return d
 
 __all__ = [

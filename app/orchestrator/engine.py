@@ -77,7 +77,15 @@ class Orchestrator:
             summary = quality_checker.summarize(records)
 
             exports = self.local.export_records(
-                request.platform.value, job_id, records, label=request.search.product
+                request.platform.value,
+                job_id,
+                records,
+                label=request.search.product,
+                output_options=(
+                    request.output_options.model_dump()
+                    if request.platform.value == "twitter" and request.output_options
+                    else None
+                ),
             )
             if store is not None and exports.get("reviews"):
                 store.discard_partial_file()

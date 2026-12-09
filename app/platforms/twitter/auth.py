@@ -96,6 +96,25 @@ async def is_logged_in(page: Page, ctx: BrowserContext | None = None) -> bool:
     return False
 
 
+async def _start_login_flow(
+    page: Page,
+    ctx: BrowserContext,
+    *,
+    base_url: str,
+    switch_account: bool,
+) -> bool:
+    if switch_account:
+        await ctx.clear_cookies()
+    elif await has_auth_cookies(ctx, base_url):
+        await page.goto(f"{base_url.rstrip('/')}/home", wait_until="domcontentloaded")
+        await page.wait_for_timeout(1500)
+        if await is_logged_in(page, ctx):
+            return False
+
+    await page.goto(f"{base_url.rstrip('/')}/i/flow/login", wait_until="domcontentloaded")
+    return True
+
+
 async def _wait_for_manual_auth(
     page: Page,
     ctx: BrowserContext,
@@ -249,7 +268,7 @@ async def ensure_authenticated(
     return False
 
 
-async def _interactive_setup(*, signup: bool = False) -> None:
+async def _interactive_setup(*, signup: bool = False, switch_account: bool = False) -> None:
     profile_dir = settings.twitter_profile_dir or settings.profile_for("twitter")
     base_url = settings.twitter_base_url.rstrip("/")
     target = f"{base_url}/i/flow/signup" if signup else f"{base_url}/i/flow/login"
@@ -277,10 +296,23 @@ async def _interactive_setup(*, signup: bool = False) -> None:
         )
         try:
             page = ctx.pages[0] if ctx.pages else await ctx.new_page()
-            await page.goto(target, wait_until="domcontentloaded")
+            login_started = await _start_login_flow(
+                page,
+                ctx,
+                base_url=base_url,
+                switch_account=switch_account,
+            )
+            if not login_started:
+                print(
+                    "This profile is already signed in. To sign in with a different account, "
+                    "rerun with --switch-account."
+                )
+                return
+            if signup:
+                await page.goto(target, wait_until="domcontentloaded")
             print(
                 f"Opened {target} in persistent profile '{profile_dir}'.\n"
-                "Create or sign into your dummy Twitter/X account in the browser window.\n"
+                "Sign into your Twitter/X account in the browser window.\n"
                 f"Waiting up to {settings.captcha_wait_seconds}s for authentication..."
             )
             ok = await _wait_for_manual_auth(
@@ -294,5 +326,10 @@ async def _interactive_setup(*, signup: bool = False) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Setup persistent dummy Twitter/X browser session.")
     parser.add_argument("--signup", action="store_true", help="Open X account signup flow instead of login.")
+    parser.add_argument(
+        "--switch-account",
+        action="store_true",
+        help="Clear cookies in the dedicated Twitter profile and sign in as a different account.",
+    )
     args = parser.parse_args()
-    asyncio.run(_interactive_setup(signup=args.signup))
+    asyncio.run(_interactive_setup(signup=args.signup, switch_account=args.switch_account))
