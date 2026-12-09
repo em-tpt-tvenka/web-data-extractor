@@ -30,6 +30,18 @@ class Settings(BaseSettings):
     use_mongodb: bool = False
     jobs_dir: str = str(PROJECT_ROOT / "local_data" / "jobs")
 
+    # app/ops/* backup/restore needs root (the app user is readWrite-only).
+    mongo_root_username: str = "admin"
+    mongo_root_password: str = ""
+    mongo_data_dir: str = str(PROJECT_ROOT / "local_data" / "mongo" / "data")
+    backup_dir: str = str(PROJECT_ROOT / "local_data" / "backups" / "mongo")
+    backup_retention_daily: int = 7
+    backup_retention_weekly: int = 4
+    backup_retention_monthly: int = 6
+    backup_scheduled_enabled: bool = True
+    backup_schedule_hour_utc: int = 2
+    disk_warn_percent: float = 80.0
+
     job_executor: str = "celery"
 
     celery_broker_url: str = "redis://localhost:6380/0"

@@ -1,4 +1,40 @@
 services:
+  mongo:
+    image: mongo:7.0
+    container_name: web-data-extractor-mongo
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${mongo_root_username:?set mongo_root_username in .env}
+      MONGO_INITDB_ROOT_PASSWORD: ${mongo_root_password:?set mongo_root_password in .env}
+      MONGO_INITDB_DATABASE: ${mongo_db:-web_data_extractor_db}
+      MONGO_APP_USERNAME: ${mongo_app_username:?set mongo_app_username in .env}
+      MONGO_APP_PASSWORD: ${mongo_app_password:?set mongo_app_password in .env}
+    # Bound to 0.0.0.0 (not 127.0.0.1 like redis below) by deliberate choice:
+    # the team needs direct network access without a VPN. Auth is mandatory
+    # to compensate; the host port is moved off Mongo's 27017 default to cut
+    # down opportunistic internet scanning. See docs/MONGO_OPERATIONS.md.
+    ports:
+      - "0.0.0.0:${mongo_port:-27117}:27017"
+    volumes:
+      # Bind-mounted (not a named volume) so the host path is directly
+      # readable by app/ops/disk_monitor.py via shutil.disk_usage(), and so
+      # it survives `docker compose down`/`up`/image upgrades identically.
+      - ${mongo_data_dir:-./local_data/mongo/data}:/data/db
+      - ./docker/mongo-init:/docker-entrypoint-initdb.d:ro
+      - ${backup_dir:-./local_data/backups/mongo}:/backups
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    mem_limit: ${mongo_mem_limit:-2g}
+    cpus: ${mongo_cpu_limit:-2}
+    restart: unless-stopped
+
   redis:
     image: redis:7-alpine
     container_name: web-data-extractor-redis

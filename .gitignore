@@ -21,6 +21,9 @@ local_data/profiles/
 # local-only storage mode: job status files and tenant/project ids
 local_data/jobs/
 local_data/provisioning.json
+local_data/mongo/*
+local_data/backups/*
+local_data/migration/*
 !local_data/**/.gitkeep
 
 # Local run-id scratch files (runtime job tracking)
