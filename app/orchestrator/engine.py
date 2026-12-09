@@ -126,7 +126,9 @@ class Orchestrator:
                 non_retryable = _is_non_retryable(exc)
                 if non_retryable or attempt >= max_attempts:
                     await self._safe_mark_status(
-                        job_id, JobStatus.failed, finished_at=_now(), error=str(exc),
+                        job_id, JobStatus.failed, finished_at=_now(),
+                        # some exceptions (e.g. NotImplementedError) have an empty message
+                        error=str(exc) or f"{exc.__class__.__name__} (no message; see server log)",
                         execution_meta={"auto_retry": {"attempts": attempt, "history": retry_history,
                                                         "gave_up_reason": "non_retryable" if non_retryable
                                                         else "max_attempts_reached"}},
@@ -154,8 +156,11 @@ class Orchestrator:
         request = ScrapeJobRequest.model_validate(job["request"])
         adapter = get_adapter(request.platform.value)
         options = adapter.validate_options(request.options_for_platform())
+        storage_opts = request.storage
+        use_mongo = (storage_opts.mongodb if storage_opts and storage_opts.mongodb is not None
+                     else settings.use_mongodb)
 
-        store = await self._incremental_store(adapter, request, job_id)
+        store = await self._incremental_store(adapter, request, job_id, use_mongo)
         try:
             # Serialized per platform: two jobs for the same platform must
             # never run a browser against that platform's one persistent
@@ -179,7 +184,7 @@ class Orchestrator:
                                                      run_meta=result.run_meta), request, job_id)
         else:
             records = await asyncio.to_thread(adapter.to_records, result, request, job_id)
-        await self._assign_identity(records, request)
+        await self._assign_identity(records, request, use_mongo)
         normalizer.finalize(records)
         # Dump .to_mongo() exactly once per record here, instead of letting
         # upsert_many/split_records/export_records each re-dump the same
@@ -189,8 +194,19 @@ class Orchestrator:
         pending_idx = [i for i, r in enumerate(records)
                       if store is None or r.source.source_item_id not in store.flushed]
         pending_dicts = [record_dicts[i] for i in pending_idx]
-        written = await self.records.upsert_many(pending_dicts) if pending_dicts else 0
-        collections = await self._save_collections(job_id, pending_dicts) if pending_dicts else {}
+        if use_mongo:
+            try:
+                written = await self.records.upsert_many(pending_dicts, enabled=True) if pending_dicts else 0
+                collections = await self._save_collections(job_id, pending_dicts) if pending_dicts else {}
+            except Exception as exc:
+                if not (storage_opts and storage_opts.mongodb):
+                    raise  # service-wide MongoDB mode: same behaviour as before
+                # Requested for this job only: keep the local files, report the failure.
+                _log.error("event=mongodb_write_failed job_id=%s error=%s", job_id, exc)
+                written, collections = 0, {"mongodb_error": str(exc)[:300]}
+                result.warnings.append(f"MongoDB write failed, local files kept: {str(exc)[:200]}")
+        else:  # local-only mode: the export below is the storage
+            written, collections = 0, {"mongodb": "disabled"}
         if store is not None:
             written += len(store.flushed)
             collections = {"incremental": storage, "final": collections}
@@ -203,7 +219,14 @@ class Orchestrator:
         exports = await asyncio.to_thread(
             self.local.export_records,
             request.platform.value, job_id, record_dicts, label=request.search.product,
+            json_file=storage_opts.json_file if storage_opts else None,
+            csv_file=storage_opts.csv if storage_opts else None,
         )
+        if not use_mongo:
+            written = len(records) if exports else 0
+            if not exports:
+                raise ScrapingError("MongoDB is off for this job and no local file was written "
+                                    "(enable storage.json / storage.csv or export_excel)")
         if store is not None and exports.get("reviews"):
             store.discard_partial_file()
 
@@ -211,17 +234,23 @@ class Orchestrator:
             job_id, JobStatus.completed, finished_at=_now(),
             products_scraped=len(result.raw_products),
             records_written=written, quality=summary, exports=exports,
-            execution_meta=result.run_meta, collections=collections,
+            execution_meta={**(result.run_meta or {}),
+                            "warnings": result.warnings or None,
+                            "storage": {"mongodb": use_mongo, "files": sorted(exports)}},
+            collections=collections,
         )
         _log.info("event=job_completed job_id=%s products=%d records=%d",
                   job_id, len(result.raw_products), written)
 
-    async def _incremental_store(self, adapter, request: ScrapeJobRequest, job_id: str):
+    async def _incremental_store(self, adapter, request: ScrapeJobRequest, job_id: str,
+                                 use_mongo: bool | None = None):
         """Incremental storage + resume for platforms that support it. A store
         that cannot start (e.g. MongoDB unreachable) falls back to the
         end-of-run write instead of failing the job."""
-        if not getattr(adapter, "supports_incremental", False):
-            return None
+        if use_mongo is None:
+            use_mongo = settings.use_mongodb
+        if not use_mongo or not getattr(adapter, "supports_incremental", False):
+            return None  # incremental store writes to MongoDB
         store = IncrementalStore(
             adapter, request, job_id, db=get_db(), records_repo=self.records,
             collections_repo=self.collections, assign_identity=self._assign_identity,
@@ -326,7 +355,8 @@ class Orchestrator:
             return []
 
     async def _assign_identity(
-        self, records: list[SocialMentionRecord], request: ScrapeJobRequest
+        self, records: list[SocialMentionRecord], request: ScrapeJobRequest,
+        use_mongo: bool | None = None,
     ) -> None:
         if not records:
             return
@@ -339,6 +369,9 @@ class Orchestrator:
 
         scope_ids = report_scope_ids(request.scraping_options.date_range)
 
+        source_ids = [r.source.source_item_id for r in records]
+        assigned = await self.records.existing_ids_by_source(tenant_id, platform, source_ids,
+                                                             enabled=use_mongo)
         by_platform: dict[str, list[SocialMentionRecord]] = {}
         for record in records:
             by_platform.setdefault(record.source.platform, []).append(record)

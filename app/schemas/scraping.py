@@ -15,6 +15,7 @@ class Platform(str, Enum):
     bestbuy = "bestbuy"
     walmart = "walmart"
     youtube = "youtube"
+    instagram = "instagram"
 
 class SortBy(str, Enum):
     relevance = "relevance"
@@ -91,6 +92,17 @@ class TrackingOptions(BaseModel):
 
 DEFAULT_TRACKING = TrackingOptions()
 
+class StorageOptions(BaseModel):
+    """Where one job's results go. null = the service default
+    (settings.use_mongodb / export_json; csv off). Excel follows export_excel."""
+
+    model_config = {"extra": "forbid", "populate_by_name": True}
+
+    mongodb: bool | None = None
+    csv: bool | None = None
+    # "json" in requests; renamed in Python because BaseModel.json() exists.
+    json_file: bool | None = Field(default=None, alias="json")
+
 _REQUEST_EXAMPLE = {
     "platform": "alibaba",
     "search": {
@@ -156,6 +168,44 @@ _AMAZON_REQUEST_EXAMPLE = {
 }
 
 
+
+_INSTAGRAM_REQUEST_EXAMPLE = {
+    "platform": "instagram",
+    "search": {
+        "product": "iPhone 16",
+        "brand": "Apple",
+        "keywords": ["smartphone", "unboxing"],
+        "marketplace": "instagram.com",
+        "language": "en",
+    },
+    "filters": {"exclude_keywords": ["giveaway", "case", "cover"]},
+    "scraping_options": {
+        "max_products": 10,
+        "max_pages": 2,
+        "sort_by": "relevance",
+        "date_range": {"type": "last_1_year", "start_date": None, "end_date": None},
+    },
+    "platform_options": {
+        "instagram": {
+            "hashtags": ["iphone16"],
+            "profiles": [],
+            "category": "smartphones",
+            "include_product_urls": True,
+            "include_images": True,
+            "include_videos": True,
+            "include_engagement": True,
+            "include_comments": True,
+            "max_comments_per_post": 50,
+            "include_product_specs": True,
+            "perform_sentiment_analysis": True,
+            "detect_influencer": True,
+            "influencer_min_followers": 10000,
+            "remove_duplicates": True,
+        }
+    },
+}
+
+
 class ScrapeJobRequest(BaseModel):
     platform: Platform
     search: SearchParams
@@ -169,6 +219,11 @@ class ScrapeJobRequest(BaseModel):
             "the valid keys for a platform from "
             "GET /api/v1/platforms/{platform}/config-schema."
         ),
+    )
+
+    storage: StorageOptions | None = Field(
+        default=None,
+        description="Optional per-job storage choice: {mongodb, csv, json}; omitted = service defaults.",
     )
 
     @field_validator("platform_options")

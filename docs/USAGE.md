@@ -144,7 +144,7 @@ platform-specific tuning differs, via `platform_options`.
 ```
 
 ### `platform` (required)
-One of: `alibaba`, `amazon`, `flipkart`, `samsung`, `bestbuy`, `walmart`.
+One of: `alibaba`, `amazon`, `flipkart`, `samsung`, `bestbuy`, `walmart`, `instagram`.
 The request is routed to that platform's adapter.
 
 - **Implemented:** `alibaba`, `flipkart`, `samsung`.
@@ -212,6 +212,78 @@ unknown platform keys are rejected. Fetch the live schema per platform from
 | `category` | string | null (auto-detected from the search term; Samsung only sells Samsung — non-Samsung brand queries return an empty result) |
 
 `amazon`, `bestbuy`, `walmart` accept no options yet.
+
+**instagram** (social media: posts, reels, comments, influencers)
+| Option | Type | Default |
+|---|---|---|
+| `hashtags` | string[] | [] (added to hashtags derived from product/brand/keywords, e.g. `iphone16`) |
+| `profiles` | string[] | [] (accounts to scan, without `@`) |
+| `category` | enum | `auto` (`smartphones`,`tv`,`laptops`,`tablets`,`wearables`,`audio`,`cameras`,`gaming`) |
+| `include_product_urls` | bool | true |
+| `include_images` | bool | true |
+| `include_videos` | bool | true |
+| `include_engagement` | bool | true (likes, comments, views, engagement_rate) |
+| `include_comments` | bool | true |
+| `max_comments_per_post` | int 0–500 | 50 |
+| `include_product_specs` | bool | true (specs written in the caption) |
+| `perform_sentiment_analysis` | bool | true (caption + each comment) |
+| `detect_influencer` | bool | true (fetches author profile; tier nano/micro/macro/mega) |
+| `influencer_min_followers` | int | 10000 |
+| `remove_duplicates` | bool | true (drops reposts with an identical caption) |
+
+Common fields on Instagram: `search.marketplace` must be `instagram.com`;
+`max_products` = max posts kept; `max_pages` = scroll rounds per hashtag/profile;
+`sort_by` only `relevance` or `newest`; `date_range` filters by post date;
+`exclude_keywords` match caption words; price filters apply only when a price is
+written in the caption. One `social_mention` record per post, comments embedded in
+`reviews` (`review_type: "comment"`).
+
+**Instagram login (one time):** create the scraping account by hand. With
+`BROWSER_HEADLESS=false`, submit a job; a Chrome window opens on the persistent
+profile `local_data/profiles/instagram`. Log in there (finish any 2FA/checkpoint)
+within `CAPTCHA_WAIT_SECONDS`, and the session is reused by later jobs. Optionally set
+`INSTAGRAM_USERNAME` / `INSTAGRAM_PASSWORD` in `.env` to re-login automatically
+when the session expires. Pacing: `INSTAGRAM_MIN_DELAY_SECONDS` /
+`INSTAGRAM_MAX_DELAY_SECONDS` (default 3–7 s). Keep volumes small; Instagram
+rate-limits and may suspend scraping accounts.
+
+### Social media request format (`POST /api/v1/social/jobs`)
+Social platforms use their own body (blank template: `GET /api/v1/social/request-template`).
+Empty strings / lists / nulls mean "default"; only `platform` and `search.product` are required.
+
+```json
+{
+  "platform": "instagram",
+  "search": {"product": "Vivo smartphones", "brand": "Vivo", "category": "Mobiles",
+             "keywords": ["Vivo 5G", "Vivo camera"], "country": "IN", "language": "en"},
+  "filters": {"date_range": "last_1_year",
+              "content_types": ["advertisements", "public_posts", "influencer_reviews",
+                                "customer_feedback", "videos"],
+              "sentiment": ["positive", "negative", "neutral", "mixed"],
+              "max_records": 100},
+  "extraction_options": {"include_product_urls": true, "include_images": true,
+                         "include_videos": true, "include_engagement": true,
+                         "include_comments": true, "include_product_specs": true,
+                         "perform_sentiment_analysis": true, "detect_influencers": true,
+                         "remove_duplicates": true},
+  "storage": {"mongodb": false, "csv": true, "json": true}
+}
+```
+
+| Field | Meaning / default |
+|---|---|
+| `platform` | `instagram` (implemented). `facebook`, `youtube`, `x`, `tiktok`, `linkedin`, `reddit` are recognised and return `501 platform_not_implemented` |
+| `search.category` | `Mobiles`/`Smartphones` → smartphones, `TV`, `Laptops`, `Tablets`, `Wearables`, `Audio`, `Cameras`, `Gaming`; unknown → auto-detected |
+| `search.country` | 2-letter ISO code, stored on every record (Instagram has no country filter) |
+| `filters.date_range` | `monthly`, `quarterly`, `last_1_year` (default), `last_2_years` |
+| `filters.content_types` | empty = all. advertisements = paid partnership/#ad or the brand's own account; public_posts = non-ad posts; influencer_reviews = author ≥ `influencer_min_followers` (10k) or verified; customer_feedback = regular users' posts; videos = posts with video/reels. A post can have several types (`content.content_types`) |
+| `filters.sentiment` | keep posts whose caption sentiment is listed; empty or all four = no filter |
+| `filters.max_records` | posts to keep, 1–500, default 20 |
+| `extraction_options.*` | null = true |
+| `storage.json` / `storage.csv` | write that file for this job (null: json follows `EXPORT_JSON`, csv off). Excel follows `EXPORT_EXCEL` |
+| `storage.mongodb` | write MongoDB for this job (null: `USE_MONGODB`, default off). A failed MongoDB write keeps the local files and is reported in the job's warnings |
+
+Job status and file paths: `GET /api/v1/jobs/{job_id}`.
 
 ### Fields generated in code (not request input)
 These appear in the output records but are **not** accepted from the caller:

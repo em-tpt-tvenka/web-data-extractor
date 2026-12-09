@@ -39,6 +39,23 @@ from app.schemas.review import (
 
 SCHEMA_VERSION = "1.0"
 
+# Social-media platforms. Records from every other (e-commerce) platform leave
+# out the social-only fields below - they are always empty there (no likes,
+# shares, reposts, views, followers, hashtags or @mentions on a product page).
+SOCIAL_PLATFORMS = frozenset({"instagram", "facebook", "youtube", "x", "twitter", "tiktok",
+                              "linkedin", "reddit"})
+SOCIAL_ONLY_FIELDS: tuple[tuple[str, str], ...] = (
+    ("metrics", "engagement"),
+    ("metrics", "author_followers"),
+    ("metrics", "reach"),
+    ("content", "hashtags"),
+    ("content", "mentions"),
+)
+
+
+def is_social_platform(platform: str | None) -> bool:
+    return (platform or "").lower() in SOCIAL_PLATFORMS
+
 class TenantBlock(BaseModel):
     model_config = ConfigDict(extra="allow")
 
@@ -126,6 +143,10 @@ class SocialMentionRecord(BaseModel):
         d = self.model_dump(by_alias=True)
         if d.get("location") is None:
             d.pop("location", None)
+        if not is_social_platform(self.source.platform):
+            for block, field in SOCIAL_ONLY_FIELDS:
+                if isinstance(d.get(block), dict):
+                    d[block].pop(field, None)
 
         entities = d.get("entities") or {}
         platform = (d.get("source") or {}).get("platform")
@@ -165,6 +186,9 @@ class SocialMentionRecord(BaseModel):
 
 __all__ = [
     "SCHEMA_VERSION",
+    "SOCIAL_PLATFORMS",
+    "SOCIAL_ONLY_FIELDS",
+    "is_social_platform",
     "MoneyAmount",
     "PriceBlock",
     "PriceRangeBlock",
