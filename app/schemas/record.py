@@ -4,6 +4,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.platforms.categories import is_social_platform
 from app.schemas.history import LifecycleBlock
 from app.schemas.offer import (
     AvailabilityBlock,
@@ -23,6 +24,7 @@ from app.schemas.product import (
     ProductAttributesBlock,
     ProductEntity,
     RetailerEntity,
+    SocialUserEntity,
     TaxonomyBlock,
 )
 from app.schemas.review import (
@@ -145,6 +147,41 @@ class SocialMentionRecord(BaseModel):
             for block, field in SOCIAL_ONLY_FIELDS:
                 if isinstance(d.get(block), dict):
                     d[block].pop(field, None)
+
+        entities = d.get("entities") or {}
+        platform = (d.get("source") or {}).get("platform")
+        if is_social_platform(platform):
+            entities.pop("retailer", None)
+            if entities.get("user") is None:
+                entities.pop("user", None)
+            else:
+                entities["user"] = {k: v for k, v in entities["user"].items() if v is not None}
+            if entities.get("brands"):
+                entities["brands"] = [{k: v for k, v in b.items() if v is not None} for b in entities["brands"]]
+            if entities.get("products"):
+                entities["products"] = [{k: v for k, v in p.items() if v is not None} for p in entities["products"]]
+
+            # Drop e-commerce-only blocks from social-media payloads.
+            for ecommerce_key in ("product_attributes", "commercial", "campaign", "review_summary"):
+                d.pop(ecommerce_key, None)
+            if not d.get("reviews"):
+                d.pop("reviews", None)
+
+            # Strip null fields inside nested blocks to keep social JSON compact.
+            for blk in ("source", "content", "taxonomy", "author", "deduplication", "provenance"):
+                if isinstance(d.get(blk), dict):
+                    d[blk] = {k: v for k, v in d[blk].items() if v is not None}
+            if isinstance(d.get("metrics"), dict):
+                metrics = {k: v for k, v in d["metrics"].items() if v is not None}
+                if isinstance(metrics.get("engagement"), dict):
+                    metrics["engagement"] = {
+                        k: v for k, v in metrics["engagement"].items() if v is not None
+                    }
+                d["metrics"] = metrics
+        else:
+            if entities.get("user") is None:
+                entities.pop("user", None)
+
         return d
 
 __all__ = [
@@ -164,6 +201,7 @@ __all__ = [
     "BrandEntity",
     "ProductEntity",
     "RetailerEntity",
+    "SocialUserEntity",
     "EntitiesBlock",
     "Capacity",
     "ProductAttributesBlock",

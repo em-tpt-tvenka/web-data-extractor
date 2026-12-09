@@ -34,12 +34,28 @@ class RetailerEntity(BaseModel):
     retailer_id: str | None = None
     retailer_name: str | None = None
 
+class SocialUserEntity(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    user_id: str | None = None
+    username: str | None = None
+    display_name: str | None = None
+    user_type: str | None = None
+    profile_url: str | None = None
+    avatar_url: str | None = None
+    follower_count: int | None = None
+    verified: bool | None = None
+    bio: str | None = None
+    location: str | None = None
+    source_author_id_hash: str | None = None
+
 class EntitiesBlock(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     brands: list[BrandEntity] = Field(default_factory=list)
     products: list[ProductEntity] = Field(default_factory=list)
     retailer: RetailerEntity | None = None
+    user: SocialUserEntity | None = None
 
 class Capacity(BaseModel):
     model_config = ConfigDict(extra="allow")

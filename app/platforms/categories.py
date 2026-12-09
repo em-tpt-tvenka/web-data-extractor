@@ -5,13 +5,23 @@ RECORD_TYPE_LISTING = "product_listing"
 
 LISTING_RECORD_TYPES = {RECORD_TYPE_LISTING}
 
+SOCIAL_PLATFORMS = {"youtube", "instagram", "twitter", "facebook"}
+
+
+def is_social_platform(platform: str | None) -> bool:
+    return (platform or "").strip().lower() in SOCIAL_PLATFORMS
+
 class MentionKind:
     CUSTOMER_REVIEW = "customer_review"
     SUPPLIER_FEEDBACK = "supplier_feedback"
+    YOUTUBE_VIDEO = "youtube_video"
+    YOUTUBE_COMMENT = "youtube_comment"
 
 _CLASSIFICATION = {
     MentionKind.CUSTOMER_REVIEW: ("review", "ecommerce_review", "review"),
     MentionKind.SUPPLIER_FEEDBACK: ("supplier_feedback", "supplier_feedback", "feedback"),
+    MentionKind.YOUTUBE_VIDEO: ("youtube_video", "social_video", "video"),
+    MentionKind.YOUTUBE_COMMENT: ("youtube_comment", "social_comment", "comment"),
 }
 
 def classify_mention(kind: str) -> tuple[str, str, str]:

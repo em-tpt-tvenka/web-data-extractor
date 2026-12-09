@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from app.platforms.categories import LISTING_RECORD_TYPES
+from app.platforms.categories import LISTING_RECORD_TYPES, is_social_platform
 from app.schemas.record import SocialMentionRecord
 
 _REQUIRED = {
@@ -23,6 +23,16 @@ _OPTIONAL_CHECKS = {
     "product_attributes.model_number": lambda r: bool(r.product_attributes.model_number),
 }
 
+_SOCIAL_OPTIONAL_CHECKS = {
+    "content.text": lambda r: bool(r.content.text),
+    "source.published_at": lambda r: bool(r.source.published_at),
+    "entities.user": lambda r: r.entities.user is not None,
+    "author.display_name": lambda r: bool(r.author.display_name),
+    "metrics.engagement": lambda r: any(
+        v is not None for v in r.metrics.engagement.model_dump().values()
+    ),
+}
+
 def _is_relevant(record: SocialMentionRecord) -> bool:
     if record.record_type in LISTING_RECORD_TYPES:
         return bool(record.content.text or record.entities.products)
@@ -30,7 +40,8 @@ def _is_relevant(record: SocialMentionRecord) -> bool:
 
 def validate_record(record: SocialMentionRecord) -> SocialMentionRecord:
     errors = [f"missing required field: {name}" for name, check in _REQUIRED.items() if not check(record)]
-    missing_optional = [name for name, check in _OPTIONAL_CHECKS.items() if not check(record)]
+    checks = _SOCIAL_OPTIONAL_CHECKS if is_social_platform(record.source.platform) else _OPTIONAL_CHECKS
+    missing_optional = [name for name, check in checks.items() if not check(record)]
 
     relevant = _is_relevant(record)
     valid = not errors

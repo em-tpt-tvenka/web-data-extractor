@@ -10,10 +10,11 @@ from app.core.periods import report_scope_ids
 from app.orchestrator import platform_locks, result_aggregator
 from app.orchestrator.job_manager import cancel_requested, clear_cancel_requested
 from app.platforms.base import ScrapeResult
+from app.platforms.categories import RECORD_TYPE_LISTING
 from app.platforms.registry import get_adapter
 from app.processing import normalizer, quality_checker
 from app.schemas.record import SocialMentionRecord
-from app.schemas.scraping import JobStatus, ScrapeJobRequest
+from app.schemas.scraping import JobStatus, Platform, ScrapeJobRequest
 from app.storage.database import get_db
 from app.storage.incremental import IncrementalStore
 from app.storage.local_storage import LocalStorage
@@ -286,6 +287,73 @@ class Orchestrator:
             _log.exception("event=collections_save_failed job_id=%s", job_id)
             return {"error": str(exc)[:300]}
 
+    @staticmethod
+    def _should_enrich_youtube(request: ScrapeJobRequest, records: list[SocialMentionRecord]) -> bool:
+        if request.platform == Platform.youtube or not records:
+            return False
+        if request.scraping_options.include_youtube is not None:
+            return request.scraping_options.include_youtube
+        return settings.youtube_enrichment_enabled
+
+    @staticmethod
+    def _linked_products(records: list[SocialMentionRecord]) -> list[dict]:
+        by_pid: dict[str, dict] = {}
+        ordered = sorted(records, key=lambda r: r.record_type != RECORD_TYPE_LISTING)
+        for rec in ordered:
+            products = rec.entities.products or []
+            if not products:
+                continue
+            pe = products[0]
+            pid = pe.product_id or rec.source.source_item_id
+            if not pid or pid in by_pid:
+                continue
+            brands = rec.entities.brands or []
+            by_pid[pid] = {
+                "platform": rec.source.platform,
+                "product_id": pid,
+                "product_name": pe.product_name or rec.content.title,
+                "brand": brands[0].brand_name if brands else None,
+                "sku": pe.sku,
+                "model_number": pe.model_number,
+                "product_url": pe.product_url or rec.source.source_url,
+                "canonical_product_id": pe.canonical_product_id,
+                "variant_key": pe.variant_key,
+            }
+        return list(by_pid.values())
+
+    async def _enrich_youtube(
+        self,
+        request: ScrapeJobRequest,
+        job_id: str,
+        records: list[SocialMentionRecord],
+        result: ScrapeResult,
+    ) -> list[SocialMentionRecord]:
+        """Fetch YouTube videos, likes, and comments for each scraped product.
+        Isolated so YouTube API errors never fail the primary platform scrape."""
+        linked = self._linked_products(records)
+        if not linked:
+            return []
+        try:
+            yt_adapter = get_adapter(Platform.youtube.value)
+            yt_records, yt_meta, yt_warnings = await yt_adapter.scrape_for_products(
+                linked, request, job_id
+            )
+            result.warnings.extend(yt_warnings)
+            result.run_meta["youtube"] = yt_meta
+            _log.info(
+                "event=youtube_enrichment_done job_id=%s products=%d videos=%s comments=%s records=%d",
+                job_id,
+                len(linked),
+                yt_meta.get("videos_fetched", 0),
+                yt_meta.get("comments_fetched", 0),
+                len(yt_records),
+            )
+            return yt_records
+        except Exception as exc:
+            _log.exception("event=youtube_enrichment_failed job_id=%s", job_id)
+            result.run_meta["youtube"] = {"status": "failed", "error": str(exc)[:300]}
+            return []
+
     async def _assign_identity(
         self, records: list[SocialMentionRecord], request: ScrapeJobRequest,
         use_mongo: bool | None = None,
@@ -293,7 +361,6 @@ class Orchestrator:
         if not records:
             return
 
-        platform = request.platform.value
         context = await self.provisioning.get_or_create_context()
         tenant_id = (context or {}).get("tenant_id")
         project_id = (context or {}).get("project_id")
@@ -305,22 +372,28 @@ class Orchestrator:
         source_ids = [r.source.source_item_id for r in records]
         assigned = await self.records.existing_ids_by_source(tenant_id, platform, source_ids,
                                                              enabled=use_mongo)
+        by_platform: dict[str, list[SocialMentionRecord]] = {}
+        for record in records:
+            by_platform.setdefault(record.source.platform, []).append(record)
 
         reused = 0
-        for record in records:
-            sid = record.source.source_item_id
-            existing = assigned.get(sid)
-            if existing is None:
-                assigned[sid] = record.id
-            else:
-                record.id = existing
-                reused += 1
-            record.tenant.tenant_id = tenant_id
-            record.tenant.project_id = project_id
-            record.tenant.report_scope_ids = scope_ids
+        for plat, plat_records in by_platform.items():
+            source_ids = [r.source.source_item_id for r in plat_records]
+            assigned = await self.records.existing_ids_by_source(tenant_id, plat, source_ids)
+            for record in plat_records:
+                sid = record.source.source_item_id
+                existing = assigned.get(sid)
+                if existing is None:
+                    assigned[sid] = record.id
+                else:
+                    record.id = existing
+                    reused += 1
+                record.tenant.tenant_id = tenant_id
+                record.tenant.project_id = project_id
+                record.tenant.report_scope_ids = scope_ids
 
         _log.info(
-            "event=identity_assigned platform=%s tenant_id=%s project_id=%s "
+            "event=identity_assigned platforms=%s tenant_id=%s project_id=%s "
             "scope=%s records=%d reused_ids=%d",
-            platform, tenant_id, project_id, scope_ids, len(records), reused,
+            sorted(by_platform), tenant_id, project_id, scope_ids, len(records), reused,
         )

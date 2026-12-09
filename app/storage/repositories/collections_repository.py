@@ -15,6 +15,8 @@ from app.storage.database import get_db
 _log = get_logger("collections_repository")
 
 PRODUCTS, REVIEWS, RETAILERS = "products", "reviews", "retailers"
+YOUTUBE_VIDEOS, YOUTUBE_COMMENTS = "youtube_videos", "youtube_comments"
+SOCIAL_USERS = "social_users"
 
 # A product/retailer scraped repeatedly over a long operational lifetime
 # would otherwise grow this array forever; it's provenance/audit-trail only
@@ -43,6 +45,24 @@ _INDEXES = {
          {"name": "product_review_date"}),
         ([("tenant_id", ASCENDING)], {"name": "tenant"}),
     ],
+    YOUTUBE_VIDEOS: [
+        ([("platform", ASCENDING), ("video_id", ASCENDING)], {"unique": True, "name": "uq_youtube_video"}),
+        ([("linked_product_id", ASCENDING)], {"name": "linked_product"}),
+        ([("published_at", ASCENDING)], {"name": "published_at"}),
+        ([("tenant_id", ASCENDING)], {"name": "tenant"}),
+    ],
+    YOUTUBE_COMMENTS: [
+        ([("video_id", ASCENDING), ("comment_id", ASCENDING)], {"unique": True, "name": "uq_youtube_comment"}),
+        ([("linked_product_id", ASCENDING)], {"name": "linked_product"}),
+        ([("video_id", ASCENDING), ("published_at", ASCENDING)], {"name": "video_comment_date"}),
+        ([("tenant_id", ASCENDING)], {"name": "tenant"}),
+    ],
+    SOCIAL_USERS: [
+        ([("platform", ASCENDING), ("user_id", ASCENDING)], {"unique": True, "name": "uq_platform_social_user"}),
+        ([("username", ASCENDING)], {"name": "username"}),
+        ([("user_type", ASCENDING)], {"name": "user_type"}),
+        ([("tenant_id", ASCENDING)], {"name": "tenant"}),
+    ],
 }
 
 
@@ -54,16 +74,23 @@ def _upsert_op(doc: dict, now: str) -> UpdateOne:
     doc = dict(doc)
     _id = doc.pop("_id")
     record_ids = [r for r in (doc.pop("source_record_ids", None) or [doc.get("source_record_id")]) if r]
+    linked_pids = [p for p in (doc.pop("linked_product_ids", None) or []) if p]
     set_fields = {k: v for k, v in doc.items() if v is not None}
     set_fields["last_seen_at"] = now
     on_insert = {k: None for k, v in doc.items() if v is None}
     on_insert["first_seen_at"] = now
     update = {"$set": set_fields, "$setOnInsert": on_insert}
+    add_to_set: dict = {}
     if record_ids:
         # $push + $slice keeps only the most recent N instead of growing unbounded.
         update["$push"] = {
             "source_record_ids": {"$each": record_ids, "$slice": -_SOURCE_RECORD_IDS_CAP}
         }
+        add_to_set["source_record_ids"] = {"$each": record_ids}
+    if linked_pids:
+        add_to_set["linked_product_ids"] = {"$each": linked_pids}
+    if add_to_set:
+        update["$addToSet"] = add_to_set
     return UpdateOne({"_id": _id}, update, upsert=True)
 
 
@@ -121,8 +148,17 @@ class CollectionsRepository:
     async def save_reviews(self, reviews: list[dict]) -> dict:
         return await self._bulk_upsert(REVIEWS, reviews)
 
+    async def save_youtube_videos(self, videos: list[dict]) -> dict:
+        return await self._bulk_upsert(YOUTUBE_VIDEOS, videos)
+
+    async def save_youtube_comments(self, comments: list[dict]) -> dict:
+        return await self._bulk_upsert(YOUTUBE_COMMENTS, comments)
+
+    async def save_social_users(self, users: list[dict]) -> dict:
+        return await self._bulk_upsert(SOCIAL_USERS, users)
+
     async def save_scraped_data(self, records: list[SocialMentionRecord | dict]) -> dict:
-        """Split normalized records and upsert all three collections.
+        """Split normalized records and upsert all collections.
         Returns per-collection counts; raises only on connection-level errors."""
         await self.ensure_indexes()
         split = split_records(records)
@@ -131,9 +167,22 @@ class CollectionsRepository:
             RETAILERS: await self.save_retailer(split["retailers"]),
             REVIEWS: await self.save_reviews(split["reviews"]),
         }
-        _log.info("event=collections_saved products=%s retailers=%s reviews=%s",
-                  result[PRODUCTS], result[RETAILERS], result[REVIEWS])
+        if split["youtube_videos"] or split["youtube_comments"]:
+            result[YOUTUBE_VIDEOS] = await self.save_youtube_videos(split["youtube_videos"])
+            result[YOUTUBE_COMMENTS] = await self.save_youtube_comments(split["youtube_comments"])
+        if split["social_users"]:
+            result[SOCIAL_USERS] = await self.save_social_users(split["social_users"])
+        _log.info("event=collections_saved summary=%s", result)
         return result
 
 
-__all__ = ["CollectionsRepository", "PRODUCTS", "REVIEWS", "RETAILERS", "PyMongoError"]
+__all__ = [
+    "CollectionsRepository",
+    "PRODUCTS",
+    "REVIEWS",
+    "RETAILERS",
+    "YOUTUBE_VIDEOS",
+    "YOUTUBE_COMMENTS",
+    "SOCIAL_USERS",
+    "PyMongoError",
+]

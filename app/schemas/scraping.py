@@ -14,6 +14,7 @@ class Platform(str, Enum):
     samsung = "samsung"
     bestbuy = "bestbuy"
     walmart = "walmart"
+    youtube = "youtube"
     instagram = "instagram"
 
 class SortBy(str, Enum):
@@ -72,6 +73,13 @@ class ScrapingOptions(BaseModel):
     max_pages: int = Field(default=1, ge=0, le=50)
     sort_by: SortBy = SortBy.relevance
     date_range: DateRange = Field(default_factory=DateRange)
+    include_youtube: bool | None = Field(
+        default=None,
+        description=(
+            "Whether to fetch related YouTube videos, likes, and comments after scraping "
+            "products from an e-commerce platform. Defaults to settings.youtube_enrichment_enabled."
+        ),
+    )
 
 class TrackingOptions(BaseModel):
     save_history: bool = True
