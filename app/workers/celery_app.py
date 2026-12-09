@@ -1,4 +1,5 @@
 from celery import Celery
+from celery.schedules import crontab
 
 from app.core.config import settings
 
@@ -10,7 +11,11 @@ celery_app = Celery(
     "web_data_extractor",
     broker=settings.celery_broker_url,
     backend=settings.celery_result_backend,
-    include=["app.workers.tasks", "app.reporting.workers.report_tasks"],
+    include=[
+        "app.workers.tasks",
+        "app.reporting.workers.report_tasks",
+        "app.ops.tasks",
+    ],
 )
 
 celery_app.conf.update(
@@ -22,3 +27,20 @@ celery_app.conf.update(
     worker_hijack_root_logger=False,
     worker_redirect_stdouts=False,
 )
+
+# Requires `celery -A app.workers.celery_app beat` running as a second,
+# continuously-running process -- not started by docker-compose.yml.
+celery_app.conf.beat_schedule = {
+    "mongo-backup-daily": {
+        "task": "ops.run_scheduled_backup",
+        "schedule": crontab(hour=settings.backup_schedule_hour_utc, minute=0),
+    },
+    "mongo-backup-retention": {
+        "task": "ops.run_retention_cleanup",
+        "schedule": crontab(hour=settings.backup_schedule_hour_utc, minute=30),
+    },
+    "mongo-disk-monitor": {
+        "task": "ops.check_disk_usage",
+        "schedule": crontab(minute="*/30"),
+    },
+}

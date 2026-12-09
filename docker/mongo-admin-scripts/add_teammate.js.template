@@ -1,0 +1,23 @@
+// Template for adding one teammate's MongoDB account. NOT run automatically
+// (docker-entrypoint-initdb.d only runs once, on a brand-new volume -- this
+// is for accounts added later, on an already-initialized instance).
+//
+// Usage:
+//   1. Copy this file, fill in the three placeholders below.
+//   2. Run it against the running container as the root user:
+//        docker exec -i web-data-extractor-mongo mongosh \
+//          -u <root_username> -p <root_password> --authenticationDatabase admin \
+//          < filled_in.js
+//
+// Set ROLE to "read" for read-only access, or "readWrite" for read/write.
+
+const TEAMMATE_USERNAME = "REPLACE_ME";
+const TEAMMATE_PASSWORD = "REPLACE_ME";
+const ROLE = "read"; // "read" or "readWrite"
+const APP_DB = "web_data_extractor_db"; // must match MONGO_DB / mongo_db in .env
+
+db.getSiblingDB(APP_DB).createUser({
+  user: TEAMMATE_USERNAME,
+  pwd: TEAMMATE_PASSWORD,
+  roles: [{ role: ROLE, db: APP_DB }],
+});
