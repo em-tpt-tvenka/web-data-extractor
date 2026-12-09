@@ -8,7 +8,9 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=".env", env_file_encoding="utf-8", extra="ignore"
+        # Absolute path: load the project .env regardless of the launch directory
+        # (a relative ".env" silently fell back to localhost Mongo).
+        env_file=str(PROJECT_ROOT / ".env"), env_file_encoding="utf-8", extra="ignore"
     )
 
     app_name: str = "web-data-extractor"
@@ -20,6 +22,13 @@ class Settings(BaseSettings):
     mongo_uri: str = "mongodb://localhost:27017"
     mongo_db: str = "web_data_extractor_db"
     mongo_timeout_ms: int = 5000
+    # False: no MongoDB at all for scraping - scraped data goes only to the
+    # local JSON/Excel exports, and job status / tenant ids are kept as JSON
+    # files under jobs_dir. True: original behaviour (records, products,
+    # retailers, reviews, jobs in MongoDB, plus the same exports).
+    # The reporting engine still requires MongoDB.
+    use_mongodb: bool = False
+    jobs_dir: str = str(PROJECT_ROOT / "local_data" / "jobs")
 
     job_executor: str = "celery"
 
@@ -115,6 +124,20 @@ class Settings(BaseSettings):
     alibaba_max_retries: int = 3
     alibaba_min_delay_seconds: float = 1.2
     alibaba_max_delay_seconds: float = 2.5
+
+    # Instagram (social media). Uses a persistent Chrome profile
+    # (profile_base_dir/instagram): log in to the scraping account once in the
+    # opened window, or set the credentials below so an expired session is
+    # re-logged automatically. 2FA / checkpoints wait captcha_wait_seconds for a
+    # manual solve. Keep volumes low: accounts are rate-limited quickly.
+    instagram_username: str | None = None
+    instagram_password: str | None = None
+    # Alternative to username/password that avoids login checkpoints: the
+    # `sessionid` cookie copied from a browser where the account is logged in.
+    instagram_sessionid: str | None = None
+    instagram_min_delay_seconds: float = 3.0
+    instagram_max_delay_seconds: float = 7.0
+    instagram_max_comments_default: int = 50
 
     debug_dir: str = str(PROJECT_ROOT / "local_data" / "debug")
 

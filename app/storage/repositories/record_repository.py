@@ -4,6 +4,7 @@ from typing import Any
 
 from pymongo import UpdateOne
 
+from app.core.config import settings
 from app.core.logging import get_logger
 from app.schemas.record import SocialMentionRecord
 from app.storage.database import get_db
@@ -16,10 +17,11 @@ class RecordRepository:
         return get_db().records
 
     async def existing_ids_by_source(
-        self, tenant_id: str, platform: str, source_item_ids: list[str]
+        self, tenant_id: str, platform: str, source_item_ids: list[str], *, enabled: bool | None = None
     ) -> dict[str, str]:
+        """``enabled`` overrides settings.use_mongodb for one job."""
         ids = [s for s in set(source_item_ids) if s]
-        if not ids:
+        if not ids or not (settings.use_mongodb if enabled is None else enabled):
             return {}
         cursor = self._col.find(
             {
@@ -34,15 +36,18 @@ class RecordRepository:
             out[doc["source"]["source_item_id"]] = doc["_id"]
         return out
 
-    async def upsert_many(self, records: list[SocialMentionRecord | dict[str, Any]]) -> int:
+    async def upsert_many(
+        self, records: list[SocialMentionRecord | dict[str, Any]], *, enabled: bool | None = None
+    ) -> int:
         """Accepts either SocialMentionRecord objects or already-dumped dicts
         (STORE-7: the orchestrator dumps .to_mongo() once and threads the
         same dicts through here, collections_repository, and local_storage,
         instead of each of the three re-dumping the same record). A single
         malformed record (STORE-3: e.g. missing an expected key) is skipped
-        and logged rather than aborting the whole batch's writes."""
-        if not records:
-            return 0
+        and logged rather than aborting the whole batch's writes.
+        ``enabled`` overrides settings.use_mongodb for one job."""
+        if not records or not (settings.use_mongodb if enabled is None else enabled):
+            return 0  # local-only mode: records are saved by the JSON/Excel export
         ops = []
         skipped = 0
         for record in records:
