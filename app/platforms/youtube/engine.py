@@ -139,7 +139,15 @@ _JS_WATCH_META = r"""
     if (!isNaN(sec) && sec > 0) duration = `PT${sec}S`;
   }
 
+  const tracks = (((pr.captions || {}).playerCaptionsTracklistRenderer || {}).captionTracks) || [];
+  const caption_tracks = tracks.map(t => ({
+    language_code: t.languageCode || null,
+    name: (t.name && (t.name.simpleText || (t.name.runs || []).map(r => r.text).join(''))) || null,
+    kind: t.kind || null,
+  }));
+
   return {
+    caption_tracks,
     title,
     description,
     channel_id: vd.channelId || null,
@@ -197,6 +205,266 @@ _JS_COMMENTS = r"""
 }
 """
 
+# Comments through YouTube's own InnerTube ``/youtubei/v1/next`` endpoint, the
+# same call the watch page makes when the comment section scrolls into view.
+# It pages with continuation tokens, so it needs no scrolling and is not
+# affected by lazy-loading or window focus (the cause of empty DOM scrapes).
+_JS_INNERTUBE_COMMENTS = r"""
+async ({ max, includeReplies, order, maxReplyThreads, maxReplyPages, maxRepliesPerThread }) => {
+  const cfg = (window.ytcfg && window.ytcfg.data_) || {};
+  const data = window.ytInitialData || {};
+  const context = cfg.INNERTUBE_CONTEXT;
+  if (!context) return { ok: false, error: 'innertube_context_missing', comments: [] };
+  const key = cfg.INNERTUBE_API_KEY;
+  const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+  const post = async (body) => {
+    const url = '/youtubei/v1/next?prettyPrint=false' + (key ? '&key=' + encodeURIComponent(key) : '');
+    const r = await fetch(url, {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Youtube-Client-Name': String(cfg.INNERTUBE_CONTEXT_CLIENT_NAME || 1),
+        'X-Youtube-Client-Version': cfg.INNERTUBE_CLIENT_VERSION || '',
+      },
+      body: JSON.stringify({ context, ...body }),
+    });
+    if (!r.ok) throw new Error('youtubei/next HTTP ' + r.status);
+    return r.json();
+  };
+
+  // Depth-first search for the first continuationCommand.token in a subtree.
+  const findToken = (root) => {
+    const stack = [root];
+    while (stack.length) {
+      const o = stack.pop();
+      if (!o || typeof o !== 'object') continue;
+      if (o.continuationCommand && o.continuationCommand.token) return o.continuationCommand.token;
+      const vals = Array.isArray(o) ? o : Object.values(o);
+      for (let i = vals.length - 1; i >= 0; i--) stack.push(vals[i]);
+    }
+    return null;
+  };
+  const entityMap = (j) => {
+    const m = {};
+    for (const x of (((j.frameworkUpdates || {}).entityBatchUpdate || {}).mutations || [])) {
+      const p = x.payload && x.payload.commentEntityPayload;
+      if (p) m[p.key] = p;
+    }
+    return m;
+  };
+  const itemsOf = (j) => (j.onResponseReceivedEndpoints || []).flatMap(
+    e => ((e.reloadContinuationItemsCommand || e.appendContinuationItemsAction || {}).continuationItems) || []
+  );
+  const toComment = (p, parentId) => {
+    const pr = p.properties || {}, au = p.author || {}, tb = p.toolbar || {};
+    const cmd = (au.channelCommand || {}).innertubeCommand || {};
+    const chUrl = (((cmd.commandMetadata || {}).webCommandMetadata) || {}).url || null;
+    return {
+      comment_id: pr.commentId || null,
+      parent_comment_id: parentId || null,
+      text: (pr.content && pr.content.content) || '',
+      author_name: au.displayName || null,
+      author_channel_id: au.channelId || null,
+      author_channel_url: chUrl,
+      author_avatar: au.avatarThumbnailUrl || null,
+      author_verified: !!au.isVerified,
+      author_is_creator: !!au.isCreator,
+      like_count: ((tb.likeCountNotliked || '').trim()) || tb.likeCountA11y || '0',
+      reply_count: ((tb.replyCount || '').trim()) || '0',
+      published_text: pr.publishedTime || null,
+    };
+  };
+
+  // The comment section either holds a single continuation (comments load
+  // lazily) or, on smaller videos, the first threads inline plus an optional
+  // continuation. Only top-level items are inspected for the page token —
+  // tokens nested inside a thread belong to that thread's replies.
+  const sectionOf = (d) => {
+    for (const c of ((((d.contents || {}).twoColumnWatchNextResults || {}).results || {}).results || {}).contents || []) {
+      const isr = c.itemSectionRenderer;
+      if (isr && isr.sectionIdentifier === 'comment-item-section') return isr.contents || [];
+    }
+    return null;
+  };
+  const threadKey = (it) => (((it.commentThreadRenderer || {}).commentViewModel || {}).commentViewModel || {}).commentKey;
+  let disabled = false;
+  let section = sectionOf(data);
+  let initialEntities = entityMap(data);
+  let inlineThreads = (section || []).filter(it => it.commentThreadRenderer);
+  if (inlineThreads.length && !inlineThreads.some(it => initialEntities[threadKey(it)])) {
+    // Inline threads without their comment payloads: ask for the watch-next
+    // response again, which returns the section in its lazy (token) form.
+    const videoId = ((window.ytInitialPlayerResponse || {}).videoDetails || {}).videoId
+      || new URLSearchParams(location.search).get('v');
+    try {
+      const fresh = await post({ videoId });
+      section = sectionOf(fresh) || section;
+      initialEntities = entityMap(fresh);
+      inlineThreads = (section || []).filter(it => it.commentThreadRenderer && initialEntities[threadKey(it)]);
+    } catch (e) {
+      inlineThreads = [];
+    }
+  }
+  if (!section) return { ok: false, error: 'comment_section_missing', comments: [] };
+  let token = null;
+  for (const it of section) {
+    if (it.continuationItemRenderer) token = findToken(it.continuationItemRenderer);
+  }
+  if (!token && !inlineThreads.length) {
+    disabled = /turned off|disabled/i.test(JSON.stringify(section));
+    return { ok: disabled, disabled, error: disabled ? null : 'comment_token_missing', comments: [] };
+  }
+
+  const out = [];
+  const seen = new Set();
+  let totalText = null, pages = 0, replyThreads = 0, error = null;
+  // Inline threads arrive in "Top comments" order without a sort menu.
+  let sorted = order !== 'time' || inlineThreads.length > 0;
+
+  const fetchReplies = async (tok, parentId, budget) => {
+    const res = [];
+    let t = tok, guard = 0;
+    while (t && res.length < budget && guard < maxReplyPages) {
+      guard++;
+      const j = await post({ continuation: t });
+      const ents = entityMap(j);
+      t = null;
+      const ordered = [];
+      for (const it of itemsOf(j)) {
+        const k = (it.commentViewModel && (it.commentViewModel.commentKey
+          || (it.commentViewModel.commentViewModel || {}).commentKey)) || null;
+        if (k && ents[k]) ordered.push(ents[k]);
+        else if (it.continuationItemRenderer) t = findToken(it.continuationItemRenderer);
+      }
+      const list = ordered.length ? ordered
+        : Object.values(ents).filter(p => ((p.properties || {}).replyLevel || 0) > 0);
+      for (const p of list) {
+        const c = toComment(p, parentId);
+        if (!c.comment_id || seen.has(c.comment_id)) continue;
+        seen.add(c.comment_id);
+        res.push(c);
+        if (res.length >= budget) break;
+      }
+      await sleep(120);
+    }
+    return res;
+  };
+
+  // Adds one page of thread items; returns the next-page token and, on the
+  // first page in "time" order, the "Newest first" token.
+  const processItems = async (items, ents) => {
+    let next = null, sortToken = null;
+    for (const it of items) {
+      if (out.length >= max) break;
+      if (it.commentsHeaderRenderer) {
+        const h = it.commentsHeaderRenderer;
+        totalText = ((h.countText || {}).runs || []).map(r => r.text).join('')
+          || (h.commentsCount || {}).simpleText || totalText;
+        if (!sorted) {
+          const subs = ((h.sortMenu || {}).sortFilterSubMenuRenderer || {}).subMenuItems || [];
+          const newest = subs.find(s => /newest/i.test(s.title || '')) || subs[1];
+          sortToken = newest ? findToken(newest) : null;
+        }
+        continue;
+      }
+      const th = it.commentThreadRenderer;
+      if (th) {
+        const k = ((th.commentViewModel || {}).commentViewModel || {}).commentKey;
+        const p = k && ents[k];
+        if (!p) continue;
+        const c = toComment(p, null);
+        if (!c.comment_id || seen.has(c.comment_id)) continue;
+        seen.add(c.comment_id);
+        out.push(c);
+        if (out.length >= max) break;
+        if (includeReplies && th.replies && replyThreads < maxReplyThreads) {
+          const rt = findToken(th.replies);
+          if (rt) {
+            replyThreads++;
+            try {
+              out.push(...(await fetchReplies(rt, c.comment_id, Math.min(maxRepliesPerThread, max - out.length))));
+            } catch (e) { error = String(e); }
+          }
+        }
+        continue;
+      }
+      if (it.continuationItemRenderer) next = findToken(it.continuationItemRenderer);
+    }
+    return { next, sortToken };
+  };
+
+  try {
+    if (inlineThreads.length) {
+      await processItems(section.filter(it => !it.continuationItemRenderer), initialEntities);
+    }
+    while (token && out.length < max && pages < 250) {
+      const j = await post({ continuation: token });
+      pages++;
+      const r = await processItems(itemsOf(j), entityMap(j));
+      token = r.next;
+      if (!sorted) {
+        // First page arrives in "Top comments" order; restart in "Newest first".
+        sorted = true;
+        if (r.sortToken) { token = r.sortToken; out.length = 0; seen.clear(); replyThreads = 0; }
+      }
+      await sleep(150);
+    }
+  } catch (e) {
+    error = String(e);
+  }
+  return { ok: out.length > 0 || !error, disabled, error, total_text: totalText, pages, comments: out };
+}
+"""
+
+# Opens the watch page's "Show transcript" engagement panel. A JS click works
+# even while the button sits inside the collapsed description.
+_JS_OPEN_TRANSCRIPT = r"""
+() => {
+  const btn = document.querySelector(
+    'ytd-video-description-transcript-section-renderer button, button[aria-label="Show transcript" i]'
+  );
+  if (!btn) return false;
+  btn.click();
+  return true;
+}
+"""
+
+_TRANSCRIPT_SEGMENT_SEL = "transcript-segment-view-model, ytd-transcript-segment-renderer"
+
+_JS_TRANSCRIPT_SEGMENTS = r"""
+() => {
+  const clean = (s) => (s || '').replace(/\s+/g, ' ').trim();
+  const segs = [];
+  for (const el of document.querySelectorAll(
+    'transcript-segment-view-model, ytd-transcript-segment-renderer'
+  )) {
+    const tsEl = el.querySelector('.ytwTranscriptSegmentViewModelTimestamp, .segment-timestamp');
+    const txEl = el.querySelector('span.ytAttributedStringHost, .segment-text, yt-formatted-string.segment-text');
+    const text = clean(txEl ? txEl.innerText || txEl.textContent : '');
+    if (!text) continue;
+    segs.push({ start: clean(tsEl ? tsEl.innerText || tsEl.textContent : ''), text });
+  }
+  const footer = document.querySelector(
+    'ytd-transcript-footer-renderer yt-dropdown-menu #label-text, ytd-transcript-footer-renderer #label-text'
+  );
+  return { segments: segs, language_label: footer ? clean(footer.innerText) : null };
+}
+"""
+
+_JS_CAPTION_TRACKS = r"""
+() => {
+  const pr = window.ytInitialPlayerResponse || {};
+  const tracks = (((pr.captions || {}).playerCaptionsTracklistRenderer || {}).captionTracks) || [];
+  return tracks.map(t => ({
+    language_code: t.languageCode || null,
+    name: (t.name && (t.name.simpleText || (t.name.runs || []).map(r => r.text).join(''))) || null,
+    kind: t.kind || null,
+  }));
+}
+"""
+
 
 class YouTubeAPIError(ScrapingError):
     """Raised when the YouTube Data API v3 rejects a request or cannot be reached."""
@@ -224,6 +492,11 @@ class YouTubeEngineConfig:
     exclude_keywords: list[str] = field(default_factory=list)
     fetch_comments: bool = True
     include_replies: bool = True
+    fetch_transcript: bool = True
+    # Reply threads expanded per video in browser mode (one request each).
+    max_reply_threads: int = 25
+    # Replies kept per thread (the Data API returns up to 5 inline replies).
+    max_replies_per_thread: int = 5
     headless: bool = False
     browser_channel: str = "chrome"
     chrome_profile_dir: str | None = None
@@ -466,7 +739,41 @@ class YouTubeEngine:
             video["comments"] = comments
             video["comments_disabled"] = disabled
             self.total_comments_fetched += len(comments)
+
+        if cfg.fetch_transcript and videos:
+            await self._api_mode_transcripts(videos)
         return videos
+
+    async def _api_mode_transcripts(self, videos: list[dict[str, Any]]) -> None:
+        """The Data API only serves captions to the video owner (OAuth), so in
+        API mode transcripts are read from the public watch page in a browser.
+        Isolated: a browser failure leaves the API results untouched."""
+        try:
+            async with async_playwright() as pw:
+                ctx = await self._launch_context(pw)
+                try:
+                    for video in videos:
+                        page = await ctx.new_page()
+                        try:
+                            await page.goto(video["url"], wait_until="domcontentloaded",
+                                            timeout=self.cfg.nav_timeout_ms)
+                            await page.wait_for_timeout(1800)
+                            tracks = await page.evaluate(_JS_CAPTION_TRACKS) or []
+                            video["transcript"] = await self._pw_fetch_transcript(
+                                page, video["video_id"], tracks
+                            )
+                        except Exception as exc:
+                            video["transcript"] = parsing.empty_transcript("error", str(exc)[:200])
+                            self.warnings.append(f"youtube:{video['video_id']}: transcript: {exc}")
+                        finally:
+                            await page.close()
+                finally:
+                    await ctx.close()
+        except Exception as exc:
+            _log.warning("event=youtube_api_transcripts_failed error=%s", exc)
+            self.warnings.append(f"youtube: transcripts unavailable: {exc}")
+            for video in videos:
+                video.setdefault("transcript", parsing.empty_transcript("error", str(exc)[:200]))
 
     # ── Playwright navigation + scraping mode (no API key required) ──────
 
@@ -580,16 +887,65 @@ class YouTubeEngine:
         except Exception:
             pass
 
-    async def _pw_scrape_comments(self, page: Page, video_id: str) -> tuple[list[dict[str, Any]], bool]:
+    async def _pw_scrape_comments(
+        self, page: Page, video_id: str
+    ) -> tuple[list[dict[str, Any]], bool, int | None]:
+        """Return ``(comments, comments_disabled, total_comment_count)``.
+
+        Uses YouTube's InnerTube comment endpoint first; the DOM scroll scraper
+        is only a fallback when that endpoint is unavailable."""
         cfg = self.cfg
         if not cfg.fetch_comments or cfg.max_comments_per_video <= 0:
-            return [], False
+            return [], False, None
 
-        # Scroll down so YouTube lazy-loads the #comments section.
-        for _ in range(5):
-            await page.evaluate("window.scrollBy(0, 750)")
-            await page.wait_for_timeout(800)
-            if await page.locator("ytd-comments #sections, ytd-comment-thread-renderer").count() > 0:
+        try:
+            res = await page.evaluate(
+                _JS_INNERTUBE_COMMENTS,
+                {
+                    "max": cfg.max_comments_per_video,
+                    "includeReplies": cfg.include_replies,
+                    "order": cfg.comment_order,
+                    "maxReplyThreads": cfg.max_reply_threads,
+                    "maxReplyPages": 1,
+                    "maxRepliesPerThread": cfg.max_replies_per_thread,
+                },
+            ) or {}
+        except Exception as exc:
+            res = {"ok": False, "error": str(exc), "comments": []}
+
+        total = parsing.parse_compact_count(res.get("total_text"))
+        if res.get("disabled"):
+            self.warnings.append(f"youtube:{video_id}: comments disabled by uploader")
+            return [], True, 0
+        raw = res.get("comments") or []
+        if res.get("error"):
+            _log.info("event=youtube_innertube_comments_issue video_id=%s fetched=%d error=%s",
+                      video_id, len(raw), res.get("error"))
+        if raw:
+            comments = [parsing.normalize_innertube_comment(video_id, c) for c in raw]
+            return comments[: cfg.max_comments_per_video], False, total
+        if res.get("ok"):
+            return [], False, total  # the video genuinely has no comments
+
+        comments, disabled = await self._pw_scrape_comments_dom(page, video_id)
+        return comments, disabled, total
+
+    async def _pw_scrape_comments_dom(
+        self, page: Page, video_id: str
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Fallback: scroll the watch page and read rendered comment threads."""
+        cfg = self.cfg
+        # Bring the comments section into view so YouTube lazy-loads it.
+        for _ in range(8):
+            try:
+                await page.evaluate(
+                    "() => { const c = document.querySelector('ytd-comments#comments, #comments');"
+                    " if (c) c.scrollIntoView({block: 'start'}); else window.scrollBy(0, 900); }"
+                )
+            except Exception:
+                await page.evaluate("window.scrollBy(0, 900)")
+            await page.wait_for_timeout(1000)
+            if await page.locator("ytd-comment-thread-renderer").count() > 0:
                 break
 
         try:
@@ -603,8 +959,9 @@ class YouTubeEngine:
         await self._pw_sort_comments(page)
 
         try:
-            await page.wait_for_selector("ytd-comment-thread-renderer", timeout=8_000)
+            await page.wait_for_selector("ytd-comment-thread-renderer", timeout=15_000)
         except Exception:
+            self.warnings.append(f"youtube:{video_id}: comments section did not load")
             return [], False
 
         last_count = 0
@@ -673,6 +1030,40 @@ class YouTubeEngine:
 
         return comments, False
 
+    async def _pw_fetch_transcript(
+        self, page: Page, video_id: str, caption_tracks: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        """Read the video's transcript from the watch page's transcript panel."""
+        if not caption_tracks:
+            return parsing.empty_transcript("no_captions")
+        try:
+            opened = await page.evaluate(_JS_OPEN_TRANSCRIPT)
+        except Exception as exc:
+            return parsing.empty_transcript("error", str(exc)[:200], caption_tracks)
+        if not opened:
+            return parsing.empty_transcript("transcript_button_missing", None, caption_tracks)
+        try:
+            await page.wait_for_selector(_TRANSCRIPT_SEGMENT_SEL, state="attached", timeout=15_000)
+        except Exception:
+            return parsing.empty_transcript("transcript_panel_empty", None, caption_tracks)
+
+        # The panel renders in chunks; wait until the segment count settles.
+        last = -1
+        for _ in range(10):
+            count = await page.locator(_TRANSCRIPT_SEGMENT_SEL).count()
+            if count == last:
+                break
+            last = count
+            await page.wait_for_timeout(500)
+
+        raw = await page.evaluate(_JS_TRANSCRIPT_SEGMENTS) or {}
+        transcript = parsing.build_transcript(
+            raw.get("segments") or [], caption_tracks, raw.get("language_label")
+        )
+        _log.info("event=youtube_transcript video_id=%s available=%s segments=%d",
+                  video_id, transcript["available"], transcript["segment_count"])
+        return transcript
+
     async def _pw_scrape_video(self, page: Page, card: dict[str, Any]) -> dict[str, Any] | None:
         cfg = self.cfg
         vid = card["video_id"]
@@ -693,63 +1084,83 @@ class YouTubeEngine:
         video["scraped_at"] = now_iso()
         video["search_query"] = cfg.search_text
 
-        comments, disabled = await self._pw_scrape_comments(page, vid)
+        comments, disabled, total = await self._pw_scrape_comments(page, vid)
         video["comments"] = comments
         video["comments_disabled"] = disabled
+        if video.get("comment_count") is None and total is not None:
+            video["comment_count"] = total
         self.total_comments_fetched += len(comments)
+
+        if cfg.fetch_transcript:
+            try:
+                video["transcript"] = await self._pw_fetch_transcript(
+                    page, vid, raw.get("caption_tracks") or []
+                )
+            except Exception as exc:
+                video["transcript"] = parsing.empty_transcript("error", str(exc)[:200])
+                self.warnings.append(f"youtube:{vid}: transcript: {exc}")
+
         _log.info(
-            "event=youtube_pw_video_done video_id=%s views=%s likes=%s comments=%d",
+            "event=youtube_pw_video_done video_id=%s views=%s likes=%s comments=%d/%s transcript=%s",
             vid,
             video.get("view_count"),
             video.get("like_count"),
             len(comments),
+            video.get("comment_count"),
+            (video.get("transcript") or {}).get("segment_count"),
         )
         return video
 
-    async def _run_playwright(self) -> list[dict[str, Any]]:
+    async def _launch_context(self, pw):
         cfg = self.cfg
         launch_args = ["--disable-blink-features=AutomationControlled", "--start-maximized"]
         viewport = {"width": 1440, "height": 900}
-        videos: list[dict[str, Any]] = []
 
-        async with async_playwright() as pw:
-            async def _do_launch():
-                if cfg.chrome_profile_dir:
-                    return await pw.chromium.launch_persistent_context(
-                        cfg.chrome_profile_dir,
-                        channel=cfg.browser_channel,
-                        headless=cfg.headless,
-                        args=launch_args,
-                        user_agent=random_user_agent(UA),
-                        locale="en-IN",
-                        viewport=viewport,
-                        proxy=proxy_settings(),
-                    )
-                browser = await pw.chromium.launch(
-                    headless=cfg.headless,
+        async def _do_launch():
+            if cfg.chrome_profile_dir:
+                return await pw.chromium.launch_persistent_context(
+                    cfg.chrome_profile_dir,
                     channel=cfg.browser_channel,
+                    headless=cfg.headless,
                     args=launch_args,
-                    proxy=proxy_settings(),
-                )
-                return await browser.new_context(
                     user_agent=random_user_agent(UA),
                     locale="en-IN",
                     viewport=viewport,
+                    proxy=proxy_settings(),
                 )
-
-            ctx = await with_chrome_fallback(
-                _do_launch,
-                platform="youtube",
-                pw=pw,
-                profile_dir=cfg.chrome_profile_dir,
+            browser = await pw.chromium.launch(
                 headless=cfg.headless,
+                channel=cfg.browser_channel,
+                args=launch_args,
+                proxy=proxy_settings(),
+            )
+            return await browser.new_context(
                 user_agent=random_user_agent(UA),
                 locale="en-IN",
-                proxy=proxy_settings(),
                 viewport=viewport,
-                extra_args=launch_args,
             )
-            await ctx.add_init_script(_STEALTH)
+
+        ctx = await with_chrome_fallback(
+            _do_launch,
+            platform="youtube",
+            pw=pw,
+            profile_dir=cfg.chrome_profile_dir,
+            headless=cfg.headless,
+            user_agent=random_user_agent(UA),
+            locale="en-IN",
+            proxy=proxy_settings(),
+            viewport=viewport,
+            extra_args=launch_args,
+        )
+        await ctx.add_init_script(_STEALTH)
+        return ctx
+
+    async def _run_playwright(self) -> list[dict[str, Any]]:
+        cfg = self.cfg
+        videos: list[dict[str, Any]] = []
+
+        async with async_playwright() as pw:
+            ctx = await self._launch_context(pw)
             try:
                 search_page = await ctx.new_page()
                 try:

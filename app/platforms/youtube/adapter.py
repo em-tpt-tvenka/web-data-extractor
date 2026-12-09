@@ -16,6 +16,10 @@ from app.schemas.scraping import ScrapeJobRequest
 _log = get_logger("youtube.adapter")
 
 
+def _transcripts_found(videos: list[dict[str, Any]]) -> int:
+    return sum(1 for v in videos if (v.get("transcript") or {}).get("available"))
+
+
 class YouTubeAdapter(PlatformAdapter):
     name = "youtube"
 
@@ -52,6 +56,7 @@ class YouTubeAdapter(PlatformAdapter):
                 "query": query,
                 "videos_fetched": len(videos),
                 "comments_fetched": engine.total_comments_fetched,
+                "transcripts_fetched": _transcripts_found(videos),
                 "api_calls": engine.api_calls,
             },
         )
@@ -90,6 +95,7 @@ class YouTubeAdapter(PlatformAdapter):
         seen_video_ids: set[str] = set()
         total_videos = 0
         total_comments = 0
+        total_transcripts = 0
         total_calls = 0
         modes: set[str] = set()
         errors: list[str] = []
@@ -126,6 +132,7 @@ class YouTubeAdapter(PlatformAdapter):
                 seen_video_ids.add(vid)
                 total_videos += 1
                 total_comments += len(video.get("comments") or [])
+                total_transcripts += _transcripts_found([video])
                 all_records.extend(mapper.build_records(video, request, run_id, linked_product=product))
 
         meta = {
@@ -134,6 +141,7 @@ class YouTubeAdapter(PlatformAdapter):
             "queries": list(seen_queries),
             "videos_fetched": total_videos,
             "comments_fetched": total_comments,
+            "transcripts_fetched": total_transcripts,
             "records_built": len(all_records),
             "api_calls": total_calls,
             "errors": errors,
@@ -171,6 +179,11 @@ class YouTubeAdapter(PlatformAdapter):
             published_before=window_end,
             exclude_keywords=request.filters.exclude_keywords,
             fetch_comments=options.fetch_comments,
+            fetch_transcript=(
+                options.fetch_transcript
+                if options.fetch_transcript is not None
+                else settings.youtube_fetch_transcript
+            ),
             include_replies=(
                 options.include_replies
                 if options.include_replies is not None

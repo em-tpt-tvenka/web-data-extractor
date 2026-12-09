@@ -15,7 +15,7 @@ from app.platforms.common import (
     placeholder_tenant,
     sha_hash,
 )
-from app.platforms.youtube import parsing
+from app.platforms.youtube import parsing, sentiment
 from app.processing.language import detect_language, detect_languages
 from app.schemas.record import (
     AuthorBlock,
@@ -30,10 +30,10 @@ from app.schemas.record import (
     MetricsBlock,
     ProductAttributesBlock,
     ProductEntity,
+    RetailerEntity,
     ProvenanceBlock,
     QualityBlock,
     SocialMentionRecord,
-    SocialUserEntity,
     SourceBlock,
     TaxonomyBlock,
 )
@@ -55,8 +55,6 @@ def _entities_for(
     video: dict[str, Any],
     request: ScrapeJobRequest,
     linked_product: dict[str, Any] | None,
-    *,
-    user: SocialUserEntity | None = None,
 ) -> tuple[EntitiesBlock, str | None, str | None, str | None]:
     if linked_product:
         pid = linked_product.get("product_id")
@@ -99,8 +97,7 @@ def _entities_for(
     entities = EntitiesBlock(
         brands=brands,
         products=products,
-        retailer=None,
-        user=user,
+        retailer=RetailerEntity(),  # no retailer on YouTube: fields stay null
     )
     return entities, l_plat, pid, pname
 
@@ -110,29 +107,31 @@ def _region_code(request: ScrapeJobRequest) -> str | None:
     return parsing.infer_region_code(request.search.marketplace, yt_opts.get("region_code"))
 
 
-def _creator_user(video: dict[str, Any]) -> SocialUserEntity | None:
+def _creator_author(video: dict[str, Any]) -> AuthorBlock:
+    """The video's creator (channel). All channel details live in ``author``;
+    YouTube records carry no separate ``entities.user`` object."""
     channel_id = video.get("channel_id")
     channel_url = video.get("channel_url")
     username = video.get("channel_username") or parsing.extract_username(channel_url)
     display_name = video.get("channel_title")
     uid = channel_id or username or display_name
-    if not uid:
-        return None
-    return SocialUserEntity(
-        user_id=str(uid),
-        username=username,
+    return AuthorBlock(
+        source_author_id_hash=sha_hash(uid) if uid else None,
         display_name=display_name,
-        user_type="creator",
+        author_type="creator",
         profile_url=channel_url,
-        avatar_url=video.get("channel_avatar"),
         follower_count=video.get("channel_subscribers"),
-        verified=video.get("channel_verified"),
         location=video.get("channel_country"),
-        source_author_id_hash=sha_hash(uid),
+        author_id=str(uid) if uid else None,
+        username=username,
+        avatar_url=video.get("channel_avatar"),
+        verified=video.get("channel_verified"),
     )
 
 
-def _comment_user(comment: dict[str, Any]) -> SocialUserEntity | None:
+def _embedded_comment(comment: dict[str, Any], lang: str | None) -> dict[str, Any]:
+    """One comment embedded in the video record's ``comments`` list — the
+    YouTube counterpart of an e-commerce listing's embedded ``reviews``."""
     ch_id = comment.get("author_channel_id")
     ch_url = comment.get("author_channel_url")
     display_name = comment.get("author_name")
@@ -140,17 +139,123 @@ def _comment_user(comment: dict[str, Any]) -> SocialUserEntity | None:
         display_name if str(display_name or "").startswith("@") else None
     )
     uid = ch_id or username or display_name
-    if not uid:
-        return None
-    return SocialUserEntity(
-        user_id=str(uid),
-        username=username,
-        display_name=display_name,
-        user_type="commenter",
-        profile_url=ch_url,
-        avatar_url=comment.get("author_profile_image_url"),
-        source_author_id_hash=sha_hash(uid),
-    )
+    text = clean_text(comment.get("text")) or ""
+    out: dict[str, Any] = {
+        "comment_id": str(comment.get("comment_id") or ""),
+        "parent_comment_id": comment.get("parent_comment_id"),
+        "is_reply": bool(comment.get("is_reply")),
+        "author_name": display_name,
+        "author_username": username,
+        "author_channel_id": ch_id,
+        "author_channel_url": ch_url,
+        "author_avatar_url": comment.get("author_profile_image_url"),
+        "author_id_hash": sha_hash(uid) if uid else None,
+        "author_is_creator": comment.get("author_is_creator"),
+        "author_verified": comment.get("author_verified"),
+        "text": text,
+        "language": lang,
+        "like_count": comment.get("like_count") or 0,
+        "reply_count": comment.get("reply_count") or 0,
+        "published_at": comment.get("published_at"),
+        "published_relative": comment.get("published_relative"),
+        "updated_at": comment.get("updated_at"),
+        "url": comment.get("url"),
+        "hashtags": parsing.extract_hashtags(text),
+        "sentiment": sentiment.classify(text),
+    }
+    return {k: v for k, v in out.items() if v is not None}
+
+
+def _comment_summary(
+    video: dict[str, Any],
+    request: ScrapeJobRequest,
+    all_comments: list[dict[str, Any]],
+    kept: list[dict[str, Any]],
+) -> dict[str, Any]:
+    replies = sum(1 for c in kept if c.get("is_reply"))
+    return {
+        "total_comments": video.get("comment_count"),
+        "comments_collected": len(kept),
+        "top_level_comments": len(kept) - replies,
+        "replies": replies,
+        "total_comment_likes": sum(int(c.get("like_count") or 0) for c in kept),
+        "comments_disabled": bool(video.get("comments_disabled")),
+        "comments_before_date_filter": len(all_comments),
+        "comments_outside_date_range": len(all_comments) - len(kept),
+        "date_window": request.scraping_options.date_range.type.value,
+    }
+
+
+def _review_from_comment(c: dict[str, Any], parent_product_id: str | None) -> dict[str, Any]:
+    """A comment in the e-commerce ``reviews[]`` field layout. Fields a YouTube
+    comment has no equivalent for (rating, title, verified purchase, variant…)
+    are null; YouTube-only details follow the standard review fields."""
+    return {
+        # ── standard e-commerce review fields ──
+        "reviewer_name": c.get("author_name"),
+        "rating": None,
+        "title": None,
+        "review_text": c.get("text"),
+        "verified_purchase": None,
+        "posted_date": c.get("published_at"),
+        "posted_relative": c.get("published_relative"),
+        "helpful_count": c.get("like_count") or 0,
+        "review_id": c.get("comment_id"),
+        "reviewer_location": None,
+        "country_code": None,
+        "variant": None,
+        "sub_ratings": None,
+        "images": [],
+        "videos": [],
+        "reviewer_id_hash": c.get("author_id_hash"),
+        "parent_product_id": parent_product_id,
+        "variant_id": None,
+        "platform_variant_id": None,
+        "variant_name": None,
+        "variant_attributes": None,
+        "variant_mapping": {"status": None, "method": None, "confidence": None},
+        "language": c.get("language"),
+        # ── YouTube-only fields ──
+        "review_type": "youtube_comment",
+        "reviewer_type": "creator" if c.get("author_is_creator") else "commenter",
+        "is_reply": bool(c.get("is_reply")),
+        "parent_comment_id": c.get("parent_comment_id"),
+        "reply_count": c.get("reply_count") or 0,
+        "reviewer_username": c.get("author_username"),
+        "reviewer_channel_id": c.get("author_channel_id"),
+        "reviewer_profile_url": c.get("author_channel_url"),
+        "reviewer_avatar_url": c.get("author_avatar_url"),
+        "reviewer_verified": c.get("author_verified"),
+        "updated_at": c.get("updated_at"),
+        "review_url": c.get("url"),
+        "hashtags": c.get("hashtags") or [],
+        "sentiment": c.get("sentiment"),
+    }
+
+
+def _review_summary(cs: dict[str, Any]) -> dict[str, Any]:
+    """``comment_summary`` in the e-commerce ``review_summary`` field layout."""
+    return {
+        # ── standard e-commerce review_summary fields ──
+        "average_rating": None,
+        "total_reviews": cs.get("total_comments"),
+        "total_ratings": None,
+        "rating_breakdown": None,
+        "aspect_ratings": None,
+        "total_photo_count": None,
+        "total_video_count": None,
+        "recommended_count": None,
+        "helpful_vote_count": cs.get("total_comment_likes"),
+        "reviews_collected": cs.get("comments_collected"),
+        "reviews_outside_date_range": cs.get("comments_outside_date_range"),
+        "reviews_before_date_filter": cs.get("comments_before_date_filter"),
+        "reviews_in_output": cs.get("comments_collected"),
+        "date_window": cs.get("date_window"),
+        # ── YouTube-only fields ──
+        "top_level_reviews": cs.get("top_level_comments"),
+        "replies": cs.get("replies"),
+        "comments_disabled": cs.get("comments_disabled"),
+    }
 
 
 def _video_record(
@@ -159,6 +264,8 @@ def _video_record(
     run_id: str,
     *,
     linked_product: dict[str, Any] | None = None,
+    comments: list[dict[str, Any]] | None = None,
+    comment_summary: dict[str, Any] | None = None,
 ) -> SocialMentionRecord:
     video_id = str(video.get("video_id") or "")
     title = clean_text(video.get("title"))
@@ -166,10 +273,8 @@ def _video_record(
     body = desc or title or ""
     scraped_at = video.get("scraped_at") or now_iso()
     source_type, channel, content_type = classify_mention(MentionKind.YOUTUBE_VIDEO)
-    user = _creator_user(video)
-    entities, linked_platform, linked_pid, linked_pname = _entities_for(
-        video, request, linked_product, user=user
-    )
+    author = _creator_author(video)
+    entities, linked_platform, linked_pid, linked_pname = _entities_for(video, request, linked_product)
 
     media: list[MediaItem] = []
     if video.get("url"):
@@ -181,13 +286,25 @@ def _video_record(
     hashtags = parsing.extract_hashtags(desc, tags)
     rec_id = identifiers.record_id(PLATFORM)
     pub = video.get("published_at")
-    comments = video.get("comments") or []
+    comments = comments or []
+    secs = parsing.duration_seconds(video.get("duration"))
+    transcript = dict(video.get("transcript") or parsing.empty_transcript("not_requested"))
+    if transcript.get("available"):
+        transcript["sentiment"] = sentiment.classify(transcript.get("text"))
 
     extras: dict[str, Any] = {
         "video_id": video_id,
-        "duration": video.get("duration"),
+        "duration": parsing.format_duration(secs),
+        "duration_seconds": secs,
         "comments_disabled": bool(video.get("comments_disabled")),
         "comments_fetched": len(comments),
+        "sentiment_summary": {
+            **sentiment.summarize(comments),
+            "title_sentiment": sentiment.classify(title)["label"],
+            "description_sentiment": sentiment.classify(desc)["label"],
+            "transcript_sentiment": (transcript.get("sentiment") or {}).get("label"),
+        },
+        "transcript": transcript,
     }
     if video.get("channel_id"):
         extras["channel_id"] = video["channel_id"]
@@ -231,7 +348,9 @@ def _video_record(
             mapping_method="search_derived",
             mapping_status="mapped",
         ),
-        product_attributes=ProductAttributesBlock(),
+        product_attributes=ProductAttributesBlock(
+            model_number=(linked_product or {}).get("model_number"),
+        ),
         commercial=CommercialBlock(),
         metrics=MetricsBlock(
             engagement=EngagementMetric(
@@ -241,14 +360,9 @@ def _video_record(
             ),
             author_followers=video.get("channel_subscribers"),
             review_count=len(comments),
+            total_reviews=video.get("comment_count"),
         ),
-        author=AuthorBlock(
-            source_author_id_hash=user.source_author_id_hash if user else None,
-            display_name=video.get("channel_title"),
-            author_type="creator",
-            profile_url=video.get("channel_url"),
-            follower_count=video.get("channel_subscribers"),
-        ),
+        author=author,
         location=None,
         campaign=empty_campaign(),
         deduplication=DeduplicationBlock(
@@ -264,109 +378,8 @@ def _video_record(
         ),
         quality=QualityBlock(),
         lifecycle=LifecycleBlock(first_seen_at=scraped_at, last_seen_at=scraped_at),
-        **extras,
-    )
-
-
-def _comment_record(
-    comment: dict[str, Any],
-    video: dict[str, Any],
-    request: ScrapeJobRequest,
-    run_id: str,
-    lang: str | None,
-    *,
-    linked_product: dict[str, Any] | None = None,
-) -> SocialMentionRecord:
-    video_id = str(video.get("video_id") or "")
-    cid = str(comment.get("comment_id") or "")
-    text = clean_text(comment.get("text")) or ""
-    scraped_at = video.get("scraped_at") or now_iso()
-    source_type, channel, content_type = classify_mention(MentionKind.YOUTUBE_COMMENT)
-    user = _comment_user(comment)
-    entities, linked_platform, linked_pid, linked_pname = _entities_for(
-        video, request, linked_product, user=user
-    )
-
-    rec_id = identifiers.record_id(PLATFORM)
-
-    extras: dict[str, Any] = {
-        "video_id": video_id,
-        "video_title": clean_text(video.get("title")),
-        "video_url": video.get("url"),
-        "is_reply": bool(comment.get("is_reply")),
-    }
-    if comment.get("parent_comment_id"):
-        extras["parent_comment_id"] = comment["parent_comment_id"]
-    if comment.get("author_channel_id"):
-        extras["author_channel_id"] = comment["author_channel_id"]
-    if linked_platform:
-        extras["linked_platform"] = linked_platform
-    if linked_pid:
-        extras["linked_product_id"] = linked_pid
-    if linked_pname:
-        extras["linked_product_name"] = linked_pname
-
-    return SocialMentionRecord(
-        _id=rec_id,
-        record_type=RECORD_TYPE_MENTION,
-        tenant=placeholder_tenant(),
-        source=SourceBlock(
-            platform=PLATFORM,
-            channel=channel,
-            source_type=source_type,
-            source_item_id=cid,
-            source_url=comment.get("url") or video.get("url"),
-            parent_item_id=video_id,
-            published_at=comment.get("published_at"),
-            collected_at=scraped_at,
-            updated_at=comment.get("updated_at"),
-            country_code=_region_code(request),
-            marketplace="youtube.com",
-        ),
-        content=ContentBlock(
-            title=clean_text(video.get("title")),
-            text=text,
-            language=lang,
-            content_type=content_type,
-            hashtags=parsing.extract_hashtags(text),
-        ),
-        entities=entities,
-        taxonomy=TaxonomyBlock(
-            industry=infer_industry(linked_pname or video.get("title") or ""),
-            category="social_comment",
-            product_type=linked_pname or request.search.product,
-            mapping_method="search_derived",
-            mapping_status="mapped",
-        ),
-        product_attributes=ProductAttributesBlock(),
-        commercial=CommercialBlock(),
-        metrics=MetricsBlock(
-            engagement=EngagementMetric(
-                likes=comment.get("like_count") or 0,
-                comments=comment.get("reply_count") or 0,
-            ),
-        ),
-        author=AuthorBlock(
-            source_author_id_hash=user.source_author_id_hash if user else None,
-            display_name=comment.get("author_name"),
-            author_type="commenter",
-            profile_url=comment.get("author_channel_url"),
-        ),
-        location=None,
-        campaign=empty_campaign(),
-        deduplication=DeduplicationBlock(
-            content_hash=identifiers.content_hash(PLATFORM, "comment", video_id, cid),
-            canonical_record_id=rec_id,
-        ),
-        provenance=ProvenanceBlock(
-            collection_run_id=run_id,
-            connector_name=CONNECTOR_NAME,
-            connector_version=CONNECTOR_VERSION,
-            normalizer_version=NORMALIZER_VERSION,
-            ingestion_timestamp=now_iso(),
-        ),
-        quality=QualityBlock(),
-        lifecycle=LifecycleBlock(first_seen_at=scraped_at, last_seen_at=scraped_at),
+        review_summary=_review_summary(comment_summary or {}),
+        reviews=[_review_from_comment(c, linked_pid) for c in comments],
         **extras,
     )
 
@@ -378,26 +391,27 @@ def build_records(
     *,
     linked_product: dict[str, Any] | None = None,
 ) -> list[SocialMentionRecord]:
+    """One record per video with the same field set as an e-commerce listing:
+    the video's details, its creator (``author``), the comments in ``reviews``
+    with a ``review_summary``, plus ``transcript`` and ``sentiment_summary``.
+    Fields YouTube has no equivalent for are null."""
     window = resolve_window(request.scraping_options.date_range)
-    records: list[SocialMentionRecord] = [_video_record(video, request, run_id, linked_product=linked_product)]
-
-    kept_comments: list[dict[str, Any]] = []
-    for c in video.get("comments") or []:
+    all_comments = video.get("comments") or []
+    kept: list[dict[str, Any]] = []
+    for c in all_comments:
         pub_date = parse_date(_published_date_str(c.get("published_at")))
-        if not in_window(pub_date, window):
-            continue
-        kept_comments.append(c)
+        if in_window(pub_date, window):
+            kept.append(c)
 
-    langs = detect_languages([c.get("text") for c in kept_comments])
-    for comment, lang in zip(kept_comments, langs):
-        records.append(
-            _comment_record(
-                comment,
-                video,
-                request,
-                run_id,
-                lang,
-                linked_product=linked_product,
-            )
+    langs = detect_languages([c.get("text") for c in kept])
+    embedded = [_embedded_comment(c, lang) for c, lang in zip(kept, langs)]
+    return [
+        _video_record(
+            video,
+            request,
+            run_id,
+            linked_product=linked_product,
+            comments=embedded,
+            comment_summary=_comment_summary(video, request, all_comments, kept),
         )
-    return records
+    ]

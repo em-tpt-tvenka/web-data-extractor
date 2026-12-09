@@ -25,6 +25,7 @@ class YouTubeOptions(BaseModel):
     region_code: str | None = None
     include_replies: bool | None = None
     fetch_comments: bool = True
+    fetch_transcript: bool | None = None
 
     model_config = {"extra": "forbid"}
 
@@ -93,6 +94,13 @@ def config_schema() -> PlatformConfigSchema:
                 type=FieldType.boolean,
                 default=True,
                 description="Fetch comments and comment likes for each video.",
+            ),
+            ConfigField(
+                name="fetch_transcript",
+                label="Fetch video transcript",
+                type=FieldType.boolean,
+                default=settings.youtube_fetch_transcript,
+                description="Read each video's transcript (captions) with timestamps from the watch page.",
             ),
         ],
     )

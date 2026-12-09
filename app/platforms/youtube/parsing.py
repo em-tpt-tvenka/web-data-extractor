@@ -9,7 +9,18 @@ from urllib.parse import parse_qs, urlparse
 from app.platforms.common import clean_text, sha_hash
 
 _HASHTAG_RE = re.compile(r"#([A-Za-z0-9_]+)")
-_COMPACT_NUM_RE = re.compile(r"([\d,.]+)\s*([KMB])?\b", re.I)
+# Suffixes YouTube uses for abbreviated counts; the Indian locale (en-IN)
+# writes e.g. "52.3 lakh subscribers" and "1.2 crore views".
+_COMPACT_NUM_RE = re.compile(r"(\d[\d,]*(?:\.\d+)?)\s*(lakh|lac|crore|cr|[KMB])?\b", re.I)
+_COMPACT_MULT = {
+    "K": 1_000,
+    "M": 1_000_000,
+    "B": 1_000_000_000,
+    "LAKH": 100_000,
+    "LAC": 100_000,
+    "CRORE": 10_000_000,
+    "CR": 10_000_000,
+}
 _REL_TIME_RE = re.compile(
     r"(\d+)\s+(second|minute|hour|day|week|month|year)s?\s+ago",
     re.I,
@@ -42,12 +53,13 @@ def to_int(value: Any) -> int | None:
 
 
 def parse_compact_count(raw: Any) -> int | None:
-    """Parse YouTube display counts like ``'125K'``, ``'1.4M views'``, ``'3,421'``."""
+    """Parse YouTube display counts like ``'125K'``, ``'1.4M views'``,
+    ``'3,421'`` and Indian-locale ``'52.3 lakh subscribers'``."""
     if raw is None or isinstance(raw, bool):
         return None
     if isinstance(raw, (int, float)):
         return int(raw)
-    text = str(raw).strip()
+    text = str(raw).replace("\xa0", " ").strip()
     if not text:
         return None
     m = _COMPACT_NUM_RE.search(text)
@@ -57,9 +69,37 @@ def parse_compact_count(raw: Any) -> int | None:
         num = float(m.group(1).replace(",", ""))
     except ValueError:
         return None
-    suffix = (m.group(2) or "").upper()
-    mult = {"K": 1_000, "M": 1_000_000, "B": 1_000_000_000}.get(suffix, 1)
+    mult = _COMPACT_MULT.get((m.group(2) or "").upper(), 1)
     return int(round(num * mult))
+
+
+_ISO_DURATION_RE = re.compile(
+    r"^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?)?$", re.I
+)
+
+
+def duration_seconds(value: Any) -> int | None:
+    """ISO-8601 (``'PT12M37S'``, ``'PT757S'``), ``'12:37'`` or seconds -> seconds."""
+    if value is None or value == "" or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return int(value)
+    text = str(value).strip()
+    m = _ISO_DURATION_RE.match(text)
+    if m and any(m.groups()):
+        d, h, mi, s = (float(g) if g else 0.0 for g in m.groups())
+        return int(round(d * 86_400 + h * 3_600 + mi * 60 + s))
+    secs = parse_timestamp(text)
+    return int(secs) if secs is not None else None
+
+
+def format_duration(seconds: int | None) -> str | None:
+    """757 -> ``'12:37'``; 3725 -> ``'1:02:05'`` (as YouTube shows it)."""
+    if seconds is None:
+        return None
+    h, rem = divmod(int(seconds), 3_600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
 
 
 def parse_relative_date(text: str | None, reference: date | None = None) -> str | None:
@@ -277,6 +317,7 @@ def _parse_single_comment(
         "like_count": to_int(sn.get("likeCount")) or 0,
         "reply_count": reply_count,
         "published_at": sn.get("publishedAt"),
+        "published_relative": None,
         "updated_at": sn.get("updatedAt"),
         "url": f"https://www.youtube.com/watch?v={video_id}&lc={cid}" if video_id and cid else None,
     }
@@ -407,7 +448,143 @@ def normalize_pw_comment(
         "like_count": parse_compact_count(raw.get("like_count")) or 0,
         "reply_count": reply_count,
         "published_at": pub_iso,
+        "published_relative": pub_text,
         "updated_at": None,
         "url": href or (f"https://www.youtube.com/watch?v={video_id}" if video_id else None),
+    }
+
+
+def _abs_youtube_url(url: str | None) -> str | None:
+    if url and str(url).startswith("/"):
+        return "https://www.youtube.com" + str(url)
+    return url
+
+
+def normalize_innertube_comment(video_id: str, raw: dict[str, Any]) -> dict[str, Any]:
+    """Normalize a comment read from YouTube's InnerTube ``next`` endpoint
+    (``commentEntityPayload``) into the ``parse_comment_thread`` shape."""
+    cid = str(raw.get("comment_id") or "")
+    parent = raw.get("parent_comment_id") or None
+    text = unescape_text(raw.get("text"))
+    author = unescape_text(raw.get("author_name"))
+    pub_text = raw.get("published_text")
+    if not cid:
+        cid = "gen:" + sha_hash(video_id, parent or "", author or "", pub_text or "", text or "")
+    return {
+        "comment_id": cid,
+        "video_id": video_id,
+        "parent_comment_id": parent,
+        "is_reply": parent is not None,
+        "author_name": author,
+        "author_channel_id": raw.get("author_channel_id"),
+        "author_channel_url": _abs_youtube_url(raw.get("author_channel_url")),
+        "author_profile_image_url": raw.get("author_avatar"),
+        "author_verified": raw.get("author_verified"),
+        "author_is_creator": raw.get("author_is_creator"),
+        "text": text,
+        "like_count": parse_compact_count(raw.get("like_count")) or 0,
+        "reply_count": parse_compact_count(raw.get("reply_count")) or 0,
+        "published_at": parse_relative_date(pub_text),
+        "published_relative": pub_text,
+        "updated_at": None,
+        "url": (
+            f"https://www.youtube.com/watch?v={video_id}&lc={cid}"
+            if video_id and not cid.startswith("gen:")
+            else (f"https://www.youtube.com/watch?v={video_id}" if video_id else None)
+        ),
+    }
+
+
+# ── transcripts ─────────────────────────────────────────────────────────────
+
+def parse_timestamp(text: str | None) -> float | None:
+    """``'1:02:03'`` / ``'4:05'`` / ``'7'`` -> seconds."""
+    if not text:
+        return None
+    parts = str(text).strip().split(":")
+    try:
+        nums = [float(p) for p in parts]
+    except ValueError:
+        return None
+    total = 0.0
+    for n in nums:
+        total = total * 60 + n
+    return total
+
+
+def _track_summary(tracks: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    return [
+        {
+            "language_code": t.get("language_code"),
+            "name": t.get("name"),
+            "is_auto_generated": t.get("kind") == "asr",
+        }
+        for t in tracks or []
+        if isinstance(t, dict)
+    ]
+
+
+def empty_transcript(
+    reason: str,
+    error: str | None = None,
+    caption_tracks: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "available": False,
+        "reason": reason,
+        "source": "youtube_transcript_panel",
+        "language": None,
+        "is_auto_generated": None,
+        "available_languages": _track_summary(caption_tracks),
+        "segment_count": 0,
+        "text": None,
+    }
+    if error:
+        out["error"] = error
+    return out
+
+
+def build_transcript(
+    raw_segments: list[dict[str, Any]],
+    caption_tracks: list[dict[str, Any]] | None,
+    language_label: str | None = None,
+) -> dict[str, Any]:
+    """Build the transcript block from transcript-panel segments
+    (``{"start": "0:05", "text": "..."}``)."""
+    segments: list[dict[str, Any]] = []
+    for seg in raw_segments or []:
+        text = clean_text(seg.get("text"))
+        if not text:
+            continue
+        start = (seg.get("start") or "").strip() or None
+        segments.append({"start": start, "start_seconds": parse_timestamp(start), "text": text})
+    if not segments:
+        return empty_transcript("transcript_panel_empty", None, caption_tracks)
+
+    tracks = [t for t in caption_tracks or [] if isinstance(t, dict)]
+    # The panel opens on the video's default track; match it by its label when
+    # the footer shows one, otherwise prefer a manual track, then the first.
+    track = None
+    if language_label:
+        track = next((t for t in tracks if t.get("name") and t["name"].lower() == language_label.lower()), None)
+    if track is None:
+        track = next((t for t in tracks if t.get("kind") != "asr"), None) or (tracks[0] if tracks else None)
+
+    auto = None
+    if language_label and "auto-generated" in language_label.lower():
+        auto = True
+    elif track is not None:
+        auto = track.get("kind") == "asr"
+
+    return {
+        "available": True,
+        "reason": None,
+        "source": "youtube_transcript_panel",
+        "language": (track or {}).get("language_code"),
+        "language_label": language_label or (track or {}).get("name"),
+        "is_auto_generated": auto,
+        "available_languages": _track_summary(tracks),
+        "segment_count": len(segments),
+        "text": " ".join(s["text"] for s in segments),
     }
 
