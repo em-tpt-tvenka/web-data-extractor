@@ -126,6 +126,7 @@ class AmazonAdapter(PlatformAdapter):
             max_requests_per_minute=settings.amazon_max_requests_per_minute,
             cooldown_minutes=settings.amazon_cooldown_minutes,
             detail_concurrency=settings.amazon_detail_concurrency,
+            variant_concurrency=settings.amazon_variant_concurrency,
             max_retries=settings.amazon_max_retries,
             min_delay_seconds=settings.amazon_min_delay_seconds,
             max_delay_seconds=settings.amazon_max_delay_seconds,
@@ -135,35 +136,30 @@ class AmazonAdapter(PlatformAdapter):
             nav_timeout_ms=settings.nav_timeout_ms,
             captcha_wait_seconds=settings.captcha_wait_seconds,
             debug_dir=settings.debug_dir,
+            block_heavy_resources=settings.amazon_block_heavy_resources,
         )
 
     @staticmethod
     def _passes_filters(model: dict, request: ScrapeJobRequest, options: AmazonOptions) -> bool:
         price_block = model.get("price", {}) or {}
-        # The price refinement is also sent to Amazon; re-check the actual buy-box
-        # price because search refinements can admit off-range offers. Products
-        # whose price is not shown are kept (cannot be verified either way).
+
         price = price_block.get("special_deal_price") or price_block.get("selling_price")
         f = request.filters
-        # Only compare when the page shows the marketplace currency; Amazon can
-        # display converted prices, and we never convert to compare.
+
         same_currency = price_block.get("currency") == resolve_marketplace(model["marketplace"]).currency
         if price is not None and same_currency:
             if f.min_price is not None and price < float(f.min_price):
                 return False
             if f.max_price is not None and price > float(f.max_price):
                 return False
-        # exclude_keywords are applied by the engine on the search-result title
-        # only. Amazon's full product titles embed the spec list ("16GB RAM/512GB
-        # SSD/..."), so re-checking them would drop every product when keywords
-        # such as "RAM" or "SSD" are used to exclude accessories.
+
         if options.fulfilled_by_amazon_only and (model.get("seller") or {}).get("fulfilled_by_amazon") is not True:
-            return False  # unknown fulfilment is excluded rather than guessed
+            return False  
         product_name = model.get("product_name")
         if not common.matches_requested_model(product_name, request.search):
-            return False  # a different model/generation than the one requested
+            return False  
         if common.is_accessory_listing(product_name, request.search):
-            return False  # case/charger/screen-guard listing, not the product itself
+            return False  
         return True
 
     @staticmethod
@@ -195,6 +191,7 @@ class AmazonAdapter(PlatformAdapter):
                 "product_failures": engine.failures,
                 "search_cards_skipped": engine.skipped,
                 "signed_in": engine.signed_in,
+                "session_status": engine.session_status.value,
                 "stopped_early_reason": engine.aborted,
                 "review_pages_login_required": engine.review_login_required,
                 "reviews_available": sum((m.get("review_summary") or {}).get("reviews_available") or 0
@@ -208,6 +205,7 @@ class AmazonAdapter(PlatformAdapter):
             "performance": {
                 **engine.stats.summary(engine.requests_sent),
                 "settings": {"product_concurrency": engine.cfg.detail_concurrency,
+                             "variant_concurrency": engine.cfg.variant_concurrency,
                              "page_delay_seconds": [engine.cfg.min_delay_seconds, engine.cfg.max_delay_seconds],
                              "show_more_delay_seconds": [engine.cfg.review_click_min_delay,
                                                          engine.cfg.review_click_max_delay],

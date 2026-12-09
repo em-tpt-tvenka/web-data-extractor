@@ -19,8 +19,7 @@ def data_coverage(reviews: list[dict], product_count: int) -> DataCoverage:
     with_rating = sum(1 for r in reviews if r.get("rating") is not None)
     with_text = sum(1 for r in reviews if (r.get("text") or "").strip())
     with_date = len(dates)
-    # Reviews collection is already de-duplicated by (_id); duplicates are rare,
-    # but we report the figure for transparency.
+    # Reviews are already deduped by _id upstream; duplicate_reviews is just reported for transparency.
     unique_ids = {r.get("review_id") for r in reviews}
     return DataCoverage(
         total_products=product_count,

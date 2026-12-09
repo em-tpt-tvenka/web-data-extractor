@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 from typing import Any
 
-from app.platforms.categories import RECORD_TYPE_LISTING
+from app.platforms.categories import RECORD_TYPE_LISTING, is_social_platform
 from app.schemas.record import SocialMentionRecord
 
 # Placeholder ids some mappers emit when the page had no product id. They are
@@ -180,7 +180,7 @@ def _product_doc(d: dict, product_id: str) -> dict:
 def _merge(base: dict, extra: dict) -> dict:
     """Fill empty fields of ``base`` from ``extra`` (never overwrite data)."""
     for k, v in extra.items():
-        if k == "source_record_ids":
+        if k in ("source_record_ids", "linked_product_ids"):
             base[k] = list(dict.fromkeys((base.get(k) or []) + (v or [])))
         elif base.get(k) in (None, "", [], {}) and v not in (None, "", [], {}):
             base[k] = v
@@ -251,6 +251,9 @@ def _review_doc_from_record(d: dict, product_id: str) -> dict:
         "images": _media(content, "image"),
         "videos": _media(content, "video"),
         "content_hash": (d.get("deduplication") or {}).get("content_hash"),
+        # This review is its own record, so it carries a real per-record
+        # duplicate_status from the dedup pass.
+        "duplicate_status": (d.get("deduplication") or {}).get("duplicate_status"),
         "source_record_id": d.get("_id"),
         "platform_attributes": {k: v for k, v in d.items() if k not in known} or None,
     }
@@ -291,31 +294,198 @@ def _review_doc_from_embedded(d: dict, product_id: str, r: dict) -> dict:
         "images": r.get("images") or [],
         "videos": r.get("videos") or [],
         "content_hash": None,
+        # An embedded review never went through its own dedup pass (same
+        # reason content_hash above is None), so there's no real
+        # duplicate_status to report here.
+        "duplicate_status": None,
         "source_record_id": d.get("_id"),
         "platform_attributes": {k: v for k, v in r.items() if k not in _EMBEDDED_REVIEW_KEYS} or None,
+    }
+
+
+def _youtube_video_doc(d: dict) -> dict:
+    src, content, author = d.get("source") or {}, d.get("content") or {}, d.get("author") or {}
+    metrics = d.get("metrics") or {}
+    eng = metrics.get("engagement") or {}
+    prov, tenant = d.get("provenance") or {}, d.get("tenant") or {}
+    pe = _product_entity(d)
+    brands = [b.get("brand_name") for b in (d.get("entities") or {}).get("brands") or [] if b.get("brand_name")]
+    video_id = str(_first(d.get("video_id"), src.get("source_item_id")))
+    linked_pid = _first(d.get("linked_product_id"), src.get("parent_item_id"), pe.get("product_id"))
+    return {
+        "_id": doc_id("youtube", video_id),
+        "platform": "youtube",
+        "video_id": video_id,
+        "title": content.get("title"),
+        "description": content.get("text"),
+        "url": src.get("source_url"),
+        "channel_id": d.get("channel_id"),
+        "channel_title": author.get("display_name"),
+        "channel_url": author.get("profile_url"),
+        "published_at": src.get("published_at"),
+        "duration": d.get("duration"),
+        "thumbnail_url": next((u for u in _media(content, "image")), None),
+        "thumbnails": d.get("thumbnails") or {},
+        "tags": content.get("keywords") or [],
+        "hashtags": content.get("hashtags") or [],
+        "language": content.get("language"),
+        "view_count": eng.get("views"),
+        "like_count": eng.get("likes"),
+        "comment_count": eng.get("comments"),
+        "comments_fetched": d.get("comments_fetched", 0),
+        "comments_disabled": bool(d.get("comments_disabled")),
+        "linked_platform": d.get("linked_platform"),
+        "linked_product_id": linked_pid,
+        "linked_product_name": _first(d.get("linked_product_name"), pe.get("product_name")),
+        "linked_product_ids": [linked_pid] if linked_pid else [],
+        "brand": brands[0] if brands else None,
+        "tenant_id": tenant.get("tenant_id"),
+        "project_id": tenant.get("project_id"),
+        "marketplace": src.get("marketplace") or "youtube.com",
+        "last_collection_run_id": prov.get("collection_run_id"),
+        "last_scraped_at": src.get("collected_at"),
+        "source_record_ids": [d.get("_id")],
+    }
+
+
+def _youtube_comment_doc(d: dict) -> dict:
+    src, content, author = d.get("source") or {}, d.get("content") or {}, d.get("author") or {}
+    metrics = d.get("metrics") or {}
+    eng = metrics.get("engagement") or {}
+    prov, tenant = d.get("provenance") or {}, d.get("tenant") or {}
+    pe = _product_entity(d)
+    brands = [b.get("brand_name") for b in (d.get("entities") or {}).get("brands") or [] if b.get("brand_name")]
+    video_id = str(_first(d.get("video_id"), src.get("parent_item_id")))
+    comment_id = str(src.get("source_item_id"))
+    linked_pid = _first(d.get("linked_product_id"), pe.get("product_id"))
+    return {
+        "_id": doc_id("youtube", video_id, comment_id),
+        "platform": "youtube",
+        "comment_id": comment_id,
+        "video_id": video_id,
+        "video_title": _first(d.get("video_title"), content.get("title")),
+        "video_url": d.get("video_url"),
+        "parent_comment_id": d.get("parent_comment_id"),
+        "is_reply": bool(d.get("is_reply")),
+        "url": src.get("source_url"),
+        "author_name": author.get("display_name"),
+        "author_channel_id": d.get("author_channel_id"),
+        "author_channel_url": author.get("profile_url"),
+        "author_id_hash": author.get("source_author_id_hash"),
+        "text": content.get("text"),
+        "language": content.get("language"),
+        "hashtags": content.get("hashtags") or [],
+        "like_count": eng.get("likes") or 0,
+        "reply_count": eng.get("comments") or 0,
+        "published_at": src.get("published_at"),
+        "updated_at": src.get("updated_at"),
+        "linked_platform": d.get("linked_platform"),
+        "linked_product_id": linked_pid,
+        "linked_product_name": _first(d.get("linked_product_name"), pe.get("product_name")),
+        "linked_product_ids": [linked_pid] if linked_pid else [],
+        "brand": brands[0] if brands else None,
+        "tenant_id": tenant.get("tenant_id"),
+        "project_id": tenant.get("project_id"),
+        "marketplace": src.get("marketplace") or "youtube.com",
+        "last_collection_run_id": prov.get("collection_run_id"),
+        "last_scraped_at": src.get("collected_at"),
+        "source_record_id": d.get("_id"),
+    }
+
+
+def _social_user_doc(d: dict) -> dict | None:
+    """Social-media poster/commenter identity — one row per ``(platform, user_id)``
+    stored in ``social_users`` instead of ``retailers``."""
+    src = d.get("source") or {}
+    platform = src.get("platform")
+    ent = d.get("entities") or {}
+    user = ent.get("user") or {}
+    author = d.get("author") or {}
+    tenant, prov = d.get("tenant") or {}, d.get("provenance") or {}
+    pe = _product_entity(d)
+    linked_pid = _first(d.get("linked_product_id"), pe.get("product_id"))
+
+    user_id = _first(
+        user.get("user_id"),
+        user.get("username"),
+        author.get("source_author_id_hash"),
+        user.get("display_name"),
+        author.get("display_name"),
+    )
+    if not user_id:
+        return None
+    user_id = str(user_id)
+
+    return {
+        "_id": doc_id(platform, user_id),
+        "platform": platform,
+        "user_id": user_id,
+        "username": user.get("username"),
+        "display_name": _first(user.get("display_name"), author.get("display_name")),
+        "user_type": _first(user.get("user_type"), author.get("author_type")),
+        "profile_url": _first(user.get("profile_url"), author.get("profile_url")),
+        "avatar_url": user.get("avatar_url"),
+        "follower_count": _first(user.get("follower_count"), author.get("follower_count")),
+        "verified": user.get("verified"),
+        "bio": user.get("bio"),
+        "location": _first(user.get("location"), author.get("location")),
+        "author_id_hash": _first(user.get("source_author_id_hash"), author.get("source_author_id_hash")),
+        "linked_product_ids": [linked_pid] if linked_pid else [],
+        "marketplace": src.get("marketplace"),
+        "tenant_id": tenant.get("tenant_id"),
+        "project_id": tenant.get("project_id"),
+        "last_collection_run_id": prov.get("collection_run_id"),
+        "last_scraped_at": src.get("collected_at"),
+        "source_record_ids": [d.get("_id")],
     }
 
 
 # ── entry point ─────────────────────────────────────────────────────────────
 
 def split_records(records: list[SocialMentionRecord | dict]) -> dict[str, list[dict]]:
-    """Return ``{"products": [...], "retailers": [...], "reviews": [...]}``,
-    each de-duplicated by ``_id`` within the batch. Rejected records (missing
-    required identity fields) are skipped."""
+    """Return per-collection documents de-duplicated by ``_id`` within the batch.
+    E-commerce records route to ``products`` / ``retailers`` / ``reviews``;
+    social-platform records (YouTube, Instagram, Twitter, Facebook) route
+    poster profiles to ``social_users`` and content to social collections.
+    Rejected records are skipped."""
     products: dict[str, dict] = {}
     retailers: dict[str, dict] = {}
     reviews: dict[str, dict] = {}
+    youtube_videos: dict[str, dict] = {}
+    youtube_comments: dict[str, dict] = {}
+    social_users: dict[str, dict] = {}
 
-    # Listings first, so product/retailer documents prefer listing data and are
-    # only gap-filled from review records.
+    # Listings/posts first, so product/retailer/user docs prefer richer primary
+    # records and are only gap-filled from comments/reviews.
     dicts = [r.to_mongo() if isinstance(r, SocialMentionRecord) else r for r in records]
-    dicts.sort(key=lambda d: d.get("record_type") != RECORD_TYPE_LISTING)
+    dicts.sort(
+        key=lambda d: (
+            d.get("record_type") != RECORD_TYPE_LISTING,
+            str((d.get("source") or {}).get("source_type") or "").endswith("comment"),
+        )
+    )
 
     for d in dicts:
         if (d.get("quality") or {}).get("status") == "rejected":
             continue
-        if not (d.get("source") or {}).get("platform"):
+        src = d.get("source") or {}
+        platform = src.get("platform")
+        if not platform:
             continue
+
+        if is_social_platform(platform):
+            su = _social_user_doc(d)
+            if su is not None:
+                social_users[su["_id"]] = _merge(social_users[su["_id"]], su) if su["_id"] in social_users else su
+            if platform == "youtube":
+                if src.get("source_type") == "youtube_video":
+                    yv = _youtube_video_doc(d)
+                    youtube_videos.setdefault(yv["_id"], yv)
+                elif src.get("source_type") == "youtube_comment":
+                    yc = _youtube_comment_doc(d)
+                    youtube_comments.setdefault(yc["_id"], yc)
+            continue
+
         pid = _product_id(d)
 
         p = _product_doc(d, pid)
@@ -333,5 +503,11 @@ def split_records(records: list[SocialMentionRecord | dict]) -> dict[str, list[d
             rv = _review_doc_from_record(d, pid)
             reviews.setdefault(rv["_id"], rv)
 
-    return {"products": list(products.values()), "retailers": list(retailers.values()),
-            "reviews": list(reviews.values())}
+    return {
+        "products": list(products.values()),
+        "retailers": list(retailers.values()),
+        "reviews": list(reviews.values()),
+        "youtube_videos": list(youtube_videos.values()),
+        "youtube_comments": list(youtube_comments.values()),
+        "social_users": list(social_users.values()),
+    }

@@ -6,7 +6,21 @@ from motor.motor_asyncio import AsyncIOMotorClient, AsyncIOMotorDatabase
 
 from app.core.config import settings
 
-_clients: dict[int, AsyncIOMotorClient] = {}
+# One Motor client per live event loop, keyed by the loop object itself (not
+# id(loop), which a closed-and-GC'd loop could reuse). Celery runs each task
+# in its own asyncio.run() loop, so without evicting closed loops here every
+# task would leak a client and its connection pool forever.
+_clients: list[tuple[asyncio.AbstractEventLoop, AsyncIOMotorClient]] = []
+
+def _evict_closed_loops() -> None:
+    global _clients
+    still_open = []
+    for loop, client in _clients:
+        if loop.is_closed():
+            client.close()
+        else:
+            still_open.append((loop, client))
+    _clients = still_open
 
 def get_client() -> AsyncIOMotorClient:
     try:
@@ -26,14 +40,28 @@ def get_client() -> AsyncIOMotorClient:
                 pass
         client = AsyncIOMotorClient(settings.mongo_uri, **kwargs)
         _clients[key] = client
+    loop = asyncio.get_event_loop()
+    _evict_closed_loops()
+    for existing_loop, client in _clients:
+        if existing_loop is loop:
+            return client
+    client = AsyncIOMotorClient(
+        settings.mongo_uri, serverSelectionTimeoutMS=settings.mongo_timeout_ms
+    )
+    _clients.append((loop, client))
     return client
 
 def get_db() -> AsyncIOMotorDatabase:
     return get_client()[settings.mongo_db]
 
 async def ensure_indexes() -> None:
+    if not settings.use_mongodb:
+        return
     db = get_db()
     await db.jobs.create_index("job_id", unique=True)
+    # Nothing queries jobs by status/platform yet, but a future job-listing
+    # or recovery query will, and the index costs nothing at today's scale.
+    await db.jobs.create_index([("status", 1), ("platform", 1)])
     await db.records.create_index("tenant.tenant_id")
     await db.records.create_index("source.platform")
     await db.records.create_index("deduplication.content_hash")

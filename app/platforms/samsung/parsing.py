@@ -132,8 +132,31 @@ def _category_segment(category: str | None) -> str | None:
         "laptops": "/computers/", "smartphones": "/smartphones/", "tablets": "/tablets/",
         "tvs": "/tvs/", "watches": "/watches/", "refrigerators": "/refrigerators/",
         "monitors": "/monitors/", "audio-devices": "/audio-devices/",
+        "washers-and-dryers": "/washers-and-dryers/", "air-conditioners": "/air-conditioners/",
     }
     return mapping.get(cat)
+
+
+# The "all-<category>" landing page per category (same slugs already present
+# in EXCLUDE_URL_PATTERNS, since those pages are listings, not product pages).
+# Unlike /aisearch/, which is a client-rendered SPA shell with no results in
+# the initial HTML, these listing pages are server-rendered with real product
+# links already present on first load -- confirmed live for every category.
+_CATEGORY_LISTING_SLUG = {
+    "smartphones": "all-smartphones", "laptops": "all-computers", "tablets": "all-tablets",
+    "tvs": "all-tvs", "watches": "all-watches", "refrigerators": "all-refrigerators",
+    "washers-and-dryers": "all-washers-and-dryers", "air-conditioners": "all-air-conditioners",
+    "monitors": "all-monitors", "audio-devices": "all-audio-devices",
+}
+
+
+def category_listing_url(category: str | None, base: str) -> str | None:
+    cat = (category or "").lower()
+    segment = _category_segment(cat)
+    slug = _CATEGORY_LISTING_SLUG.get(cat)
+    if not segment or not slug:
+        return None
+    return f"{base.rstrip('/')}{segment}{slug}/"
 
 
 def search_result_urls(html: str, base_url: str, base: str) -> list[str]:
@@ -498,6 +521,23 @@ def _product_slug(url: str) -> str | None:
     return parts[-1] if parts else None
 
 
+def likely_product_id(url: str) -> str | None:
+    """Best-effort prediction of _product_id()'s result from the discovered
+    URL alone, before any navigation -- used only for the incremental-resume
+    check (IncrementalStore.product_completed), where a wrong guess just
+    means a product that was actually already done doesn't get skipped (same
+    behavior as no resume at all), never an incorrect skip, since the lookup
+    is keyed by this exact id and a mismatch simply finds nothing. Matches
+    _product_id's primary path (the URL slug, upper-cased) -- the only path
+    that's knowable without fetching the page; _product_id's own
+    page-content fallbacks (ProductGroup name / sku / mpn) cannot be
+    predicted this way and are not attempted here."""
+    slug = _product_slug(url)
+    if not slug or re.fullmatch(r"galaxy-s|galaxy-a|galaxy-z|smartphones", slug, re.I):
+        return None
+    return slug.upper()
+
+
 def _product_id(html: str, url: str, products: list[dict]) -> str:
     """Stable, readable product id: the canonical product slug (uppercased).
     Samsung variant SKUs differ per colour/storage, so the slug is the only
@@ -629,9 +669,22 @@ def _price(html: str, soup: BeautifulSoup, products: list[dict], hidden: dict | 
                 currency = cur_val.upper()
 
     # Rendered "MRP: ₹ 77,999.00 (Incl. of all taxes)" text alongside the
-    # itemprop selling price is the list price on Samsung's redesigned buy page.
+    # itemprop selling price is the list price on Samsung's redesigned buy
+    # page. Searched over the whole page HTML, this has the same cross-
+    # configuration risk the scoped data-modelcode lookup above exists to
+    # avoid (a product listing several SKU tiles can repeat "MRP: ..." once
+    # per tile). Scope the search to a window around the itemprop="price"
+    # tag actually used for the selling price above, instead of the entire
+    # page, so a different tile's MRP can't be picked up here.
     if mrp is None:
-        m = re.search(r"MRP:?\s*₹\s*([\d,]+(?:\.\d+)?)", html)
+        price_tag_match = re.search(r'itemprop=["\']price["\']', html)
+        if price_tag_match:
+            lo = max(0, price_tag_match.start() - 1000)
+            hi = min(len(html), price_tag_match.end() + 1000)
+            window = html[lo:hi]
+        else:
+            window = html
+        m = re.search(r"MRP:?\s*₹\s*([\d,]+(?:\.\d+)?)", window)
         if m:
             mrp = _to_number(m.group(1))
 

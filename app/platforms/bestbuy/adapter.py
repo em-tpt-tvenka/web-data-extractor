@@ -16,6 +16,7 @@ _log = get_logger("bestbuy.adapter")
 
 class BestBuyAdapter(PlatformAdapter):
     name = "bestbuy"
+    supports_incremental = True
 
     def config_schema(self) -> PlatformConfigSchema:
         return config_schema()
@@ -24,9 +25,11 @@ class BestBuyAdapter(PlatformAdapter):
         return BestBuyOptions(**(raw or {}))
 
     async def scrape(
-        self, request: ScrapeJobRequest, options: BestBuyOptions, run_id: str
+        self, request: ScrapeJobRequest, options: BestBuyOptions, run_id: str, hooks=None
     ) -> ScrapeResult:
         engine = BestBuyEngine(self._engine_config(request))
+        engine.hooks = hooks
+        engine.emit_filter = lambda m: self._passes_filters(m, request)
         models = await engine.run()
         kept = [m for m in models if self._passes_filters(m, request)]
         _log.info("event=scrape_done extracted=%d kept_after_filters=%d pages=%d",
@@ -63,6 +66,7 @@ class BestBuyAdapter(PlatformAdapter):
             chrome_profile_dir=settings.profile_for("bestbuy"),
             nav_timeout_ms=settings.nav_timeout_ms,
             debug_dir=settings.debug_dir,
+            product_concurrency=settings.bestbuy_product_concurrency,
         )
 
     def _passes_filters(self, model: dict, request: ScrapeJobRequest) -> bool:

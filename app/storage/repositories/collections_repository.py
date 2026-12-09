@@ -15,6 +15,14 @@ from app.storage.database import get_db
 _log = get_logger("collections_repository")
 
 PRODUCTS, REVIEWS, RETAILERS = "products", "reviews", "retailers"
+YOUTUBE_VIDEOS, YOUTUBE_COMMENTS = "youtube_videos", "youtube_comments"
+SOCIAL_USERS = "social_users"
+
+# A product/retailer scraped repeatedly over a long operational lifetime
+# would otherwise grow this array forever; it's provenance/audit-trail only
+# (reporting reads the `reviews` collection's own `source_record_id`
+# instead), so capping it is safe.
+_SOURCE_RECORD_IDS_CAP = 1000
 
 _INDEXES = {
     PRODUCTS: [
@@ -37,6 +45,24 @@ _INDEXES = {
          {"name": "product_review_date"}),
         ([("tenant_id", ASCENDING)], {"name": "tenant"}),
     ],
+    YOUTUBE_VIDEOS: [
+        ([("platform", ASCENDING), ("video_id", ASCENDING)], {"unique": True, "name": "uq_youtube_video"}),
+        ([("linked_product_id", ASCENDING)], {"name": "linked_product"}),
+        ([("published_at", ASCENDING)], {"name": "published_at"}),
+        ([("tenant_id", ASCENDING)], {"name": "tenant"}),
+    ],
+    YOUTUBE_COMMENTS: [
+        ([("video_id", ASCENDING), ("comment_id", ASCENDING)], {"unique": True, "name": "uq_youtube_comment"}),
+        ([("linked_product_id", ASCENDING)], {"name": "linked_product"}),
+        ([("video_id", ASCENDING), ("published_at", ASCENDING)], {"name": "video_comment_date"}),
+        ([("tenant_id", ASCENDING)], {"name": "tenant"}),
+    ],
+    SOCIAL_USERS: [
+        ([("platform", ASCENDING), ("user_id", ASCENDING)], {"unique": True, "name": "uq_platform_social_user"}),
+        ([("username", ASCENDING)], {"name": "username"}),
+        ([("user_type", ASCENDING)], {"name": "user_type"}),
+        ([("tenant_id", ASCENDING)], {"name": "tenant"}),
+    ],
 }
 
 
@@ -48,13 +74,23 @@ def _upsert_op(doc: dict, now: str) -> UpdateOne:
     doc = dict(doc)
     _id = doc.pop("_id")
     record_ids = [r for r in (doc.pop("source_record_ids", None) or [doc.get("source_record_id")]) if r]
+    linked_pids = [p for p in (doc.pop("linked_product_ids", None) or []) if p]
     set_fields = {k: v for k, v in doc.items() if v is not None}
     set_fields["last_seen_at"] = now
     on_insert = {k: None for k, v in doc.items() if v is None}
     on_insert["first_seen_at"] = now
     update = {"$set": set_fields, "$setOnInsert": on_insert}
+    add_to_set: dict = {}
     if record_ids:
-        update["$addToSet"] = {"source_record_ids": {"$each": record_ids}}
+        # $push + $slice keeps only the most recent N instead of growing unbounded.
+        update["$push"] = {
+            "source_record_ids": {"$each": record_ids, "$slice": -_SOURCE_RECORD_IDS_CAP}
+        }
+        add_to_set["source_record_ids"] = {"$each": record_ids}
+    if linked_pids:
+        add_to_set["linked_product_ids"] = {"$each": linked_pids}
+    if add_to_set:
+        update["$addToSet"] = add_to_set
     return UpdateOne({"_id": _id}, update, upsert=True)
 
 
@@ -78,19 +114,30 @@ class CollectionsRepository:
         self._indexed_dbs.add(key)
 
     async def _bulk_upsert(self, collection: str, docs: list[dict]) -> dict:
+        """Returns counts with unambiguous, MongoDB-standard semantics
+        (STORE-8): ``upserted`` (new documents inserted), ``matched``
+        (existing documents the filter found, whether or not any field
+        actually changed), ``modified`` (of those matched, how many had a
+        field actually change). Previously this returned ``matched`` under
+        the key ``updated``, inconsistent with
+        ``record_repository.upsert_many``'s own count (which uses
+        ``modified``) -- the same job could show ``records_written: 0`` next
+        to a ``collections_saved`` count that looked nonzero for the exact
+        same batch, simply because the two meant different things."""
         if not docs:
-            return {"inserted": 0, "updated": 0, "errors": 0}
+            return {"upserted": 0, "matched": 0, "modified": 0, "errors": 0}
         now = _now()
         try:
             res = await self._db[collection].bulk_write([_upsert_op(d, now) for d in docs], ordered=False)
-            return {"inserted": res.upserted_count or 0, "updated": res.matched_count or 0, "errors": 0}
+            return {"upserted": res.upserted_count or 0, "matched": res.matched_count or 0,
+                    "modified": res.modified_count or 0, "errors": 0}
         except BulkWriteError as exc:
             details = exc.details or {}
             errors = details.get("writeErrors") or []
             _log.error("event=collection_bulk_partial collection=%s errors=%d first=%s",
                        collection, len(errors), (errors[0].get("errmsg") if errors else None))
-            return {"inserted": details.get("nUpserted", 0), "updated": details.get("nMatched", 0),
-                    "errors": len(errors)}
+            return {"upserted": details.get("nUpserted", 0), "matched": details.get("nMatched", 0),
+                    "modified": details.get("nModified", 0), "errors": len(errors)}
 
     async def save_product(self, products: dict | list[dict]) -> dict:
         return await self._bulk_upsert(PRODUCTS, products if isinstance(products, list) else [products])
@@ -101,8 +148,17 @@ class CollectionsRepository:
     async def save_reviews(self, reviews: list[dict]) -> dict:
         return await self._bulk_upsert(REVIEWS, reviews)
 
+    async def save_youtube_videos(self, videos: list[dict]) -> dict:
+        return await self._bulk_upsert(YOUTUBE_VIDEOS, videos)
+
+    async def save_youtube_comments(self, comments: list[dict]) -> dict:
+        return await self._bulk_upsert(YOUTUBE_COMMENTS, comments)
+
+    async def save_social_users(self, users: list[dict]) -> dict:
+        return await self._bulk_upsert(SOCIAL_USERS, users)
+
     async def save_scraped_data(self, records: list[SocialMentionRecord | dict]) -> dict:
-        """Split normalized records and upsert all three collections.
+        """Split normalized records and upsert all collections.
         Returns per-collection counts; raises only on connection-level errors."""
         await self.ensure_indexes()
         split = split_records(records)
@@ -111,9 +167,22 @@ class CollectionsRepository:
             RETAILERS: await self.save_retailer(split["retailers"]),
             REVIEWS: await self.save_reviews(split["reviews"]),
         }
-        _log.info("event=collections_saved products=%s retailers=%s reviews=%s",
-                  result[PRODUCTS], result[RETAILERS], result[REVIEWS])
+        if split["youtube_videos"] or split["youtube_comments"]:
+            result[YOUTUBE_VIDEOS] = await self.save_youtube_videos(split["youtube_videos"])
+            result[YOUTUBE_COMMENTS] = await self.save_youtube_comments(split["youtube_comments"])
+        if split["social_users"]:
+            result[SOCIAL_USERS] = await self.save_social_users(split["social_users"])
+        _log.info("event=collections_saved summary=%s", result)
         return result
 
 
-__all__ = ["CollectionsRepository", "PRODUCTS", "REVIEWS", "RETAILERS", "PyMongoError"]
+__all__ = [
+    "CollectionsRepository",
+    "PRODUCTS",
+    "REVIEWS",
+    "RETAILERS",
+    "YOUTUBE_VIDEOS",
+    "YOUTUBE_COMMENTS",
+    "SOCIAL_USERS",
+    "PyMongoError",
+]

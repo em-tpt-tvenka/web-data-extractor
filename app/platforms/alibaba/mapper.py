@@ -27,7 +27,7 @@ from app.platforms.common import (
     variant_id as make_variant_id,
     warranty_months,
 )
-from app.processing.language import detect_language
+from app.processing.language import detect_language, detect_languages
 from app.schemas.record import (
     AuthorBlock,
     AvailabilityBlock,
@@ -210,16 +210,18 @@ class _ProductContext:
     # ── entities ────────────────────────────────────────────────────────────
 
     def retailer(self) -> RetailerEntity:
-        """The platform is the retailer (as on Amazon / Flipkart); the supplier
-        that lists the offer is kept alongside it as the seller."""
+        """Alibaba is a B2B marketplace of independent supplier companies, each
+        selling its own offers -- the retailer record identifies that actual
+        supplier (by its own company id), not "Alibaba" as one shared entity
+        for every product from every supplier."""
         seller, supplier = self.seller, self.supplier
         supplier_reviews = (self.model.get("reviews") or {}).get("supplier_reviews") or {}
         reorder = next((seller[k] for k in ("supplierReorderRate", "reorderRate", "repeatPurchaseRate",
                                             "repeatBuyerRate", "buyerRepeatRate") if not is_blank(seller.get(k))),
                        None)
         return RetailerEntity(
-            retailer_id=RETAILER_ID,
-            retailer_name="Alibaba",
+            retailer_id=self.supplier_id or RETAILER_ID,
+            retailer_name=self.supplier_name or "Alibaba",
             marketplace=MARKETPLACE,
             marketplace_name=MARKETPLACE_NAME,
             seller_id=self.supplier_id,
@@ -512,7 +514,6 @@ class _ProductContext:
             "images": parsing.dedupe(media.get("images") or []),
             "videos": parsing.dedupe(media.get("videos") or []),
         }
-        entry["language"] = detect_language(text)
         entry["reviewer_id_hash"] = sha_hash(reviewer) if reviewer else None
         entry.update(self._review_variant_fields(entry["variant"]))
         return entry
@@ -572,6 +573,10 @@ class _ProductContext:
                     continue
                 seen_out.add(okey)
             deduped.append(entry)
+        # Batch-detect language over the final deduped set rather than once per
+        # review in _embedded() above (same pattern as Amazon/Samsung).
+        for entry, lang in zip(deduped, detect_languages([e.get("review_text") for e in deduped])):
+            entry["language"] = lang
         return deduped
 
     def review_summary(self, reviews: list[dict], pq: dict, sq: dict,

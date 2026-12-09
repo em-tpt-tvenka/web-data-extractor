@@ -10,12 +10,20 @@ from urllib.parse import quote_plus
 from playwright.async_api import Page, async_playwright
 
 from app.core.logging import get_logger
-from app.platforms import common
+from app.platforms import access_challenge, challenge_resolution, common
 from app.platforms.browser import proxy_settings, random_user_agent
 from app.platforms.browser_launch import with_chrome_fallback
 from app.platforms.samsung import parsing
 
 _log = get_logger("samsung.engine")
+
+
+class BlockedError(Exception):
+    """Raised when Samsung shows a CAPTCHA/interstitial that manual-only
+    resolution (challenge_resolution.resolve) could not clear. Never
+    produced by, or routed through, any automated solving -- it only ever
+    reports that a human needs to intervene (headed) or that the run cannot
+    proceed (headless)."""
 
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -25,14 +33,16 @@ _STEALTH = """
 Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
 window.chrome = { runtime: {} };
 """
-_BLOCK_RE = re.compile(
-    r"access denied|are you a human|unusual traffic|verify you are human"
-    r"|pardon our interruption|request unsuccessful|access to this page has been denied",
-    re.I,
-)
+# Access-challenge detection is centralized in app.platforms.access_challenge.
+
 # Samsung's own error page title ("error | Samsung India") when a /buy/ slug
 # does not resolve to a real product (HTTP 404).
 _ERROR_TITLE_RE = re.compile(r"^error\b", re.I)
+
+# Categories whose discovered URL is already the directly-visitable PDP;
+# appending /buy/ (which works for phones/laptops/tablets/watches) 404s for
+# these instead.
+_APPLIANCE_CATEGORIES = {"refrigerators", "washers-and-dryers", "tvs", "air-conditioners"}
 
 
 @dataclass
@@ -41,12 +51,16 @@ class EngineConfig:
     base_url: str = "https://www.samsung.com/in"
     category: str | None = None
     exclude_keywords: list[str] = field(default_factory=list)
+    # Accepted for parity with every other platform's request schema, but not
+    # read below: Samsung discovery is single-page-per-tier (aisearch is one
+    # SPA call; the listing and each sitemap are one fetch each), so there's
+    # no pagination parameter to drive with this. max_products bounds results.
     max_pages: int = 1
     max_products: int = 20
     fetch_reviews: bool = True
-    # Start of the requested date window (None = no window / collect all time).
-    # Lets review pagination stop early once a confirmed newest-first page is
-    # entirely older than this -- never used to skip anything within range.
+    # Start of the requested date window (None = collect all time). Lets
+    # review pagination stop early once a confirmed newest-first page is
+    # entirely older than this.
     review_window_start: date | None = None
     headless: bool = False
     browser_channel: str = "chrome"
@@ -55,18 +69,64 @@ class EngineConfig:
     bv_api_url: str | None = None
     bv_passkey: str | None = None
     debug_dir: str | None = None
-    # Bounded concurrency for independently visiting OTHER known sibling SKUs'
-    # own /buy/ pages (new tab per variant, same browser context) when a real
-    # URL for that SKU is known -- see ``SamsungEngine._build_variant_details``.
+    # Bounded concurrency for visiting other known sibling SKUs' own /buy/
+    # pages (new tab per variant, same browser context) when a real URL for
+    # that SKU is known - see SamsungEngine._build_variant_details.
     variant_detail_concurrency: int = 3
+    # Bounded concurrency for Bazaarvoice review pages once the total review
+    # count is known from page 0; unused when date-window early-stop applies
+    # (see _bazaarvoice), which must stay sequential (newest-first order).
+    bv_page_concurrency: int = 4
+    # Concurrent products (new tab per product, same browser context). Default
+    # sequential; not yet validated for block-rate impact at >1.
+    product_concurrency: int = 1
     search_retries: int = 3            # retries of a failed/timed-out aisearch navigation
     search_retry_backoff: float = 3.0  # seconds, doubled per retry
+    captcha_wait_seconds: int = 300    # headed-mode manual-solve wait ceiling
+    # Opt-in, off-by-default resource blocking (image/font/media), same as
+    # Amazon's. Should be safe since parsing._media() reads image URLs from
+    # raw HTML/JSON rather than rendered pixels, but not yet live-validated
+    # here - confirm the lazy reviews.json fetch still fires before enabling.
+    block_heavy_resources: bool = False
 
 
 class SamsungEngine:
     def __init__(self, cfg: EngineConfig) -> None:
         self.cfg = cfg
         self.pages_processed = 0
+        self.hooks = None  # optional incremental-storage/resume hooks, see app.storage.incremental
+        self.emit_filter = None  # adapter post-filter: products it would drop are not stored
+
+    async def _already_completed(self, product_id: str) -> bool:
+        """Resume: a product an earlier run finished (recently) is not
+        scraped again. Samsung's real product_id is only known after
+        scraping the page (unlike Amazon/Flipkart, whose discovery cards
+        already carry one), so this is checked against
+        parsing.likely_product_id's best-effort prediction from the URL
+        alone -- a wrong guess just means a done product doesn't get
+        skipped (no worse than no resume at all), never an incorrect skip."""
+        if self.hooks is None or product_id is None:
+            return False
+        try:
+            done = await self.hooks.product_completed("samsung", product_id)
+        except Exception as exc:
+            _log.warning("event=resume_check_failed product_id=%s error=%s", product_id, exc)
+            return False
+        if done:
+            _log.info("event=product_skipped_completed product_id=%s", product_id)
+        return bool(done)
+
+    async def _emit(self, model: dict) -> None:
+        """Hand a finished product to incremental storage; never fails the run."""
+        if self.hooks is None:
+            return
+        try:
+            if self.emit_filter is not None and not self.emit_filter(model):
+                return
+            await self.hooks.product_scraped("samsung", model)
+        except Exception as exc:
+            _log.warning("event=incremental_store_failed product_id=%s error=%s",
+                         model.get("product_id"), exc)
 
     async def run(self) -> list[dict]:
         cfg = self.cfg
@@ -106,29 +166,45 @@ class SamsungEngine:
                 _log.error("event=browser_launch_failed error=%s", exc)
                 raise
             await ctx.add_init_script(_STEALTH)
+            if cfg.block_heavy_resources:
+                async def _block_heavy(route):
+                    if route.request.resource_type in ("image", "font", "media"):
+                        await route.abort()
+                    else:
+                        await route.continue_()
+                await ctx.route("**/*", _block_heavy)
             _log.info("event=browser_launched mode=%s", mode)
 
             try:
                 urls = await self._discover(ctx, category)
                 _log.info("event=discovery_done urls=%d", len(urls))
-                for url in urls:
-                    if cfg.max_products > 0 and len(models) >= cfg.max_products:
-                        break
-                    page = await ctx.new_page()
-                    try:
-                        model = await self._scrape_product(ctx, page, url)
-                        if model and model.get("product_name"):
-                            models.append(model)
-                            _log.info("event=product_done id=%s reviews=%d",
-                                      model.get("product_id"), len(model.get("reviews", [])))
-                    except Exception as exc:
-                        _log.error("event=product_failed url=%s error=%s", url[:90], exc)
-                    finally:
+                target_urls = urls[:cfg.max_products] if cfg.max_products > 0 else urls
+                sem = asyncio.Semaphore(max(1, cfg.product_concurrency))
+
+                async def _scrape_one(url: str) -> dict | None:
+                    if await self._already_completed(parsing.likely_product_id(url)):
+                        return None
+                    async with sem:
+                        page = await ctx.new_page()
                         try:
-                            await page.close()
-                        except Exception:
-                            pass
-                    await asyncio.sleep(random.uniform(1.0, 2.0))
+                            model = await self._scrape_product(ctx, page, url)
+                            if model and model.get("product_name"):
+                                _log.info("event=product_done id=%s reviews=%d",
+                                          model.get("product_id"), len(model.get("reviews", [])))
+                                await self._emit(model)
+                                return model
+                        except Exception as exc:
+                            _log.error("event=product_failed url=%s error=%s", url[:90], exc)
+                        finally:
+                            try:
+                                await page.close()
+                            except Exception:
+                                pass
+                            await asyncio.sleep(random.uniform(1.0, 2.0))
+                        return None
+
+                results = await asyncio.gather(*(_scrape_one(u) for u in target_urls))
+                models.extend(m for m in results if m is not None)
             finally:
                 try:
                     await ctx.close()
@@ -152,9 +228,9 @@ class SamsungEngine:
         seen: set[str] = set()
 
         def add(url: str):
-            # Samsung's search/sitemap surface deep variant URLs that redirect to
-            # the series landing page; map every candidate to its canonical
-            # non-redirecting /buy/ PDP and de-duplicate on that.
+            # Search/sitemap surface deep variant URLs that redirect to the
+            # series landing page; map each to its canonical non-redirecting
+            # /buy/ PDP and de-duplicate on that.
             url = parsing.canonical_buy_url(url, base)
             low = url.lower()
             if url in seen:
@@ -170,31 +246,30 @@ class SamsungEngine:
             _log.info("event=search url=%s", search_url[:110])
             # A single transient nav failure (timeout, QUIC error, ...) must not
             # fall straight through to the much weaker sitemap-ranking fallback
-            # below: confirmed live that one timed-out aisearch request on a
-            # real "Samsung Galaxy A36 5G" job left the whole run with only a
-            # "Certified Re-newed" sitemap match to work with, instead of the
-            # real listing aisearch would have found. Mirrors the same
-            # retry-on-transient-failure fix already applied to Flipkart's
-            # search loader this session.
+            # below (same retry pattern as Flipkart's search loader).
             backoff = cfg.search_retry_backoff
             for attempt in range(cfg.search_retries):
                 try:
                     await page.goto(search_url, wait_until="domcontentloaded", timeout=cfg.nav_timeout_ms)
-                    await page.wait_for_timeout(2500)
+                    await self._settle(page, 2500)
                     await self._dismiss(page)
                     for _ in range(3):
                         await page.evaluate("window.scrollBy(0, 800)")
                         await page.wait_for_timeout(900)
                     html = await self._html(page)
                     self.pages_processed += 1
-                    # if not _BLOCK_RE.search(html):
-                    #     for u in parsing.search_result_urls(html, page.url, base):
+                    html = await self._check_blocked(page, html, "aisearch")
                     urls = parsing.search_result_urls(html, page.url, base)
                     for u in urls:
                         add(u)
                         if cfg.max_products > 0 and len(found) >= cfg.max_products:
                             break
                     break
+                except BlockedError:
+                    # A real block is not a transient nav failure - retrying
+                    # would just hit it again, so propagate it instead of
+                    # letting it look like a genuine empty result.
+                    raise
                 except Exception as exc:
                     _log.warning("event=search_failed attempt=%d/%d error=%s",
                                 attempt + 1, cfg.search_retries, exc)
@@ -210,10 +285,34 @@ class SamsungEngine:
                 pass
 
         if cfg.max_products <= 0 or len(found) < cfg.max_products:
+            # /aisearch/ is a client-rendered SPA shell that reliably finds
+            # nothing for categories it doesn't index well (e.g. appliances).
+            # The category's "all-<category>" landing page is server-rendered
+            # with real links already in the first response, so try it first.
+            listing_url = parsing.category_listing_url(category, base)
+            if listing_url:
+                try:
+                    resp = await ctx.request.get(listing_url, timeout=cfg.nav_timeout_ms)
+                    if not resp.ok:
+                        _log.warning("event=category_listing_bad_status url=%s status=%d",
+                                     listing_url, resp.status)
+                    else:
+                        listing_html = await resp.text()
+                        listing_urls = parsing.search_result_urls(listing_html, listing_url, base)
+                        _log.info("event=category_listing url=%s found=%d", listing_url, len(listing_urls))
+                        for u in listing_urls:
+                            add(u)
+                            if cfg.max_products > 0 and len(found) >= cfg.max_products:
+                                break
+                except Exception as exc:
+                    _log.warning("event=category_listing_failed url=%s error=%s", listing_url, exc)
+
+        if cfg.max_products <= 0 or len(found) < cfg.max_products:
             for sm in parsing.sitemaps_for_category(category, base):
                 try:
                     resp = await ctx.request.get(sm, timeout=cfg.nav_timeout_ms)
                     if not resp.ok:
+                        _log.warning("event=sitemap_bad_status url=%s status=%d", sm, resp.status)
                         continue
                     xml = await resp.text()
                     sitemap_urls = parsing.product_urls_from_sitemap(xml, base, category)
@@ -231,6 +330,31 @@ class SamsungEngine:
                 if cfg.max_products > 0 and len(found) >= cfg.max_products:
                     break
         return found
+
+    async def _check_blocked(self, page: Page, html: str, where: str) -> str:
+        """Detect a CAPTCHA/interstitial via the centralized classifier and,
+        if found, attempt manual-only resolution (headed: wait for a human
+        to clear it; headless: fail immediately -- never auto-solved).
+        Returns the (possibly re-fetched, post-clearance) HTML to use.
+        Raises BlockedError if resolution does not succeed, so a block can
+        never be silently reported as "0 results found"."""
+        detection = access_challenge.classify_text(html)
+        if not detection.blocked:
+            return html
+
+        async def _clear_check() -> bool:
+            return not access_challenge.classify_text(await self._html(page)).blocked
+
+        result = await challenge_resolution.resolve(
+            detection, attempt=1, max_retries=0, headless=self.cfg.headless,
+            wait_for_clear=_clear_check, max_wait_seconds=self.cfg.captcha_wait_seconds,
+            platform="samsung",
+        )
+        if result.resolved:
+            return await self._html(page)
+        if self.cfg.headless:
+            raise BlockedError(f"samsung blocked at {where} (headless, no manual solve possible): {detection.reason}")
+        raise BlockedError(f"samsung blocked at {where}, not cleared in time: {detection.reason}")
 
     def _looks_failed(self, model: dict | None, status: int | None) -> bool:
         """True when a /buy/ navigation did not land on a real product page:
@@ -255,21 +379,41 @@ class SamsungEngine:
 
         page.on("request", _on_req)
         try:
-            # The full deep slug + /buy/ resolves correctly for most lines
-            # (Samsung normalizes it server-side), but 404s for some (e.g.
-            # Galaxy A-series marketing colour slugs like "awesome-icyblue"
-            # its router does not recognize). Try it first, then fall back to
-            # progressively shorter candidates, validating each live rather
-            # than guessing which slug tokens are "real" model name vs filler.
-            candidates = [url] + parsing.buy_url_fallback_candidates(url, cfg.base_url)
+            # The deep slug + /buy/ resolves for most phone/laptop/tablet/
+            # watch lines, but 404s for some (e.g. Galaxy A-series marketing
+            # slugs) and for appliance categories, where the discovered URL is
+            # already the directly visitable PDP. Try the canonical /buy/ form
+            # first, then that URL with /buy/ dropped, then shorter guesses -
+            # validating each live rather than assuming the category's pattern.
+            if (cfg.category or "").lower() in _APPLIANCE_CATEGORIES:
+                candidates = ([parsing.overview_url(url), url]
+                             + parsing.buy_url_fallback_candidates(url, cfg.base_url))
+            else:
+                candidates = ([url, parsing.overview_url(url)]
+                             + parsing.buy_url_fallback_candidates(url, cfg.base_url))
             model = None
             for attempt, candidate in enumerate(candidates):
-                try:
-                    resp = await page.goto(candidate, wait_until="domcontentloaded", timeout=cfg.nav_timeout_ms)
-                except Exception as exc:
-                    _log.warning("event=buy_url_nav_failed url=%s error=%s", candidate[:100], exc)
+                # One bounded retry for a genuine transient failure (timeout,
+                # network blip) on THIS candidate, distinct from "this
+                # candidate doesn't resolve" (a clean response that then
+                # fails _looks_failed below) -- a one-off hiccup on an
+                # otherwise-correct URL must not burn it and fall through to
+                # a wrong candidate.
+                resp = None
+                nav_error: Exception | None = None
+                for nav_attempt in range(2):
+                    try:
+                        resp = await page.goto(candidate, wait_until="domcontentloaded", timeout=cfg.nav_timeout_ms)
+                        nav_error = None
+                        break
+                    except Exception as exc:
+                        nav_error = exc
+                        if nav_attempt == 0:
+                            await page.wait_for_timeout(1500)
+                if nav_error is not None:
+                    _log.warning("event=buy_url_nav_failed url=%s error=%s", candidate[:100], nav_error)
                     continue
-                await page.wait_for_timeout(2000)
+                await self._settle(page, 2000)
                 await self._dismiss(page)
                 await self._expand(page)
                 # Scroll further so the (lazy) reviews widget enters view and
@@ -277,8 +421,9 @@ class SamsungEngine:
                 for _ in range(10):
                     await page.evaluate("window.scrollBy(0, 1200)")
                     await page.wait_for_timeout(450)
-                await page.wait_for_timeout(1500)
+                await self._settle(page, 1500)
                 html = await self._html(page)
+                html = await self._check_blocked(page, html, f"product page (candidate {attempt})")
                 candidate_model = parsing.parse_product(html, page.url)
                 status = resp.status if resp else None
                 if not self._looks_failed(candidate_model, status):
@@ -308,19 +453,29 @@ class SamsungEngine:
             extra_spec_html: list[str] = []
             try:
                 ov_url = parsing.overview_url(resolved_url)
-                await page.goto(ov_url, wait_until="domcontentloaded", timeout=cfg.nav_timeout_ms)
-                await page.wait_for_timeout(1500)
-                await self._dismiss(page)
-                await self._expand(page)
-                for _ in range(6):
-                    await page.evaluate("window.scrollBy(0, 1200)")
-                    await page.wait_for_timeout(350)
-                ov_html = await self._html(page)
-                extra_spec_html.append(ov_html)
+                if ov_url == resolved_url:
+                    # The candidate that just resolved IS already the overview
+                    # page (true for every appliance category, since their
+                    # winning candidate is overview_url(url) itself -- see
+                    # the candidate ordering above) -- re-navigating to the
+                    # identical URL and re-fetching would be a no-op fetch.
+                    # The page/html already on hand from the successful
+                    # candidate above is the richer-spec source itself.
+                    ov_html = html
+                else:
+                    await page.goto(ov_url, wait_until="domcontentloaded", timeout=cfg.nav_timeout_ms)
+                    await self._settle(page, 1500)
+                    await self._dismiss(page)
+                    await self._expand(page)
+                    for _ in range(6):
+                        await page.evaluate("window.scrollBy(0, 1200)")
+                        await page.wait_for_timeout(350)
+                    ov_html = await self._html(page)
+                    extra_spec_html.append(ov_html)
                 specs_url = parsing.find_specs_page_url(ov_html, page.url)
                 if specs_url:
                     await page.goto(specs_url, wait_until="domcontentloaded", timeout=cfg.nav_timeout_ms)
-                    await page.wait_for_timeout(1500)
+                    await self._settle(page, 1500)
                     await self._expand(page)
                     extra_spec_html.append(await self._html(page))
             except Exception as exc:
@@ -402,46 +557,107 @@ class SamsungEngine:
         date_sorted = q.get("Sort", "").strip().lower() == "submissiontime:desc"
         out: list[dict] = []
         summary = None
-        offset, total, pages = 0, None, 0
+        total, pages = None, 0
         stop_reason = None
         # Each BV page holds up to 100 reviews; always collect everything
         # (hard safety ceiling of 60 pages = 6000 reviews).
         max_pages = 60
-        while pages < max_pages:
-            q["Offset"] = str(offset)
-            page_url = urlunsplit((sp.scheme, sp.netloc, sp.path, urlencode(q, safe=":,"), ""))
+
+        def _page_url(offset: int) -> str:
+            qq = dict(q)
+            qq["Offset"] = str(offset)
+            return urlunsplit((sp.scheme, sp.netloc, sp.path, urlencode(qq, safe=":,"), ""))
+
+        async def _fetch(offset: int) -> dict | None:
             try:
-                resp = await ctx.request.get(page_url, timeout=cfg.nav_timeout_ms)
+                resp = await ctx.request.get(_page_url(offset), timeout=cfg.nav_timeout_ms)
                 if not resp.ok:
                     _log.warning("event=bazaarvoice_http id=%s offset=%d status=%s", product_id, offset, resp.status)
-                    break
-                data = await resp.json()
+                    return None
+                return await resp.json()
             except Exception as exc:
                 _log.warning("event=bazaarvoice_failed id=%s offset=%d error=%s", product_id, offset, exc)
-                break
-            if summary is None:
-                summary = parsing.bazaarvoice_summary(data)
-            batch = parsing.parse_bazaarvoice(data, product_id)
-            out.extend(batch)
-            if isinstance(data, dict):
-                total = data.get("TotalResults")
-                got = len(data.get("Results") or [])
-            else:
-                got = 0
-            pages += 1
-            if got == 0 or (total is not None and len(out) >= total):
-                break
-            if date_sorted and cfg.review_window_start is not None and batch:
-                batch_dates = [date.fromisoformat(r["posted_date"]) for r in batch
-                              if r.get("posted_date")]
-                # Only trust the signal when every dated review in this page is
-                # parseable and all are before the window: with a confirmed
-                # newest-first sort, nothing on a later page can be newer, so
-                # anything further is guaranteed outside the requested window.
-                if batch_dates and all(d < cfg.review_window_start for d in batch_dates):
-                    stop_reason = "reached date window (newest-first)"
+                return None
+
+        # Page 0 always fetched first and alone: it is what tells us the
+        # real total, needed either way (to size the concurrent fetch below,
+        # or simply to know when sequential pagination is done).
+        data = await _fetch(0)
+        if data is None:
+            _log.info("event=bazaarvoice_done id=%s collected=0 total=None pages=0 stop=first_page_failed",
+                      product_id)
+            return out, summary
+        summary = parsing.bazaarvoice_summary(data)
+        batch = parsing.parse_bazaarvoice(data, product_id)
+        out.extend(batch)
+        total = data.get("TotalResults") if isinstance(data, dict) else None
+        got = len(data.get("Results") or []) if isinstance(data, dict) else 0
+        pages = 1
+        date_window_active = date_sorted and cfg.review_window_start is not None
+        if date_window_active and batch:
+            batch_dates = [date.fromisoformat(r["posted_date"]) for r in batch if r.get("posted_date")]
+            if batch_dates and all(d < cfg.review_window_start for d in batch_dates):
+                stop_reason = "reached date window (newest-first)"
+
+        if got == 0 or (total is not None and len(out) >= total) or stop_reason:
+            pass  # nothing more to fetch
+        elif date_window_active:
+            # Early-stop-by-date depends on reading pages in strictly
+            # newest-first order -- must stay sequential (unchanged from the
+            # original implementation, just continuing from page 1 onward).
+            offset = 100
+            while pages < max_pages:
+                data = await _fetch(offset)
+                if data is None:
                     break
-            offset += 100
+                batch = parsing.parse_bazaarvoice(data, product_id)
+                out.extend(batch)
+                if isinstance(data, dict):
+                    total = data.get("TotalResults")
+                    got = len(data.get("Results") or [])
+                else:
+                    got = 0
+                pages += 1
+                if got == 0 or (total is not None and len(out) >= total):
+                    break
+                if batch:
+                    batch_dates = [date.fromisoformat(r["posted_date"]) for r in batch if r.get("posted_date")]
+                    if batch_dates and all(d < cfg.review_window_start for d in batch_dates):
+                        stop_reason = "reached date window (newest-first)"
+                        break
+                offset += 100
+        else:
+            # No date-window early-stop in play: the remaining page count is
+            # now known (or safety-ceiling-bounded if the total was somehow
+            # unreadable), so fetch them concurrently instead of one at a
+            # time -- order no longer matters since nothing here depends on
+            # reading pages newest-first.
+            if total is not None:
+                remaining_needed = max(0, total - len(out))
+                remaining_pages = min(-(-remaining_needed // 100), max_pages - pages)
+            else:
+                remaining_pages = max_pages - pages
+            if remaining_pages > 0:
+                sem = asyncio.Semaphore(max(1, cfg.bv_page_concurrency))
+
+                async def _fetch_bounded(offset: int) -> dict | None:
+                    async with sem:
+                        return await _fetch(offset)
+
+                offsets = [100 * (i + 1) for i in range(remaining_pages)]
+                results = await asyncio.gather(*(_fetch_bounded(o) for o in offsets))
+                for data in results:
+                    if data is None:
+                        continue
+                    batch = parsing.parse_bazaarvoice(data, product_id)
+                    out.extend(batch)
+                    pages += 1
+                if total is not None and len(out) > total:
+                    # A concurrent fetch can overshoot the known total by one
+                    # page's worth if TotalResults shifted between page 0 and
+                    # these requests (new reviews posted mid-fetch) -- trim to
+                    # the reported total rather than report more than exists.
+                    out = out[:total]
         _log.info("event=bazaarvoice_done id=%s collected=%d total=%s pages=%d stop=%s",
                   product_id, len(out), total, pages, stop_reason or "natural_end")
         return out, summary
@@ -555,13 +771,13 @@ class SamsungEngine:
         base["product_url"] = url
         try:
             resp = await page.goto(url, wait_until="domcontentloaded", timeout=cfg.nav_timeout_ms)
-            await page.wait_for_timeout(1500)
+            await self._settle(page, 1500)
             await self._dismiss(page)
             await self._expand(page)
             for _ in range(8):
                 await page.evaluate("window.scrollBy(0, 1200)")
                 await page.wait_for_timeout(350)
-            await page.wait_for_timeout(800)
+            await self._settle(page, 800)
             html = await self._html(page)
             status = resp.status if resp else None
             parsed = parsing.parse_product(html, page.url)
@@ -631,3 +847,15 @@ class SamsungEngine:
             return await page.content()
         except Exception:
             return ""
+
+    async def _settle(self, page: Page, timeout_ms: int) -> None:
+        """SAM-perf3: condition-based replacement for a blind
+        wait_for_timeout(timeout_ms) after a navigation/scroll settles the
+        page (e.g. letting a lazily-triggered reviews.json fetch complete).
+        Exits as soon as network activity goes idle, capped at the same
+        timeout_ms the blind wait used -- so the worst case (no early exit)
+        is identical to before; it only ever waits the same or less."""
+        try:
+            await page.wait_for_load_state("networkidle", timeout=timeout_ms)
+        except Exception:
+            pass

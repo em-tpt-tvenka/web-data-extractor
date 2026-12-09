@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import math
 import random
@@ -14,14 +15,24 @@ from pathlib import Path
 from playwright.async_api import BrowserContext, Page, async_playwright
 
 from app.core.logging import get_logger
-from app.platforms import common
+from app.platforms import access_challenge, challenge_resolution, common, session_manager
 from app.platforms.amazon import parsing
 from app.platforms.browser import proxy_settings, random_user_agent
 from app.platforms.browser_launch import with_chrome_fallback
 from app.platforms.amazon.options import Marketplace
-from app.platforms.perf import RateLimiter, RunStats
+from app.platforms.perf import ProductStats, RateLimiter, RunStats
 
 _log = get_logger("amazon.engine")
+
+# Which product's ProductStats a request made from the current task (or one
+# of its sub-tasks, e.g. variant-detail workers) should be counted against. A
+# plain instance attribute can't do this once product_concurrency > 1, since
+# every concurrent product would increment the same shared counter.
+# asyncio.Task copies the current contextvars.Context at creation, so setting
+# this once in _scrape_product isolates it to that product's own task tree
+# without threading a parameter through every intermediate method.
+_product_stats: contextvars.ContextVar[ProductStats | None] = contextvars.ContextVar(
+    "_product_stats", default=None)
 
 _SORT_MAP = {
     "relevance": None,  # Amazon's default ("relevanceblender")
@@ -112,7 +123,8 @@ class AmazonEngineConfig:
     max_requests_per_minute: float = 20.0  # all requests combined; 0 = no overall cap
     cooldown_minutes: float = 60.0
 
-    detail_concurrency: int = 1
+    detail_concurrency: int = 1   # concurrent PRODUCTS
+    variant_concurrency: int = 1  # concurrent OTHER-VARIANT pages within one product's crawl
     max_retries: int = 3
     min_delay_seconds: float = 2.0
     max_delay_seconds: float = 4.5
@@ -123,6 +135,12 @@ class AmazonEngineConfig:
     nav_timeout_ms: int = 90_000
     captcha_wait_seconds: int = 300
     debug_dir: str | None = None
+    # Off by default: verified by code inspection that no extraction logic
+    # depends on images/fonts/media actually loading (see _launch), but not
+    # yet verified live (needs a signed-in session to confirm nothing looks
+    # or behaves differently, e.g. a lazy-load trigger that only fires once
+    # an image intersects the viewport AND finishes loading).
+    block_heavy_resources: bool = False
 
 
 def build_search_url(cfg: AmazonEngineConfig, page: int) -> str:
@@ -167,6 +185,7 @@ class AmazonEngine:
     def __init__(self, cfg: AmazonEngineConfig):
         self.cfg = cfg
         self.pages_processed = 0
+        self.session_status = session_manager.SessionStatus.UNKNOWN
         self.signed_in: bool | None = None
         self.failures: list[dict] = []
         self.skipped: dict[str, int] = {"sponsored": 0, "excluded_keyword": 0, "duplicate": 0}
@@ -185,7 +204,9 @@ class AmazonEngine:
         self._budget = RateLimiter(gap, gap * 1.3)
         self.stats = RunStats()
         self.throttle_events = 0  # Amazon 503 "rush hour" responses seen this run
-        self._last_status: dict[int, int | None] = {}  # id(page) -> HTTP status of its last load
+        # Keyed by asin (stable), not id(page) -- a memory address CPython can
+        # reuse for an unrelated later Page once the original is garbage-collected.
+        self._last_status: dict[str, int | None] = {}  # asin -> HTTP status of its last load
         # Review pages refused with Amazon's 404 page (soft block of this session).
         self.review_block_events = 0
         self.review_pages_blocked = False  # confirmed: later products probe once, no back-off
@@ -265,6 +286,17 @@ class AmazonEngine:
         await ctx.add_init_script(
             "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
         ctx.on("close", lambda *_: setattr(self, "_closed", True))
+        if cfg.block_heavy_resources:
+            # Extraction only ever reads DOM attributes or embedded JSON state,
+            # never a rendered pixel or computed style, so blocking image/font/
+            # media bytes should be safe -- verified by code inspection only,
+            # not yet by a live signed-in run, hence opt-in and off by default.
+            async def _block_heavy(route):
+                if route.request.resource_type in ("image", "font", "media"):
+                    await route.abort()
+                else:
+                    await route.continue_()
+            await ctx.route("**/*", _block_heavy)
         return ctx
 
     async def _throttle(self) -> None:
@@ -272,17 +304,25 @@ class AmazonEngine:
         within the overall requests-per-minute budget."""
         await self._nav.acquire()
         await self._budget.acquire()
+        # Attributed to the current product even when other products' requests
+        # interleave (see _product_stats).
+        ps = _product_stats.get()
+        if ps is not None:
+            ps.requests += 1
+
+    async def _detect_challenge(self, page: Page) -> access_challenge.DetectionResult:
+        try:
+            html = await page.content()
+        except Exception:
+            html = None
+        return access_challenge.classify_response(html, url=page.url)
 
     async def _is_blocked(self, page: Page) -> bool:
-        if "/errors/validateCaptcha" in page.url:
-            return True
-        try:
-            return parsing.looks_blocked(await page.content())
-        except Exception:
-            return False
+        return (await self._detect_challenge(page)).blocked
 
     async def _resolve_captcha(self, page: Page) -> None:
-        if not await self._is_blocked(page):
+        detection = await self._detect_challenge(page)
+        if not detection.blocked:
             return
         # Amazon's soft interstitial has an ordinary "Continue shopping" button.
         try:
@@ -293,19 +333,23 @@ class AmazonEngine:
                 await asyncio.sleep(2)
         except Exception:
             pass
-        if not await self._is_blocked(page):
+        detection = await self._detect_challenge(page)
+        if not detection.blocked:
+            return
+
+        async def _clear_check() -> bool:
+            return not await self._is_blocked(page)
+
+        result = await challenge_resolution.resolve(
+            detection, attempt=1, max_retries=0, headless=self.cfg.headless,
+            wait_for_clear=_clear_check, max_wait_seconds=self.cfg.captcha_wait_seconds,
+            platform="amazon",
+        )
+        if result.resolved:
+            _log.info("event=captcha_cleared")
             return
         if self.cfg.headless:
             raise BlockedError("CAPTCHA shown; run with a visible browser to solve it manually")
-        _log.warning("event=captcha_manual_required url=%s message=solve the CAPTCHA in the browser window",
-                     page.url[:90])
-        loop = asyncio.get_event_loop()
-        deadline = loop.time() + self.cfg.captcha_wait_seconds
-        while loop.time() < deadline:
-            await asyncio.sleep(2)
-            if not await self._is_blocked(page):
-                _log.info("event=captcha_cleared")
-                return
         raise BlockedError("CAPTCHA not solved in time")
 
     async def _scroll(self, page: Page, steps: int) -> None:
@@ -355,7 +399,9 @@ class AmazonEngine:
             try:
                 resp = await page.goto(url, wait_until="domcontentloaded", timeout=self.cfg.nav_timeout_ms)
                 status = resp.status if resp is not None else None
-                self._last_status[id(page)] = status
+                ps = _product_stats.get()
+                if ps is not None:
+                    self._last_status[ps.product_id] = status
                 if status in (429, 503) or parsing.looks_throttled(await page.content()):
                     throttled += 1
                     await self._back_off_throttled(url, throttled, status)
@@ -397,19 +443,24 @@ class AmazonEngine:
         consecutive refusals stop the run with a clear reason."""
         cfg = self.cfg
         self.throttle_events += 1
-        if n > cfg.throttle_retries:
+        self._nav.slow_down(1.5, cap=4.0)
+        self._click.slow_down(1.5, cap=4.0)
+        _log.warning("event=amazon_throttled status=%s attempt=%d/%d page_gap=%.1f-%.1fs url=%s",
+                     status, n, cfg.throttle_retries, self._nav.min_interval, self._nav.max_interval,
+                     url[:100])
+        detection = access_challenge.DetectionResult(
+            access_challenge.AccessStatus.RATE_LIMITED,
+            reason=f"HTTP {status}" if status else "throttling page",
+        )
+        result = await challenge_resolution.resolve(
+            detection, attempt=n, max_retries=cfg.throttle_retries,
+            backoff_base_seconds=cfg.throttle_backoff_seconds, platform="amazon",
+        )
+        if result.strategy is challenge_resolution.RecoveryStrategy.STOP_PERMANENT:
             msg = (f"Amazon kept returning its HTTP 503 'rush hour' throttling page ({n - 1} retries with "
                    f"back-off); this session/IP is rate-limited - wait before running again")
             self._record_rate_limit(msg)
             raise ThrottledError(msg)
-        base = cfg.throttle_backoff_seconds * 2 ** (n - 1)
-        wait = base + random.uniform(0, base / 3)
-        self._nav.slow_down(1.5, cap=4.0)
-        self._click.slow_down(1.5, cap=4.0)
-        _log.warning("event=amazon_throttled status=%s attempt=%d/%d wait=%.0fs page_gap=%.1f-%.1fs url=%s",
-                     status, n, cfg.throttle_retries, wait, self._nav.min_interval, self._nav.max_interval,
-                     url[:100])
-        await asyncio.sleep(wait)
 
     async def _open_home(self, page: Page) -> None:
         await self._goto(page, self.cfg.marketplace.base_url + "/")
@@ -422,11 +473,15 @@ class AmazonEngine:
                 pass
         try:
             label = await page.locator("#nav-link-accountList-nav-line-1").first.inner_text(timeout=3_000)
-            self.signed_in = "sign in" not in label.lower()
+            self.session_status = session_manager.status_from_nav_label(label)
         except Exception:
-            self.signed_in = None
-        _log.info("event=home_opened marketplace=%s signed_in=%s",
-                  self.cfg.marketplace.domain, self.signed_in)
+            self.session_status = session_manager.SessionStatus.UNKNOWN
+        self.signed_in = (
+            None if self.session_status is session_manager.SessionStatus.UNKNOWN
+            else self.session_status is session_manager.SessionStatus.AUTHENTICATED
+        )
+        _log.info("event=home_opened marketplace=%s session_status=%s signed_in=%s",
+                  self.cfg.marketplace.domain, self.session_status.value, self.signed_in)
 
     def _save_debug(self, name: str, html: str) -> None:
         if not self.cfg.debug_dir:
@@ -465,6 +520,9 @@ class AmazonEngine:
             for attempt in range(1, cfg.max_retries + 1):
                 await self._click.acquire()  # shared request budget across workers
                 await self._budget.acquire()  # overall requests-per-minute cap
+                ps = _product_stats.get()  # see _throttle
+                if ps is not None:
+                    ps.requests += 1
                 try:
                     await btn.scroll_into_view_if_needed(timeout=5_000)
                     async with page.expect_response(lambda r: "/ajax/reviews/get" in r.url,
@@ -519,7 +577,7 @@ class AmazonEngine:
                                     wait_for="[data-hook='review'], [data-hook='cr-filter-info-review-rating-count'], "
                                              "#ap_email, #cm_cr-review_list",
                                     scroll_steps=1)
-            if not parsing.looks_not_found(html, page.url, self._last_status.get(id(page))):
+            if not parsing.looks_not_found(html, page.url, self._last_status.get(asin)):
                 self.review_pages_blocked = False  # Amazon serves review pages (again)
                 break
             # Valid review URL answered with "not a functioning page": Amazon
@@ -529,7 +587,7 @@ class AmazonEngine:
             self.review_block_events += 1
             if self.review_pages_blocked or refused > self.cfg.throttle_retries:
                 msg = (f"Amazon answered review pages with 'Page Not Found' (HTTP "
-                       f"{self._last_status.get(id(page))}) {refused} time(s); review pages are refused to this "
+                       f"{self._last_status.get(asin)}) {refused} time(s); review pages are refused to this "
                        "session (rate-limited) - wait before running again")
                 if not self.review_pages_blocked:
                     self._record_rate_limit(msg)
@@ -540,13 +598,13 @@ class AmazonEngine:
             self._nav.slow_down(1.5, cap=4.0)
             self._click.slow_down(1.5, cap=4.0)
             _log.warning("event=review_page_refused asin=%s listing=%s status=%s attempt=%d/%d wait=%.0fs",
-                         asin, label, self._last_status.get(id(page)), refused, self.cfg.throttle_retries, wait)
+                         asin, label, self._last_status.get(asin), refused, self.cfg.throttle_retries, wait)
             await asyncio.sleep(wait)
         if parsing.is_signin_page(html, page.url):
             out.update(login_required=True, stop_reason="sign-in required")
             return out
         try:
-            first = parsing.parse_review_page(html)
+            first = await asyncio.to_thread(parsing.parse_review_page, html)
             known = have() if have else None
             if first["total_reviews"] is not None and known is not None and first["total_reviews"] <= known:
                 out["batches"], out["stop_reason"] = 1, "already collected"
@@ -826,16 +884,17 @@ class AmazonEngine:
         own page is already fully scraped by the caller) to get that variant's
         own price/specs/images/availability - reusing the exact same
         parse_product_page extraction as the parent product, just applied to a
-        different page. Bounded by the same detail_concurrency used for
-        products; a new tab per variant in the same browser context, never a
-        new browser. One variant's failure never fails the product or the
+        different page. Bounded by variant_concurrency (independent from the
+        product-level detail_concurrency, so the two don't silently multiply);
+        a new tab per variant in the same browser context, never a new
+        browser. One variant's failure never fails the product or the
         others. Reviews are deliberately NOT re-scraped per variant - they are
         already collected once at the parent listing and matched to a variant
         via each review's own "bought" text (see mapper.py)."""
         others = [c for c in combinations if c.get("platform_variant_id") != parent_asin]
         if not others:
             return []
-        sem = asyncio.Semaphore(max(1, self.cfg.detail_concurrency))
+        sem = asyncio.Semaphore(max(1, self.cfg.variant_concurrency))
 
         async def _one(combo: dict) -> dict:
             asin = combo["platform_variant_id"]
@@ -894,7 +953,10 @@ class AmazonEngine:
         url = f"{self.cfg.marketplace.base_url}/dp/{asin}"
         page = None
         ps = self.stats.product(asin)
-        requests_before = self.requests_sent
+        # Every _goto/_click.acquire in this product's own task tree (including
+        # variant-detail sub-tasks spawned below) increments ps.requests
+        # directly -- see _product_stats.
+        token = _product_stats.set(ps)
         try:
             page = await ctx.new_page()
             html = await self._goto(page, url, wait_for="#productTitle", scroll_steps=random.randint(7, 10))
@@ -924,7 +986,11 @@ class AmazonEngine:
             }
             data["review_summary"], data["reviews"] = await self._scrape_reviews(page, data)
             try:
-                combos = parsing.extract_variant_combinations(html, self.cfg.marketplace.base_url)
+                # parse_product_page already decoded this from the same html
+                # above; only re-decode if it's somehow missing.
+                combos = data.pop("variant_combinations", None)
+                if combos is None:
+                    combos = parsing.extract_variant_combinations(html, self.cfg.marketplace.base_url)
                 variant_details = await self._scrape_variant_details(
                     ctx, asin, combos, self.cfg.marketplace.base_url, self.cfg.marketplace.currency)
                 # The parent ASIN's own combination (if the twister includes
@@ -966,7 +1032,6 @@ class AmazonEngine:
             ps.listings_processed = s.get("listings_scraped") or 0
             ps.reviews_extracted = len(data["reviews"])
             ps.failed_pages = len(s.get("failed_listings") or [])
-            ps.requests = self.requests_sent - requests_before  # approximate when products overlap
             ps.finish("done")
             data["scrape_stats"] = ps.as_dict()
 
@@ -988,6 +1053,7 @@ class AmazonEngine:
             self.failures.append({"asin": asin, "error": str(exc)[:300]})
             return None
         finally:
+            _product_stats.reset(token)
             if page is not None:
                 try:
                     await page.close()

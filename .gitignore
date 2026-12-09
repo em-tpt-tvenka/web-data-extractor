@@ -18,6 +18,9 @@ local_data/reports/*
 local_data/chrome_scraper_profile/
 local_data/chrome_amazon_profile/
 local_data/profiles/
+# local-only storage mode: job status files and tenant/project ids
+local_data/jobs/
+local_data/provisioning.json
 !local_data/**/.gitkeep
 
 # Local run-id scratch files (runtime job tracking)

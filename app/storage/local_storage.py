@@ -14,6 +14,9 @@ from pydantic import BaseModel
 
 from app.core.config import settings
 from app.core.logging import get_logger
+from app.processing.collection_splitter import split_records
+from app.schemas.record import SocialMentionRecord
+from app.schemas.record import SOCIAL_ONLY_FIELDS, SocialMentionRecord, is_social_platform
 from app.schemas.record import STANDARD_SOCIAL_RECORD, SocialMentionRecord
 
 _log = get_logger("local_storage")
@@ -58,6 +61,10 @@ def _schema_columns(model_cls: type[BaseModel], prefix: str = "") -> list[str]:
 # schema column follows in schema order, so no data is dropped.
 _PRIORITY_COLUMNS: list[str] = [
     "record_type",
+    # Duplicate-marked records are still exported, never silently dropped --
+    # the content-hash dedup match has a real false-positive risk for short
+    # reviews, so this column lets a reviewer filter on it themselves.
+    "deduplication.duplicate_status",
     "source.source_type",
     "content.title",
     "entities.brands",
@@ -68,7 +75,14 @@ _PRIORITY_COLUMNS: list[str] = [
     "commercial.price.discount_percentage",
     "metrics.rating.value",
     "metrics.review_count",
+    "metrics.engagement.views",
+    "metrics.engagement.likes",
+    "metrics.engagement.comments",
     "commercial.availability.status",
+    "entities.user.display_name",
+    "entities.user.username",
+    "entities.user.profile_url",
+    "entities.user.follower_count",
     "author.display_name",
     "content.text",
     "source.source_url",
@@ -83,6 +97,32 @@ def _ordered_columns(schema_columns: list[str]) -> list[str]:
 
 # Computed once: the canonical Excel column order for every exported record.
 _RECORD_COLUMNS: list[str] = _ordered_columns(_schema_columns(SocialMentionRecord))
+
+# Platforms whose records carry useful extra (non-schema) fields - sentiment,
+# content types, influencer tier... - that get their own spreadsheet columns.
+_EXTRA_FIELD_PLATFORMS = {"instagram"}
+
+
+def _extra_columns(dicts: list[dict]) -> list[str]:
+    """Dotted paths present in the data but not in the schema columns
+    (nested dicts only; lists stay one JSON cell)."""
+    known = set(_RECORD_COLUMNS)
+    found: dict[str, None] = {}
+
+    def walk(node: dict, prefix: str) -> None:
+        for k, v in node.items():
+            path = f"{prefix}.{k}" if prefix else k
+            if path in known:
+                continue
+            if isinstance(v, dict) and v:
+                walk(v, path)
+            elif not any(path.startswith(c + ".") for c in known):
+                found.setdefault(path, None)
+
+    for d in dicts:
+        walk(d, "")
+    return list(found)
+
 
 def _template_columns(template: dict, prefix: str = "") -> list[str]:
     """Dotted leaf paths of a standard-record template; nested lists of
@@ -144,10 +184,21 @@ class LocalStorage:
         self,
         platform: str,
         run_id: str,
-        records: list[SocialMentionRecord],
+        records: list[SocialMentionRecord | dict],
         label: str | None = None,
+        *,
+        json_file: bool | None = None,
+        excel: bool | None = None,
+        csv_file: bool | None = None,
         output_options: dict[str, Any] | None = None,
     ) -> dict[str, str]:
+        """Write the job's records to local files. Each format can be chosen per
+        job; None falls back to settings (export_json / export_excel; CSV off).
+
+        ``records`` may be SocialMentionRecord objects or already-dumped
+        dicts (STORE-7: the orchestrator dumps .to_mongo() once and passes
+        the same dicts here, to record_repository, and to
+        collections_repository instead of each re-dumping the same record)."""
         paths: dict[str, str] = {}
         requested_formats = set((output_options or {}).get("formats") or [])
         use_requested_formats = bool(output_options and requested_formats)
@@ -160,6 +211,10 @@ class LocalStorage:
             # (CSV additionally when the request asks for it).
             export_json, export_excel = True, True
         if not (export_json or export_excel or export_csv):
+        want_json = settings.export_json if json_file is None else json_file
+        want_excel = settings.export_excel if excel is None else excel
+        want_csv = bool(csv_file)
+        if not (want_json or want_excel or want_csv):
             return paths
 
         target = self.platform_dir(platform)
@@ -181,20 +236,31 @@ class LocalStorage:
                 (data.get("provenance") or {}).pop("ingestion_timestamp", None)
                 (data.get("lifecycle") or {}).pop("first_seen_at", None)
                 (data.get("lifecycle") or {}).pop("last_seen_at", None)
+        dicts = [r.to_mongo() if isinstance(r, SocialMentionRecord) else r for r in records]
+        if is_social_platform(platform):
+            columns = _RECORD_COLUMNS + (_extra_columns(dicts) if platform in _EXTRA_FIELD_PLATFORMS else [])
+        else:  # e-commerce: no empty social-only columns (engagement, followers, hashtags...)
+            social = tuple(f"{b}.{f}" for b, f in SOCIAL_ONLY_FIELDS)
+            columns = [c for c in _RECORD_COLUMNS if not c.startswith(social)]
 
-        if export_json:
+        if want_json:
             # A single JSON file per job: the full normalized records (the
             # "full-record array" reference format) with embedded reviews.
-            # The DB still writes products/retailers/reviews to their own tables
-            # via the splitter; this on-disk export keeps the complete records.
+            # The DB still writes products/retailers/reviews/social_users to
+            # their own tables via the splitter; when social-platform users are
+            # present we also export a dedicated *_users.json file.
             try:
                 paths["json"] = self._write_json(target / f"{stem}.json", dicts)
+                social_users = split_records(dicts).get("social_users") or []
+                if social_users:
+                    paths["users_json"] = self._write_json(target / f"{stem}_users.json", social_users)
             except Exception as exc:
                 _log.error("event=export_json_failed platform=%s run_id=%s error=%s",
                            platform, run_id, exc)
                 if output_options is not None:
                     raise
 
+        if want_excel:
         if export_excel:
             try:
                 paths["excel"] = self._write_excel(
@@ -203,6 +269,7 @@ class LocalStorage:
                     columns=_STANDARD_SOCIAL_COLUMNS if is_twitter else None,
                     review_sheet=is_twitter,
                 )
+                paths["excel"] = self._write_excel(target / f"{stem}.xlsx", dicts, columns)
             except Exception as exc:
                 _log.error("event=export_excel_failed platform=%s run_id=%s error=%s",
                            platform, run_id, exc)
@@ -222,6 +289,13 @@ class LocalStorage:
                 if output_options is not None:
                     raise
 
+        if want_csv:
+            try:
+                paths["csv"] = self._write_csv(target / f"{stem}.csv", dicts, columns)
+            except Exception as exc:
+                _log.error("event=export_csv_failed platform=%s run_id=%s error=%s",
+                           platform, run_id, exc)
+
         if paths:
             _log.info("event=export_done platform=%s run_id=%s records=%d files=%s",
                       platform, run_id, len(records), list(paths))
@@ -240,6 +314,24 @@ class LocalStorage:
         columns: list[str] | None = None,
         review_sheet: bool = False,
     ) -> str:
+        columns = columns or _RECORD_COLUMNS
+    def _write_csv(path: Path, dicts: list[dict], columns: list[str] | None = None) -> str:
+        """Same columns as the Excel sheet. utf-8-sig so Excel shows emoji /
+        non-Latin text correctly; nested values are JSON strings."""
+        columns = columns or _RECORD_COLUMNS
+        with path.open("w", encoding="utf-8-sig", newline="") as fh:
+            writer = csv.writer(fh)
+            writer.writerow(["product_name", *columns])
+            for data in dicts:
+                row = [_product_name(data), *(_get_by_path(data, col) for col in columns)]
+                writer.writerow(["" if v is None else
+                                 (v if isinstance(v, (str, int, float, bool))
+                                  else json.dumps(v, ensure_ascii=False, default=str))
+                                 for v in row])
+        return str(path)
+
+    @staticmethod
+    def _write_excel(path: Path, dicts: list[dict], columns: list[str] | None = None) -> str:
         columns = columns or _RECORD_COLUMNS
         wb = Workbook(write_only=True)
         ws = wb.create_sheet(title="records")

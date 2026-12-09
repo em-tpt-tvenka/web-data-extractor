@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import sys
+import threading
 from datetime import datetime, timezone
 
 from pydantic import ValidationError
@@ -26,6 +28,20 @@ from app.storage.repositories.job_repository import JobRepository
 _log = get_logger("job_manager")
 
 _INLINE_TASKS: set[asyncio.Task] = set()
+
+# Cooperative cancellation. A job already running isn't killed outright (its
+# browser/DB-write state could be left inconsistent) -- its job_id is recorded
+# here, and the orchestrator's own retry loop / safe processing boundaries
+# observe it at the next checkpoint and stop there instead.
+_CANCEL_REQUESTED: set[str] = set()
+
+
+def cancel_requested(job_id: str) -> bool:
+    return job_id in _CANCEL_REQUESTED
+
+
+def clear_cancel_requested(job_id: str) -> None:
+    _CANCEL_REQUESTED.discard(job_id)
 
 class JobManager:
     def __init__(self) -> None:
@@ -86,6 +102,31 @@ class JobManager:
             error=doc.get("error"),
         )
 
+    async def cancel_job(self, job_id: str) -> JobStatusResponse:
+        """Request cancellation; idempotent and never rewrites a job that's
+        already finished. A job that hasn't started yet (pending/queued) is
+        marked cancelled immediately -- nothing to interrupt. A running job
+        is flagged for the orchestrator to observe cooperatively; its status
+        only becomes `cancelled` once it actually stops at a safe boundary,
+        so `get_job` may still briefly report `running` right after this
+        call returns."""
+        doc = await self.jobs.get(job_id)
+        if doc is None:
+            raise JobNotFoundError(f"job '{job_id}' not found")
+        status = JobStatus(doc["status"])
+        if status in (JobStatus.completed, JobStatus.failed, JobStatus.cancelled):
+            return await self.get_job(job_id)
+        if status in (JobStatus.pending, JobStatus.queued):
+            await self.jobs.mark_status(
+                job_id, JobStatus.cancelled, finished_at=datetime.now(timezone.utc),
+                error="cancelled before it started running",
+            )
+            _log.info("event=job_cancelled_before_start job_id=%s", job_id)
+        else:
+            _CANCEL_REQUESTED.add(job_id)
+            _log.info("event=job_cancel_requested job_id=%s", job_id)
+        return await self.get_job(job_id)
+
     @staticmethod
     def _dispatch(job_id: str) -> None:
         if settings.job_executor == "inline":
@@ -97,9 +138,26 @@ class JobManager:
 
     @staticmethod
     def _dispatch_inline(job_id: str) -> None:
-        task = asyncio.create_task(JobManager._run_inline(job_id))
+        if sys.platform == "win32":
+            # uvicorn --reload (and some hosts) run a SelectorEventLoop on Windows,
+            # which cannot start subprocesses, so Playwright fails to launch Chrome
+            # (NotImplementedError, empty message). Run the job on its own
+            # Proactor loop in a worker thread; this also keeps the API responsive.
+            threading.Thread(target=JobManager._run_in_proactor_thread, args=(job_id,),
+                             name=f"job-{job_id}", daemon=True).start()
+            return
+        task = asyncio.create_task(JobManager._run_inline(job_id), name=job_id)
         _INLINE_TASKS.add(task)
         task.add_done_callback(_INLINE_TASKS.discard)
+
+    @staticmethod
+    def _run_in_proactor_thread(job_id: str) -> None:
+        loop = asyncio.ProactorEventLoop()  # type: ignore[attr-defined]  # Windows only
+        try:
+            asyncio.set_event_loop(loop)
+            loop.run_until_complete(JobManager._run_inline(job_id))
+        finally:
+            loop.close()
 
     @staticmethod
     async def _run_inline(job_id: str) -> None:
@@ -109,3 +167,9 @@ class JobManager:
             await Orchestrator().run_job(job_id)
         except Exception:
             _log.exception("event=inline_job_crashed job_id=%s", job_id)
+
+
+# One shared instance instead of each router module constructing its own --
+# JobManager is stateless beyond a JobRepository property that just delegates
+# to the shared database connection.
+job_manager = JobManager()

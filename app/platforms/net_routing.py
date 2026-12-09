@@ -177,6 +177,21 @@ async def open_routed_context(
                 if is_us and settings.us_ip_validation_enabled:
                     ok, ip, country = await validate_context_country(
                         ctx, settings.us_expected_country, settings.us_route_timeout * 1000)
+                    # A failed check doesn't necessarily mean the route itself is
+                    # bad (a slow/flaky ipinfo.io response looks identical to a
+                    # real mismatch) -- retry the check itself, on the same
+                    # context, a bounded number of times before abandoning the
+                    # route. Any route this doesn't clear is still abandoned
+                    # exactly as before (safeguard unchanged).
+                    ip_retries = max(0, int(settings.us_ip_validation_max_retries))
+                    ip_attempt = 0
+                    while not ok and ip_attempt < ip_retries:
+                        ip_attempt += 1
+                        _log.info("[%s] %s retrying IP validation (%d/%d) (ip=%s country=%s)",
+                                  platform_tag, route.value, ip_attempt, ip_retries, ip, country)
+                        await asyncio.sleep(min(5.0, (2 ** (ip_attempt - 1)) + random.uniform(0, 0.5)))
+                        ok, ip, country = await validate_context_country(
+                            ctx, settings.us_expected_country, settings.us_route_timeout * 1000)
                     if not ok:
                         _log.warning(
                             "[%s] %s IP validation failed (ip=%s country=%s expected=%s)",

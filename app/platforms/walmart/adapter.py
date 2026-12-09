@@ -17,6 +17,7 @@ _log = get_logger("walmart.adapter")
 
 class WalmartAdapter(PlatformAdapter):
     name = "walmart"
+    supports_incremental = True
 
     def config_schema(self) -> PlatformConfigSchema:
         return config_schema()
@@ -25,9 +26,11 @@ class WalmartAdapter(PlatformAdapter):
         return WalmartOptions(**(raw or {}))
 
     async def scrape(
-        self, request: ScrapeJobRequest, options: WalmartOptions, run_id: str
+        self, request: ScrapeJobRequest, options: WalmartOptions, run_id: str, hooks=None
     ) -> ScrapeResult:
         engine = WalmartEngine(self._engine_config(request, options))
+        engine.hooks = hooks
+        engine.emit_filter = lambda m: self._passes_filters(m, request)
         models = await engine.run()
         kept = [m for m in models if self._passes_filters(m, request)]
         _log.info("event=scrape_done extracted=%d kept_after_filters=%d pages=%d",
@@ -67,6 +70,7 @@ class WalmartAdapter(PlatformAdapter):
             chrome_profile_dir=settings.profile_for("walmart"),
             nav_timeout_ms=settings.nav_timeout_ms,
             debug_dir=settings.debug_dir,
+            product_concurrency=settings.walmart_product_concurrency,
         )
 
     def _passes_filters(self, model: dict, request: ScrapeJobRequest) -> bool:

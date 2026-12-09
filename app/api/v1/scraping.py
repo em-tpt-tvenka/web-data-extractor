@@ -2,9 +2,10 @@ from typing import Annotated
 
 from fastapi import APIRouter, Body, status
 
-from app.orchestrator.job_manager import JobManager
+from app.orchestrator.job_manager import job_manager as _manager
 from app.schemas.scraping import (
     _AMAZON_REQUEST_EXAMPLE,
+    _INSTAGRAM_REQUEST_EXAMPLE,
     _REQUEST_EXAMPLE,
     _TWITTER_REQUEST_EXAMPLE,
     JobCreatedResponse,
@@ -12,7 +13,6 @@ from app.schemas.scraping import (
 )
 
 router = APIRouter(prefix="/scraping", tags=["scraping"])
-_manager = JobManager()
 
 _EXAMPLES = {
     "alibaba": {
@@ -22,6 +22,36 @@ _EXAMPLES = {
     "amazon": {
         "summary": "Amazon product + review scrape",
         "value": _AMAZON_REQUEST_EXAMPLE,
+    },
+    "instagram": {
+        "summary": "Instagram electronics posts + comments (social media)",
+        "value": _INSTAGRAM_REQUEST_EXAMPLE,
+    },
+    "youtube": {
+        "summary": "YouTube videos + comments + likes scrape",
+        "value": {
+            "platform": "youtube",
+            "search": {
+                "product": "Galaxy S26 Ultra",
+                "brand": "Samsung",
+                "keywords": ["review"],
+                "marketplace": "youtube.com",
+                "language": "en",
+            },
+            "scraping_options": {
+                "max_products": 10,
+                "max_pages": 1,
+                "date_range": {"type": "last_1_year"},
+            },
+            "platform_options": {
+                "youtube": {
+                    "max_videos": 10,
+                    "max_comments_per_video": 100,
+                    "order": "relevance",
+                    "include_replies": True,
+                }
+            },
+        },
     },
     "twitter": {
         "summary": "Twitter/X electronics social media scrape",

@@ -16,6 +16,8 @@ PLATFORM_CODES: dict[str, str] = {
     "ebay": "eby",
     "flipkart": "flp",
     "samsung": "sms",
+    "instagram": "ig",
+    "youtube": "ytb",
     "twitter": "tw",
 }
 

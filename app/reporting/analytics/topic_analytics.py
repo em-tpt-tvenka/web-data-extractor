@@ -9,7 +9,6 @@ from app.reporting.utils.report_helpers import safe_pct
 
 
 def topic_summary(reviews: list[dict]) -> tuple[list[TopicMetric], dict]:
-    # theme -> {category, reviews:set-of-indices via list, sentiment counts}
     themes: dict[str, dict] = defaultdict(
         lambda: {"category": "", "pos": 0, "neg": 0, "neu": 0, "mixed": 0, "count": 0}
     )

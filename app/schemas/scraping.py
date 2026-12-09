@@ -14,6 +14,8 @@ class Platform(str, Enum):
     samsung = "samsung"
     bestbuy = "bestbuy"
     walmart = "walmart"
+    youtube = "youtube"
+    instagram = "instagram"
     twitter = "twitter"
 
 class SortBy(str, Enum):
@@ -75,6 +77,13 @@ class ScrapingOptions(BaseModel):
     max_pages: int = Field(default=1, ge=0, le=50)
     sort_by: SortBy = SortBy.relevance
     date_range: DateRange = Field(default_factory=DateRange)
+    include_youtube: bool | None = Field(
+        default=None,
+        description=(
+            "Whether to fetch related YouTube videos, likes, and comments after scraping "
+            "products from an e-commerce platform. Defaults to settings.youtube_enrichment_enabled."
+        ),
+    )
     include_reviews: bool | None = None
     include_comments: bool | None = None
     include_author_profiles: bool | None = None
@@ -103,6 +112,17 @@ class TrackingOptions(BaseModel):
     track_specification_changes: bool = True
 
 DEFAULT_TRACKING = TrackingOptions()
+
+class StorageOptions(BaseModel):
+    """Where one job's results go. null = the service default
+    (settings.use_mongodb / export_json; csv off). Excel follows export_excel."""
+
+    model_config = {"extra": "forbid", "populate_by_name": True}
+
+    mongodb: bool | None = None
+    csv: bool | None = None
+    # "json" in requests; renamed in Python because BaseModel.json() exists.
+    json_file: bool | None = Field(default=None, alias="json")
 
 _REQUEST_EXAMPLE = {
     "platform": "alibaba",
@@ -164,6 +184,44 @@ _AMAZON_REQUEST_EXAMPLE = {
             "fulfilled_by_amazon_only": False,
             "review_sort": "recent",
             "verified_reviews_only": False,
+        }
+    },
+}
+
+
+
+_INSTAGRAM_REQUEST_EXAMPLE = {
+    "platform": "instagram",
+    "search": {
+        "product": "iPhone 16",
+        "brand": "Apple",
+        "keywords": ["smartphone", "unboxing"],
+        "marketplace": "instagram.com",
+        "language": "en",
+    },
+    "filters": {"exclude_keywords": ["giveaway", "case", "cover"]},
+    "scraping_options": {
+        "max_products": 10,
+        "max_pages": 2,
+        "sort_by": "relevance",
+        "date_range": {"type": "last_1_year", "start_date": None, "end_date": None},
+    },
+    "platform_options": {
+        "instagram": {
+            "hashtags": ["iphone16"],
+            "profiles": [],
+            "category": "smartphones",
+            "include_product_urls": True,
+            "include_images": True,
+            "include_videos": True,
+            "include_engagement": True,
+            "include_comments": True,
+            "max_comments_per_post": 50,
+            "include_product_specs": True,
+            "perform_sentiment_analysis": True,
+            "detect_influencer": True,
+            "influencer_min_followers": 10000,
+            "remove_duplicates": True,
         }
     },
 }
@@ -261,6 +319,11 @@ class ScrapeJobRequest(BaseModel):
         ),
     )
 
+    storage: StorageOptions | None = Field(
+        default=None,
+        description="Optional per-job storage choice: {mongodb, csv, json}; omitted = service defaults.",
+    )
+
     @model_validator(mode="after")
     def _validate_marketplace_for_platform(self) -> ScrapeJobRequest:
         mp = (self.search.marketplace or "").strip()
@@ -291,6 +354,7 @@ class JobStatus(str, Enum):
     running = "running"
     completed = "completed"
     failed = "failed"
+    cancelled = "cancelled"
 
 class JobCreatedResponse(BaseModel):
     job_id: str

@@ -3,7 +3,9 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
+from app.core.config import settings
 from app.schemas.scraping import JobStatus
+from app.storage import local_state
 from app.storage.database import get_db
 
 def _now() -> datetime:
@@ -30,14 +32,21 @@ class JobRepository:
             "execution_meta": None,
             "error": None,
         }
+        if not settings.use_mongodb:
+            local_state.job_put(doc)
+            return doc
         await self._col.insert_one(doc)
         return doc
 
     async def get(self, job_id: str) -> dict | None:
+        if not settings.use_mongodb:
+            return local_state.job_get(job_id)
         return await self._col.find_one({"job_id": job_id}, {"_id": 0})
 
     async def update(self, job_id: str, **fields: Any) -> None:
-        if fields:
+        if fields and not settings.use_mongodb:
+            local_state.job_update(job_id, fields)
+        elif fields:
             await self._col.update_one({"job_id": job_id}, {"$set": fields})
 
     async def mark_status(self, job_id: str, status: JobStatus, **extra: Any) -> None:

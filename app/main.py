@@ -1,12 +1,14 @@
+import asyncio
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from app.api.v1 import jobs, platforms, scraping
+from app.api.v1 import jobs, platforms, scraping, social
 from app.core.config import settings
 from app.core.exceptions import AppError
 from app.core.logging import configure_logging, get_logger
+from app.orchestrator.job_manager import _INLINE_TASKS
 from app.reporting.api import routes as reporting_routes
 from app.reporting.repositories.indexes import ensure_reporting_indexes
 from app.storage.database import ensure_indexes
@@ -18,10 +20,32 @@ async def lifespan(app: FastAPI):
     configure_logging()
     try:
         await ensure_indexes()
-        await ensure_reporting_indexes()
+        if settings.use_mongodb:
+            await ensure_reporting_indexes()
+        else:
+            _log.info("event=mongodb_disabled msg=scraped data is saved to local JSON/Excel only")
     except Exception as exc:
         _log.warning("event=index_setup_failed error=%s", exc)
     yield
+    # Graceful drain: a restart used to kill every in-flight inline job
+    # outright (observed repeatedly in practice), discarding all progress on
+    # whatever was running. Give active jobs a bounded window to reach their
+    # own terminal mark_status call instead of being cut off mid-scrape.
+    # Nothing here cancels a task -- a normal restart must not silently
+    # cancel a job; one still running after the window elapses is simply
+    # logged as abandoned and left to the process's own teardown, exactly as
+    # before, but only for the jobs that didn't finish in time.
+    if _INLINE_TASKS:
+        pending = set(_INLINE_TASKS)
+        _log.warning("event=shutdown_draining_jobs count=%d timeout=%.0fs",
+                     len(pending), settings.shutdown_drain_seconds)
+        done, still_pending = await asyncio.wait(
+            pending, timeout=settings.shutdown_drain_seconds
+        )
+        _log.info("event=shutdown_drain_done completed=%d abandoned=%d",
+                  len(done), len(still_pending))
+        for task in still_pending:
+            _log.warning("event=shutdown_job_abandoned job_id=%s", task.get_name())
 
 app = FastAPI(title=settings.app_name, lifespan=lifespan)
 
@@ -36,5 +60,5 @@ async def _app_error_handler(request: Request, exc: AppError) -> JSONResponse:
 async def health() -> dict[str, str]:
     return {"status": "ok"}
 
-for module in (scraping, jobs, platforms, reporting_routes):
+for module in (scraping, social, jobs, platforms, reporting_routes):
     app.include_router(module.router, prefix=settings.api_v1_prefix)

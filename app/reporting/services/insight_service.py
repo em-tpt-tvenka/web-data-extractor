@@ -15,8 +15,8 @@ from app.core.logging import get_logger
 from app.reporting import PROMPT_VERSION
 from app.reporting.constants import SECTION_RECOMMENDATIONS
 from app.reporting.llm import fallback_provider
-from app.reporting.llm.base import LLMError
-from app.reporting.llm.factory import get_provider
+from app.reporting.llm.base import BaseLLMProvider, LLMError
+from app.reporting.llm.factory import get_provider_chain
 from app.reporting.llm.prompt_manager import SECTION_SPECS, build_context, render
 from app.reporting.llm.response_validator import ValidatedSection, validate_section
 from app.reporting.repositories.insight_repository import InsightRepository
@@ -58,19 +58,21 @@ class InsightService:
         persist: bool = True,
     ) -> InsightGenerationResult:
         result = InsightGenerationResult()
-        provider = get_provider(llm_provider)
-        model = _provider_model(llm_provider) if provider else None
-        result.provider_label = f"{provider.name}:{model}" if provider else "fallback"
+        chain = get_provider_chain(llm_provider)
+        result.provider_label = (
+            f"{chain[0].name}:{_provider_model(chain[0].name)}" if chain else "fallback"
+        )
 
         for section in sections:
             if section not in SECTION_SPECS:
                 continue  # rendered from metrics only (e.g. scorecard, topic table)
-            validated, via_llm = await self._run_section(section, summary, provider, model)
+            validated, via_llm, used = await self._run_section(section, summary, chain)
             (result.sections_via_llm if via_llm else result.sections_via_fallback).append(section)
+            model = _provider_model(used.name) if used else None
             result.insights.extend(
                 self._to_insights(section, validated, report_id, summary,
                                    source="llm" if via_llm else "deterministic_fallback",
-                                   model=model if via_llm else None)
+                                   model=model)
             )
 
         if persist and result.insights:
@@ -79,26 +81,30 @@ class InsightService:
                   report_id, len(result.insights), len(result.sections_via_llm))
         return result
 
-    async def _run_section(self, section, summary, provider, model) -> tuple[ValidatedSection, bool]:
+    async def _run_section(
+        self, section, summary, chain: list[BaseLLMProvider]
+    ) -> tuple[ValidatedSection, bool, BaseLLMProvider | None]:
         _, model_cls = SECTION_SPECS[section]
         schema = model_cls.model_json_schema()
         context = build_context(section, summary)
 
-        if provider is not None:
+        for provider in chain:
             try:
                 prompt = render(section, context, schema)
                 raw = await provider.generate_structured(prompt, schema)
                 validated = validate_section(section, raw, summary)
                 if validated.ok:
-                    return validated, True
-                _log.warning("event=llm_output_rejected section=%s reason=%s",
-                             section, validated.reason)
+                    return validated, True, provider
+                _log.warning("event=llm_output_rejected provider=%s section=%s reason=%s",
+                             provider.name, section, validated.reason)
             except LLMError as exc:
-                _log.warning("event=llm_failed section=%s error=%s", section, exc)
+                _log.warning("event=llm_failed provider=%s section=%s error=%s "
+                             "message=trying next provider in chain",
+                             provider.name, section, exc)
 
         # Deterministic fallback (always schema-valid and metric-backed).
         raw = fallback_provider.build(section, summary)
-        return validate_section(section, raw, summary), False
+        return validate_section(section, raw, summary), False, None
 
     def _to_insights(self, section, validated: ValidatedSection, report_id,
                      summary: ReportSummary, *, source, model) -> list[Insight]:
