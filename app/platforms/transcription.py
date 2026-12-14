@@ -1,9 +1,11 @@
-"""Instagram video transcription through ElevenLabs speech-to-text.
+"""Video transcription through ElevenLabs speech-to-text, shared by the
+social platforms (Instagram reels / video posts, X/Twitter videos).
 
-Each reel / video file is downloaded from Instagram's CDN (only approved
-hosts, size-capped) and uploaded to ``POST /v1/speech-to-text``. Uploading
-the file, instead of handing ElevenLabs the CDN URL, avoids depending on
-Instagram serving its signed URLs to ElevenLabs' servers.
+Each video file is downloaded from the platform's own media CDN (only that
+platform's approved hosts, size-capped) and uploaded to
+``POST /v1/speech-to-text``. Uploading the file, instead of handing
+ElevenLabs the CDN URL, avoids depending on the platform serving its signed
+URLs to ElevenLabs' servers.
 """
 
 from __future__ import annotations
@@ -18,10 +20,17 @@ import httpx
 from app.core.config import settings
 from app.core.logging import get_logger
 
-_log = get_logger("instagram.transcription")
+_log = get_logger("transcription")
 
 PROVIDER = "elevenlabs"
-_ALLOWED_HOST_SUFFIXES = (".cdninstagram.com", ".fbcdn.net")
+
+# Hosts a platform's video files may be downloaded from (the host itself or
+# any subdomain). Only real video files are listed: X's thumbnails live on
+# pbs.twimg.com and are skipped rather than sent to ElevenLabs.
+MEDIA_HOSTS: dict[str, tuple[str, ...]] = {
+    "instagram": ("cdninstagram.com", "fbcdn.net"),
+    "twitter": ("video.twimg.com",),
+}
 
 
 class TranscriptionError(RuntimeError):
@@ -33,19 +42,24 @@ class TranscriptionUnavailable(TranscriptionError):
     further call in this run would fail the same way."""
 
 
-def _allowed(url: str) -> bool:
-    parsed = urlparse(url)
+def is_allowed_video_url(url: str, platform: str) -> bool:
+    parsed = urlparse(url or "")
     host = (parsed.hostname or "").lower()
-    return parsed.scheme == "https" and any(host.endswith(s) for s in _ALLOWED_HOST_SUFFIXES)
+    return parsed.scheme == "https" and any(
+        host == allowed or host.endswith(f".{allowed}")
+        for allowed in MEDIA_HOSTS.get(platform, ())
+    )
 
 
-async def _download(client: httpx.AsyncClient, url: str, dest: Path, max_bytes: int) -> None:
-    if not _allowed(url):
-        raise TranscriptionError("video URL is not on an Instagram media host")
+async def _download(
+    client: httpx.AsyncClient, url: str, dest: Path, max_bytes: int, platform: str
+) -> None:
+    if not is_allowed_video_url(url, platform):
+        raise TranscriptionError(f"video URL is not on a {platform} media host")
     async with client.stream("GET", url) as resp:
         resp.raise_for_status()
-        if any(not _allowed(str(r.url)) for r in [*resp.history, resp]):
-            raise TranscriptionError("video redirected outside Instagram media hosts")
+        if any(not is_allowed_video_url(str(r.url), platform) for r in [*resp.history, resp]):
+            raise TranscriptionError(f"video redirected outside {platform} media hosts")
         length = resp.headers.get("content-length")
         if length and int(length) > max_bytes:
             raise TranscriptionError(f"video exceeds the {max_bytes // (1024 * 1024)} MB limit")
@@ -57,7 +71,7 @@ async def _download(client: httpx.AsyncClient, url: str, dest: Path, max_bytes: 
                     raise TranscriptionError(f"video exceeds the {max_bytes // (1024 * 1024)} MB limit")
                 fh.write(chunk)
     if size == 0:
-        raise TranscriptionError("Instagram returned an empty video file")
+        raise TranscriptionError(f"{platform} returned an empty video file")
 
 
 def _error_detail(resp: httpx.Response) -> str:
@@ -92,8 +106,10 @@ async def _speech_to_text(client: httpx.AsyncClient, path: Path, language: str |
     return resp.json()
 
 
-async def transcribe_video(client: httpx.AsyncClient, url: str, language: str | None = None) -> dict:
-    """Transcript of one Instagram video:
+async def transcribe_video(
+    client: httpx.AsyncClient, url: str, language: str | None = None, *, platform: str
+) -> dict:
+    """Transcript of one video:
     ``{status, text, language_code, language_probability, duration_seconds}``.
     status is "completed" or "no_speech_detected"; errors raise."""
     max_bytes = settings.elevenlabs_max_video_mb * 1024 * 1024
@@ -101,7 +117,7 @@ async def transcribe_video(client: httpx.AsyncClient, url: str, language: str | 
     try:
         with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as tmp:
             path = Path(tmp.name)
-        await _download(client, url, path, max_bytes)
+        await _download(client, url, path, max_bytes, platform)
         result = await _speech_to_text(client, path, language)
     except httpx.HTTPError as exc:
         raise TranscriptionError(f"{exc.__class__.__name__}: {str(exc)[:160]}") from exc
@@ -118,11 +134,14 @@ async def transcribe_video(client: httpx.AsyncClient, url: str, language: str | 
     }
 
 
-async def transcribe_posts(posts: list[dict], language: str | None = None) -> dict:
+async def transcribe_posts(
+    posts: list[dict], language: str | None = None, *, platform: str
+) -> dict:
     """Set ``post["transcripts"]`` (one entry per video, in the post's video
     order) on every post that has videos. Returns run stats. Failures are
     recorded per video and never raise; a rejected API key / exhausted quota
-    stops further calls."""
+    stops further calls. A video URL off the platform's media hosts (e.g. a
+    thumbnail) is recorded as skipped without a call."""
     stats = {"provider": PROVIDER, "model": settings.elevenlabs_stt_model, "videos": 0,
              "completed": 0, "no_speech_detected": 0, "failed": 0, "skipped": 0, "stopped_reason": None}
     jobs = [(post, i, url) for post in posts for i, url in enumerate(post.get("videos") or []) if url]
@@ -137,31 +156,39 @@ async def transcribe_posts(posts: list[dict], language: str | None = None) -> di
     sem = asyncio.Semaphore(max(1, settings.elevenlabs_concurrency))
     results: dict[tuple[int, int], dict] = {}
 
+    def post_ref(post: dict) -> str | None:
+        return post.get("shortcode") or post.get("post_id")
+
     async def one(client: httpx.AsyncClient, post: dict, index: int, url: str) -> None:
         key = (id(post), index)
+        if not is_allowed_video_url(url, platform):
+            results[key] = {"video_index": index, "status": "skipped",
+                            "error": f"not a video file on a {platform} media host"}
+            stats["skipped"] += 1
+            return
         async with sem:
             if stats["stopped_reason"]:
                 results[key] = {"video_index": index, "status": "skipped", "error": stats["stopped_reason"]}
                 stats["skipped"] += 1
                 return
             try:
-                out = await transcribe_video(client, url, language)
+                out = await transcribe_video(client, url, language, platform=platform)
             except TranscriptionUnavailable as exc:
                 stats["stopped_reason"] = str(exc)
                 results[key] = {"video_index": index, "status": "failed", "error": str(exc)}
                 stats["failed"] += 1
-                _log.error("event=transcription_stopped error=%s", exc)
+                _log.error("event=transcription_stopped platform=%s error=%s", platform, exc)
                 return
             except Exception as exc:  # one bad video must not stop the rest
                 results[key] = {"video_index": index, "status": "failed", "error": str(exc)[:200]}
                 stats["failed"] += 1
-                _log.warning("event=transcription_failed shortcode=%s video=%d error=%s",
-                             post.get("shortcode"), index, exc)
+                _log.warning("event=transcription_failed platform=%s post=%s video=%d error=%s",
+                             platform, post_ref(post), index, exc)
                 return
             results[key] = {"video_index": index, **out}
             stats[out["status"]] += 1
-            _log.info("event=transcribed shortcode=%s video=%d status=%s chars=%d",
-                      post.get("shortcode"), index, out["status"], len(out["text"] or ""))
+            _log.info("event=transcribed platform=%s post=%s video=%d status=%s chars=%d",
+                      platform, post_ref(post), index, out["status"], len(out["text"] or ""))
 
     async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=15.0),
                                  follow_redirects=True) as client:

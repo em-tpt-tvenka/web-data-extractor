@@ -171,8 +171,9 @@ class Settings(BaseSettings):
     instagram_max_delay_seconds: float = 7.0
     instagram_max_comments_default: int = 50
 
-    # ElevenLabs speech-to-text, used to transcribe Instagram reels / videos
-    # (platform_options.instagram.transcribe_videos). Without an API key the
+    # ElevenLabs speech-to-text (app/platforms/transcription.py), used to
+    # transcribe Instagram reels / videos and X/Twitter videos
+    # (platform_options.<instagram|twitter>.transcribe_videos). Without an API key the
     # transcription step is skipped with a warning; the scrape still runs.
     elevenlabs_api_key: str | None = None
     elevenlabs_base_url: str = "https://api.elevenlabs.io"

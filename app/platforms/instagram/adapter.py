@@ -7,7 +7,8 @@ from app.core.exceptions import ScrapingError
 from app.core.logging import get_logger
 from app.core.periods import in_window, resolve_window
 from app.platforms.base import PlatformAdapter, ScrapeResult
-from app.platforms.instagram import mapper, parsing, transcription
+from app.platforms import transcription
+from app.platforms.instagram import mapper, parsing
 from app.platforms.instagram.engine import EngineConfig, InstagramEngine
 from app.platforms.instagram.options import InstagramOptions, config_schema
 from app.schemas.config_schema import PlatformConfigSchema
@@ -63,7 +64,7 @@ class InstagramAdapter(PlatformAdapter):
         transcription_stats = None
         if options.transcribe_videos:
             transcription_stats = await transcription.transcribe_posts(
-                posts, language=options.transcription_language)
+                posts, language=options.transcription_language, platform="instagram")
 
         warnings = [f"{f['shortcode']}: {f['error']}" for f in engine.failures]
         if transcription_stats and transcription_stats["stopped_reason"]:

@@ -105,13 +105,34 @@ def _matching_product_name(post: dict, request: ScrapeJobRequest, match_text: st
     return request.search.product or None
 
 
+def _reply_entry(reply: dict, posted_at: str | None) -> dict:
+    """A reply to a comment, in the nested ``reviews[].replies[]`` shape."""
+    return {
+        "reply_id": str(reply.get("review_id") or "") or None,
+        "reply_author_name": reply.get("author_name") or None,
+        "reply_author_username": _handle(reply.get("author_handle")),
+        "reply_text": reply.get("review_text") or None,
+        "posted_date": posted_at[:10] if posted_at else None,
+        "like_count": reply.get("like_count"),
+        "comment_count": reply.get("comment_count"),
+        "repost_count": reply.get("repost_count"),
+        "view_count": reply.get("view_count"),
+    }
+
+
 def _reviews(post: dict, post_id: str, window, now: datetime) -> tuple[list[dict], dict]:
-    """Replies to the post in the standard review shape, plus counts for the summary."""
-    out: list[dict] = []
+    """Comments on the post in the standard review shape, each with its own
+    replies nested under ``replies``; plus counts for the summary.
+
+    A comment is a direct reply to the post. Any deeper reply (to a comment,
+    or to a reply of a comment) is nested under the top-level comment its
+    thread starts from. A reply whose thread start was not collected stays a
+    review entry of its own so it is not lost.
+    """
+    kept: list[tuple[dict, str | None]] = []
     seen: set[str] = set()
     before_filter = 0
     outside = 0
-    top_level = 0
     for reply in post.get("comments") or []:
         reply_id = str(reply.get("review_id") or "")
         if not reply_id or reply_id == post_id or reply_id in seen:
@@ -123,10 +144,34 @@ def _reviews(post: dict, post_id: str, window, now: datetime) -> tuple[list[dict
         if not in_window(posted_day, window):
             outside += 1
             continue
-        parent_id = str(reply.get("parent_id") or "")
-        if not parent_id or parent_id == post_id:
-            top_level += 1
-        out.append({
+        kept.append((reply, posted_at))
+
+    parent_of = {
+        str(reply["review_id"]): str(reply.get("parent_id") or "") for reply, _ in kept
+    }
+
+    def thread_root(reply_id: str) -> str | None:
+        """Collected top-level comment this reply's thread starts from."""
+        current = reply_id
+        for _ in range(50):  # guards against a malformed parent cycle
+            parent = parent_of.get(current, "")
+            if not parent or parent == post_id:
+                return current
+            if parent not in parent_of:
+                return None  # thread start was not collected
+            current = parent
+        return None
+
+    out: list[dict] = []
+    by_id: dict[str, dict] = {}
+    nested: list[tuple[str, dict, str | None]] = []
+    for reply, posted_at in kept:
+        reply_id = str(reply["review_id"])
+        root = thread_root(reply_id)
+        if root is not None and root != reply_id:
+            nested.append((root, reply, posted_at))
+            continue
+        review = {
             "reviewer_name": _handle(reply.get("author_handle")),
             "rating": None,
             "title": None,
@@ -149,14 +194,51 @@ def _reviews(post: dict, post_id: str, window, now: datetime) -> tuple[list[dict
             "variant_name": None,
             "variant_attributes": None,
             "variant_mapping": {"status": None, "method": None, "confidence": None},
-        })
+            "like_count": reply.get("like_count"),
+            "comment_count": reply.get("comment_count"),
+            "repost_count": reply.get("repost_count"),
+            "view_count": reply.get("view_count"),
+            "replies": [],
+        }
+        out.append(review)
+        by_id[reply_id] = review
+
+    nested_count = 0
+    for root, reply, posted_at in nested:
+        parent_review = by_id.get(root)
+        if parent_review is None:
+            continue
+        parent_review["replies"].append(_reply_entry(reply, posted_at))
+        nested_count += 1
+
     counts = {
         "before_filter": before_filter,
         "outside": outside,
-        "top_level": top_level,
+        "top_level": len(out),
+        "nested": nested_count,
     }
     return out, counts
 
+
+def _transcripts(post: dict) -> list[dict]:
+    """ElevenLabs transcripts of the post's videos (set by
+    app/platforms/transcription.py), one entry per video, in Instagram's shape."""
+    videos = post.get("videos") or []
+    out: list[dict] = []
+    for t in post.get("transcripts") or []:
+        index = t.get("video_index")
+        out.append({
+            "video_index": index,
+            "media_url": videos[index] if isinstance(index, int) and index < len(videos) else None,
+            "provider": "elevenlabs",
+            "status": t.get("status"),
+            "text": t.get("text"),
+            "language_code": t.get("language_code"),
+            "language_probability": t.get("language_probability"),
+            "duration_seconds": t.get("duration_seconds"),
+            "error": t.get("error"),
+        })
+    return out
 
 def build_records(
     posts: list[dict], request: ScrapeJobRequest, run_id: str
@@ -201,7 +283,12 @@ def build_records(
         author_user_id = post.get("author_user_id") or profile.get("user_id")
 
         reviews, review_counts = _reviews(post, post_id, window, now_dt)
+        all_like_counts = [
+            r.get("helpful_count") for r in reviews
+        ] + [reply.get("like_count") for r in reviews for reply in r["replies"]]
+        total_collected = review_counts["top_level"] + review_counts["nested"]
 
+        transcripts = _transcripts(post)
         media = [
             MediaItem(media_type=item["media_type"], url=item["url"])
             for item in post.get("media") or []
@@ -257,15 +344,15 @@ def build_records(
             "total_video_count": None,
             "recommended_count": None,
             "helpful_vote_count": (
-                sum(int(r["helpful_count"] or 0) for r in reviews) if reviews else None
+                sum(int(v or 0) for v in all_like_counts) if total_collected else None
             ),
-            "reviews_collected": len(reviews),
+            "reviews_collected": total_collected,
             "reviews_outside_date_range": review_counts["outside"],
             "reviews_before_date_filter": review_counts["before_filter"],
-            "reviews_in_output": len(reviews),
+            "reviews_in_output": total_collected,
             "date_window": date_window,
             "top_level_reviews": review_counts["top_level"],
-            "replies": len(reviews) - review_counts["top_level"],
+            "replies": review_counts["nested"],
             "comments_disabled": post.get("comments_disabled"),
         }
 
@@ -294,6 +381,10 @@ def build_records(
                 original_language=None,
                 content_type=content_type,
                 media=media,
+                transcript=" ".join(
+                    t["text"] for t in transcripts if t.get("text")
+                ) or None,
+                transcripts=transcripts,
                 hashtags=re.findall(r"(?<!\w)#\w+", text),
                 mentions=re.findall(r"(?<!\w)@\w+", text),
                 keywords=list(post.get("matched_product_terms") or []),
@@ -358,7 +449,7 @@ def build_records(
                     reactions=None,
                 ),
                 helpful_votes=None,
-                review_count=len(reviews),
+                review_count=total_collected,
                 author_followers=followers,
                 reach=None,
                 overall_rating=None,

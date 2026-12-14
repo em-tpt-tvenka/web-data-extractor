@@ -58,6 +58,14 @@ STANDARD_SOCIAL_RECORD: dict[str, Any] = {
     "content": {
         "title": None, "text": None, "language": None, "original_language": None,
         "content_type": None, "media": [{"media_type": None, "url": None}],
+        # Speech in the post's videos (ElevenLabs speech-to-text, same entry
+        # shape as Instagram): one entry per video, plus all text joined.
+        "transcript": None,
+        "transcripts": [{
+            "video_index": None, "media_url": None, "provider": None, "status": None,
+            "text": None, "language_code": None, "language_probability": None,
+            "duration_seconds": None, "error": None,
+        }],
         "hashtags": None, "mentions": None, "keywords": None,
     },
     "entities": {
@@ -154,6 +162,13 @@ STANDARD_SOCIAL_RECORD: dict[str, Any] = {
         "variant_id": None, "platform_variant_id": None, "variant_name": None,
         "variant_attributes": None,
         "variant_mapping": {"status": None, "method": None, "confidence": None},
+        "like_count": None, "comment_count": None, "repost_count": None,
+        "view_count": None,
+        "replies": [{
+            "reply_id": None, "reply_author_name": None, "reply_author_username": None,
+            "reply_text": None, "posted_date": None, "like_count": None,
+            "comment_count": None, "repost_count": None, "view_count": None,
+        }],
     }],
 }
 
@@ -181,6 +196,24 @@ def _project(template: Any, value: Any, key: str | None = None) -> Any:
 def project_standard_social_record(data: dict[str, Any]) -> dict[str, Any]:
     """Return ``data`` reshaped to exactly ``STANDARD_SOCIAL_RECORD``."""
     return _project(STANDARD_SOCIAL_RECORD, data)
+
+
+# Social-media platforms. Records from every other (e-commerce) platform leave
+# out the social-only fields below - they are always empty there (no likes,
+# shares, reposts, views, followers, hashtags or @mentions on a product page).
+SOCIAL_PLATFORMS = frozenset({"instagram", "facebook", "youtube", "x", "twitter", "tiktok",
+                              "linkedin", "reddit"})
+SOCIAL_ONLY_FIELDS: tuple[tuple[str, str], ...] = (
+    ("metrics", "engagement"),
+    ("metrics", "author_followers"),
+    ("metrics", "reach"),
+    ("content", "hashtags"),
+    ("content", "mentions"),
+)
+
+
+def is_social_platform(platform: str | None) -> bool:
+    return (platform or "").lower() in SOCIAL_PLATFORMS
 
 
 # Social-media platforms. Records from every other (e-commerce) platform leave
@@ -290,6 +323,10 @@ class SocialMentionRecord(BaseModel):
         if (d.get("source") or {}).get("platform") == "twitter":
             # Twitter exports the agreed standard social shape key-for-key.
             return project_standard_social_record(d)
+        if (d.get("source") or {}).get("platform") == "twitter":
+            # Twitter output follows the agreed standard record exactly:
+            # every key present, in order, null when X doesn't have the data.
+            return project_standard_social_record(d)
         if not is_social_platform(self.source.platform):
             for block, field in SOCIAL_ONLY_FIELDS:
                 if isinstance(d.get(block), dict):
@@ -333,6 +370,8 @@ class SocialMentionRecord(BaseModel):
 
 __all__ = [
     "SCHEMA_VERSION",
+    "STANDARD_SOCIAL_RECORD",
+    "project_standard_social_record",
     "SOCIAL_PLATFORMS",
     "SOCIAL_ONLY_FIELDS",
     "is_social_platform",
