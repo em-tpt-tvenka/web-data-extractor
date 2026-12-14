@@ -380,6 +380,8 @@ class Orchestrator:
 
         scope_ids = report_scope_ids(request.scraping_options.date_range)
 
+        # Group by each record's own platform: a job can mix platforms (e.g. an
+        # e-commerce scrape enriched with YouTube videos).
         by_platform: dict[str, list[SocialMentionRecord]] = {}
         for record in records:
             by_platform.setdefault(record.source.platform, []).append(record)

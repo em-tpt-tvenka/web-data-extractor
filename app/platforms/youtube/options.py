@@ -18,14 +18,17 @@ CommentOrder = Literal["relevance", "time"]
 
 
 class YouTubeOptions(BaseModel):
-    max_videos: int | None = Field(default=None, ge=1, le=50)
-    max_comments_per_video: int | None = Field(default=None, ge=0, le=2000)
+    # None (the default) = no limit; the job's date range decides what is fetched.
+    max_videos: int | None = Field(default=None, ge=1)
+    max_comments_per_video: int | None = Field(default=None, ge=0)
     order: SortOrder | None = None
     comment_order: CommentOrder = "relevance"
     region_code: str | None = None
     include_replies: bool | None = None
     fetch_comments: bool = True
     fetch_transcript: bool | None = None
+    # None = settings.youtube_headless (headless by default).
+    headless: bool | None = None
 
     model_config = {"extra": "forbid"}
 
@@ -39,16 +42,18 @@ def config_schema() -> PlatformConfigSchema:
                 label="Max videos per product",
                 type=FieldType.integer,
                 default=settings.youtube_max_videos,
-                description="Maximum YouTube videos to fetch per search query or scraped product (1-50).",
-                validation=ValidationRule(minimum=1, maximum=50),
+                description="Maximum YouTube videos per search query or scraped product. "
+                "Leave empty for no limit (every video in the date range).",
+                validation=ValidationRule(minimum=1),
             ),
             ConfigField(
                 name="max_comments_per_video",
                 label="Max comments per video",
                 type=FieldType.integer,
                 default=settings.youtube_max_comments_per_video,
-                description="Maximum comments (including replies) to fetch per video (0 disables comments).",
-                validation=ValidationRule(minimum=0, maximum=2000),
+                description="Maximum comments (including replies) per video. Leave empty for no "
+                "limit (every comment in the date range); 0 disables comments.",
+                validation=ValidationRule(minimum=0),
             ),
             ConfigField(
                 name="order",
@@ -101,6 +106,18 @@ def config_schema() -> PlatformConfigSchema:
                 type=FieldType.boolean,
                 default=settings.youtube_fetch_transcript,
                 description="Read each video's transcript (captions) with timestamps from the watch page.",
+            ),
+            ConfigField(
+                name="headless",
+                label="Headless browser",
+                type=FieldType.boolean,
+                default=(
+                    settings.youtube_headless
+                    if settings.youtube_headless is not None
+                    else settings.browser_headless
+                ),
+                description="Run the YouTube browser without a visible window. "
+                "Set false to watch the scrape in a Chrome window.",
             ),
         ],
     )

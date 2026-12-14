@@ -45,8 +45,8 @@ _EXAMPLES = {
             },
             "platform_options": {
                 "youtube": {
-                    "max_videos": 10,
-                    "max_comments_per_video": 100,
+                    # No max_videos / max_comments_per_video: every video and
+                    # comment inside date_range is fetched. Add them to cap.
                     "order": "relevance",
                     "include_replies": True,
                 }

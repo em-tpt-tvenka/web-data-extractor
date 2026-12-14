@@ -2,7 +2,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from pydantic import Field
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
@@ -12,6 +12,22 @@ class Settings(BaseSettings):
         # (a relative ".env" silently fell back to localhost Mongo).
         env_file=str(PROJECT_ROOT / ".env"), env_file_encoding="utf-8", extra="ignore"
     )
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        # The project .env wins over inherited environment variables. Editors
+        # (VS Code's python.terminal.useEnvFile) copy .env into a terminal once
+        # and keep that copy after .env changes, so the API and the worker read
+        # different MongoDBs ("job_missing"). Where no .env file exists (AWS,
+        # containers), environment variables still configure everything.
+        return init_settings, dotenv_settings, env_settings, file_secret_settings
 
     app_name: str = "web-data-extractor"
     api_v1_prefix: str = "/api/v1"
@@ -222,11 +238,19 @@ class Settings(BaseSettings):
     youtube_api_base_url: str = "https://www.googleapis.com/youtube/v3"
     youtube_api_timeout_seconds: int = 30
     youtube_enrichment_enabled: bool = True
-    youtube_max_videos: int = 10
-    youtube_max_comments_per_video: int = 100
+    # None = no limit: every video / comment / reply inside the job's date
+    # range is fetched. Set a number (or the per-request YouTube options) to cap.
+    youtube_max_videos: int | None = None
+    youtube_max_comments_per_video: int | None = None
     youtube_order: str = "relevance"
     youtube_region_code: str | None = None
     youtube_include_replies: bool = True
+    youtube_fetch_transcript: bool = True
+    # YouTube runs its browser headless (no visible window) by default, whatever
+    # browser_headless says for the other platforms: it needs no login or CAPTCHA
+    # solving. None = follow browser_headless. A request can override it with
+    # platform_options.youtube.headless.
+    youtube_headless: bool | None = True
 
     def profile_for(self, platform: str) -> str:
         return str(Path(self.profile_base_dir) / platform)

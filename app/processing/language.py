@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from collections import OrderedDict
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
@@ -70,7 +71,13 @@ def _pool(workers: int) -> ProcessPoolExecutor:
     global _POOL
     if _POOL is None:
         # Ensure spawned Windows worker processes (e.g. under celery.exe) can import `app`.
+        # A spawned child replaces its sys.path with a copy of the parent's, so
+        # PYTHONPATH alone is not enough: Celery removes the project folder from
+        # sys.path again after loading the app, and the children then fail with
+        # "No module named 'app'". Put the project root on sys.path itself.
         root = str(Path(__file__).resolve().parents[2])
+        if root not in sys.path:
+            sys.path.insert(0, root)
         cur = os.environ.get("PYTHONPATH", "")
         if root not in cur.split(os.pathsep):
             os.environ["PYTHONPATH"] = f"{root}{os.pathsep}{cur}" if cur else root
@@ -96,5 +103,10 @@ def detect_languages(texts: list[str | None]) -> list[str | None]:
             for s, code in zip(todo, _pool(workers).map(_detect_uncached, todo, chunksize=chunk)):
                 _remember(s, code)
         except Exception:
-            pass  # in-process below
+            # A broken pool stays broken: drop it so the next batch starts a
+            # fresh one, and finish this batch in-process below.
+            global _POOL
+            if _POOL is not None:
+                _POOL.shutdown(wait=False, cancel_futures=True)
+                _POOL = None
     return [detect_language(t) for t in texts]

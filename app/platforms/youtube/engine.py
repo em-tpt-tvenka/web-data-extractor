@@ -211,6 +211,12 @@ _JS_COMMENTS = r"""
 # affected by lazy-loading or window focus (the cause of empty DOM scrapes).
 _JS_INNERTUBE_COMMENTS = r"""
 async ({ max, includeReplies, order, maxReplyThreads, maxReplyPages, maxRepliesPerThread }) => {
+  // null / undefined = no limit.
+  const lim = (v) => (v === null || v === undefined ? Infinity : v);
+  max = lim(max);
+  maxReplyThreads = lim(maxReplyThreads);
+  maxReplyPages = lim(maxReplyPages);
+  maxRepliesPerThread = lim(maxRepliesPerThread);
   const cfg = (window.ytcfg && window.ytcfg.data_) || {};
   const data = window.ytInitialData || {};
   const context = cfg.INNERTUBE_CONTEXT;
@@ -325,8 +331,10 @@ async ({ max, includeReplies, order, maxReplyThreads, maxReplyPages, maxRepliesP
 
   const fetchReplies = async (tok, parentId, budget) => {
     const res = [];
+    const usedTokens = new Set();
     let t = tok, guard = 0;
-    while (t && res.length < budget && guard < maxReplyPages) {
+    while (t && !usedTokens.has(t) && res.length < budget && guard < maxReplyPages) {
+      usedTokens.add(t);
       guard++;
       const j = await post({ continuation: t });
       const ents = entityMap(j);
@@ -399,7 +407,11 @@ async ({ max, includeReplies, order, maxReplyThreads, maxReplyPages, maxRepliesP
     if (inlineThreads.length) {
       await processItems(section.filter(it => !it.continuationItemRenderer), initialEntities);
     }
-    while (token && out.length < max && pages < 250) {
+    // No page cap: follow continuation tokens until the section ends. A token
+    // seen twice would loop forever, so it stops the walk instead.
+    const usedPageTokens = new Set();
+    while (token && out.length < max && !usedPageTokens.has(token)) {
+      usedPageTokens.add(token);
       const j = await post({ continuation: token });
       pages++;
       const r = await processItems(itemsOf(j), entityMap(j));
@@ -481,8 +493,9 @@ class YouTubeEngineConfig:
     api_key: str | None = None
     base_url: str = "https://www.googleapis.com/youtube/v3"
     timeout_seconds: int = 30
-    max_videos: int = 10
-    max_comments_per_video: int = 100
+    # None = no limit (the date range bounds the result); 0 comments disables them.
+    max_videos: int | None = None
+    max_comments_per_video: int | None = None
     order: str = "relevance"
     comment_order: str = "relevance"
     region_code: str | None = None
@@ -493,14 +506,23 @@ class YouTubeEngineConfig:
     fetch_comments: bool = True
     include_replies: bool = True
     fetch_transcript: bool = True
-    # Reply threads expanded per video in browser mode (one request each).
-    max_reply_threads: int = 25
-    # Replies kept per thread (the Data API returns up to 5 inline replies).
-    max_replies_per_thread: int = 5
+    # Reply threads expanded per video, and replies kept per thread.
+    # None = every thread / every reply (all reply pages are followed).
+    max_reply_threads: int | None = None
+    max_replies_per_thread: int | None = None
     headless: bool = False
     browser_channel: str = "chrome"
     chrome_profile_dir: str | None = None
     nav_timeout_ms: int = 90_000
+
+
+def _room(count: int, limit: int | None) -> bool:
+    """True while ``count`` is below ``limit``; ``None`` means no limit."""
+    return limit is None or count < limit
+
+
+def _comments_off(cfg: YouTubeEngineConfig) -> bool:
+    return not cfg.fetch_comments or cfg.max_comments_per_video == 0
 
 
 def _default_http_get(url: str, timeout: int) -> dict[str, Any]:
@@ -565,8 +587,8 @@ class YouTubeEngine:
         seen: set[str] = set()
         page_token: str | None = None
 
-        while len(video_ids) < cfg.max_videos:
-            batch_size = min(50, max(1, cfg.max_videos - len(video_ids)))
+        while _room(len(video_ids), cfg.max_videos):
+            batch_size = 50 if cfg.max_videos is None else min(50, max(1, cfg.max_videos - len(video_ids)))
             params: dict[str, Any] = {
                 "part": "snippet",
                 "type": "video",
@@ -597,7 +619,7 @@ class YouTubeEngine:
                     continue
                 seen.add(vid)
                 video_ids.append(vid)
-                if len(video_ids) >= cfg.max_videos:
+                if not _room(len(video_ids), cfg.max_videos):
                     break
 
             page_token = payload.get("nextPageToken")
@@ -625,16 +647,18 @@ class YouTubeEngine:
 
     async def fetch_comments(self, video_id: str) -> tuple[list[dict[str, Any]], bool]:
         cfg = self.cfg
-        if not cfg.fetch_comments or cfg.max_comments_per_video <= 0:
+        if _comments_off(cfg):
             return [], False
 
+        limit = cfg.max_comments_per_video
         comments: list[dict[str, Any]] = []
         seen: set[str] = set()
         page_token: str | None = None
         part = "snippet,replies" if cfg.include_replies else "snippet"
+        reply_threads = 0
 
-        while len(comments) < cfg.max_comments_per_video:
-            page_size = min(100, max(1, cfg.max_comments_per_video - len(comments)))
+        while _room(len(comments), limit):
+            page_size = 100 if limit is None else min(100, max(1, limit - len(comments)))
             try:
                 payload = await self._get_json(
                     "commentThreads",
@@ -659,17 +683,35 @@ class YouTubeEngine:
                 break
 
             for thread in items:
-                for parsed in parsing.parse_comment_thread(
+                parsed_thread = parsing.parse_comment_thread(
                     thread, video_id, include_replies=cfg.include_replies
+                )
+                if not parsed_thread:
+                    continue
+                top, replies = parsed_thread[0], parsed_thread[1:]
+                # commentThreads.list only carries up to 5 replies inline; when
+                # a thread has more, read all of them from comments.list.
+                if (
+                    cfg.include_replies
+                    and top["reply_count"] > len(replies)
+                    and _room(reply_threads, cfg.max_reply_threads)
                 ):
+                    reply_threads += 1
+                    try:
+                        replies = await self.fetch_replies(video_id, top["comment_id"])
+                    except YouTubeAPIError as exc:
+                        self.warnings.append(f"youtube:{video_id}: replies of {top['comment_id']}: {exc}")
+                if cfg.max_replies_per_thread is not None:
+                    replies = replies[: cfg.max_replies_per_thread]
+                for parsed in (top, *replies):
                     cid = parsed["comment_id"]
                     if not cid or cid in seen:
                         continue
                     seen.add(cid)
                     comments.append(parsed)
-                    if len(comments) >= cfg.max_comments_per_video:
+                    if not _room(len(comments), limit):
                         break
-                if len(comments) >= cfg.max_comments_per_video:
+                if not _room(len(comments), limit):
                     break
 
             page_token = payload.get("nextPageToken")
@@ -677,6 +719,29 @@ class YouTubeEngine:
                 break
 
         return comments, False
+
+    async def fetch_replies(self, video_id: str, parent_id: str) -> list[dict[str, Any]]:
+        """Every reply to one comment, following all ``comments.list`` pages."""
+        replies: list[dict[str, Any]] = []
+        page_token: str | None = None
+        while _room(len(replies), self.cfg.max_replies_per_thread):
+            payload = await self._get_json(
+                "comments",
+                {
+                    "part": "snippet",
+                    "parentId": parent_id,
+                    "maxResults": 100,
+                    "textFormat": "plainText",
+                    "pageToken": page_token,
+                },
+            )
+            for item in payload.get("items") or []:
+                if isinstance(item, dict) and item.get("id"):
+                    replies.append(parsing.parse_reply_item(item, video_id, parent_id))
+            page_token = payload.get("nextPageToken")
+            if not page_token:
+                break
+        return replies
 
     async def fetch_channel_details(self, channel_ids: list[str]) -> dict[str, dict[str, Any]]:
         unique = [c for c in dict.fromkeys(channel_ids) if c]
@@ -723,7 +788,7 @@ class YouTubeEngine:
                     video["channel_url"] = f"https://www.youtube.com/{ch['channel_username']}"
             video["scraped_at"] = scraped_at
             video["search_query"] = cfg.search_text
-            if cfg.fetch_comments and cfg.max_comments_per_video > 0 and video.get("comment_count") != 0:
+            if not _comments_off(cfg) and video.get("comment_count") != 0:
                 try:
                     comments, disabled = await self.fetch_comments(video["video_id"])
                 except YouTubeAPIError as exc:
@@ -829,33 +894,53 @@ class YouTubeEngine:
         excludes = [k.lower() for k in cfg.exclude_keywords if k]
         collected: list[dict[str, Any]] = []
         seen: set[str] = set()
+        out_of_range = 0
         stagnant = 0
 
-        for _ in range(6):
+        # No fixed number of scrolls: keep loading results until YouTube stops
+        # returning new ones (or the configured max_videos is reached).
+        while _room(len(collected), cfg.max_videos):
             cards = await page.evaluate(_JS_SEARCH_RESULTS) or []
             added = 0
             for card in cards:
                 vid = parsing.extract_video_id_from_url(card.get("url"))
                 if not vid or vid in seen:
                     continue
+                seen.add(vid)
+                added += 1
                 title = (card.get("title") or "").lower()
                 if excludes and any(k in title for k in excludes):
                     continue
-                seen.add(vid)
+                if not self._card_in_window(card):
+                    out_of_range += 1
+                    continue
                 collected.append({**card, "video_id": vid})
-                added += 1
-                if len(collected) >= cfg.max_videos:
+                if not _room(len(collected), cfg.max_videos):
                     break
-            if len(collected) >= cfg.max_videos:
-                break
             stagnant = stagnant + 1 if added == 0 else 0
-            if stagnant >= 2:
+            if stagnant >= 3:
                 break
             await page.evaluate("window.scrollBy(0, 1400)")
             await page.wait_for_timeout(1200)
 
-        _log.info("event=youtube_pw_search_done query=%r videos=%d", cfg.search_text, len(collected))
+        _log.info("event=youtube_pw_search_done query=%r videos=%d skipped_out_of_date_range=%d",
+                  cfg.search_text, len(collected), out_of_range)
         return collected
+
+    def _card_in_window(self, card: dict[str, Any]) -> bool:
+        """Whether a search result's upload date ("2 years ago") falls in the
+        job's date range. Results with no readable date are kept."""
+        cfg = self.cfg
+        if cfg.published_after is None and cfg.published_before is None:
+            return True
+        for text in card.get("meta") or []:
+            iso = parsing.parse_relative_date(text)
+            if iso:
+                day = date.fromisoformat(iso)
+                return (cfg.published_after is None or day >= cfg.published_after) and (
+                    cfg.published_before is None or day <= cfg.published_before
+                )
+        return True
 
     async def _pw_expand_description(self, page: Page) -> None:
         for sel in (
@@ -895,18 +980,19 @@ class YouTubeEngine:
         Uses YouTube's InnerTube comment endpoint first; the DOM scroll scraper
         is only a fallback when that endpoint is unavailable."""
         cfg = self.cfg
-        if not cfg.fetch_comments or cfg.max_comments_per_video <= 0:
+        if _comments_off(cfg):
             return [], False, None
 
         try:
             res = await page.evaluate(
                 _JS_INNERTUBE_COMMENTS,
                 {
+                    # None is passed as null = no limit.
                     "max": cfg.max_comments_per_video,
                     "includeReplies": cfg.include_replies,
                     "order": cfg.comment_order,
                     "maxReplyThreads": cfg.max_reply_threads,
-                    "maxReplyPages": 1,
+                    "maxReplyPages": None,  # follow every "Show more replies" page
                     "maxRepliesPerThread": cfg.max_replies_per_thread,
                 },
             ) or {}
@@ -923,7 +1009,9 @@ class YouTubeEngine:
                       video_id, len(raw), res.get("error"))
         if raw:
             comments = [parsing.normalize_innertube_comment(video_id, c) for c in raw]
-            return comments[: cfg.max_comments_per_video], False, total
+            if cfg.max_comments_per_video is not None:
+                comments = comments[: cfg.max_comments_per_video]
+            return comments, False, total
         if res.get("ok"):
             return [], False, total  # the video genuinely has no comments
 
@@ -964,11 +1052,12 @@ class YouTubeEngine:
             self.warnings.append(f"youtube:{video_id}: comments section did not load")
             return [], False
 
+        limit = cfg.max_comments_per_video
         last_count = 0
         stagnant = 0
-        for _ in range(25):
+        while True:  # scroll until no new threads load (or the limit is reached)
             count = await page.locator("ytd-comment-thread-renderer").count()
-            if count >= cfg.max_comments_per_video:
+            if not _room(count, limit):
                 break
             stagnant = stagnant + 1 if count <= last_count else 0
             if stagnant >= 2:
@@ -980,7 +1069,9 @@ class YouTubeEngine:
         if cfg.include_replies:
             try:
                 reply_btns = page.locator("ytd-comment-thread-renderer #more-replies button, ytd-comment-thread-renderer #more-replies")
-                total_btns = min(await reply_btns.count(), 15)
+                total_btns = await reply_btns.count()
+                if cfg.max_reply_threads is not None:
+                    total_btns = min(total_btns, cfg.max_reply_threads)
                 for idx in range(total_btns):
                     btn = reply_btns.nth(idx)
                     try:
@@ -1009,10 +1100,12 @@ class YouTubeEngine:
             if top["comment_id"] not in seen:
                 seen.add(top["comment_id"])
                 comments.append(top)
-                if len(comments) >= cfg.max_comments_per_video:
+                if not _room(len(comments), limit):
                     break
 
             if cfg.include_replies:
+                if cfg.max_replies_per_thread is not None:
+                    replies_raw = replies_raw[: cfg.max_replies_per_thread]
                 for rep_raw in replies_raw:
                     rep = parsing.normalize_pw_comment(
                         video_id,
@@ -1023,9 +1116,9 @@ class YouTubeEngine:
                     if rep["comment_id"] not in seen:
                         seen.add(rep["comment_id"])
                         comments.append(rep)
-                        if len(comments) >= cfg.max_comments_per_video:
+                        if not _room(len(comments), limit):
                             break
-            if len(comments) >= cfg.max_comments_per_video:
+            if not _room(len(comments), limit):
                 break
 
         return comments, False
@@ -1168,7 +1261,7 @@ class YouTubeEngine:
                 finally:
                     await search_page.close()
 
-                for card in cards[: cfg.max_videos]:
+                for card in cards:
                     vpage = await ctx.new_page()
                     try:
                         video = await self._pw_scrape_video(vpage, card)
@@ -1195,7 +1288,7 @@ class YouTubeEngine:
         cfg = self.cfg
         self.mode = "api" if cfg.api_key else "playwright"
         _log.info(
-            "event=youtube_engine_start mode=%s query=%r max_videos=%d max_comments=%d order=%s",
+            "event=youtube_engine_start mode=%s query=%r max_videos=%s max_comments=%s order=%s",
             self.mode,
             cfg.search_text,
             cfg.max_videos,
