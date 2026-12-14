@@ -7,7 +7,7 @@ from app.core.exceptions import ScrapingError
 from app.core.logging import get_logger
 from app.core.periods import in_window, resolve_window
 from app.platforms.base import PlatformAdapter, ScrapeResult
-from app.platforms.instagram import mapper, parsing
+from app.platforms.instagram import mapper, parsing, transcription
 from app.platforms.instagram.engine import EngineConfig, InstagramEngine
 from app.platforms.instagram.options import InstagramOptions, config_schema
 from app.schemas.config_schema import PlatformConfigSchema
@@ -59,7 +59,18 @@ class InstagramAdapter(PlatformAdapter):
             # under status "completed".
             raise ScrapingError(f"Instagram run stopped before collecting any post: {engine.aborted}")
 
+        # After every filter, so only posts that reach the output are sent to ElevenLabs.
+        transcription_stats = None
+        if options.transcribe_videos:
+            transcription_stats = await transcription.transcribe_posts(
+                posts, language=options.transcription_language)
+
         warnings = [f"{f['shortcode']}: {f['error']}" for f in engine.failures]
+        if transcription_stats and transcription_stats["stopped_reason"]:
+            warnings.append(f"video transcription stopped: {transcription_stats['stopped_reason']}")
+        if transcription_stats and transcription_stats["failed"]:
+            warnings.append(f"video transcription failed for {transcription_stats['failed']} "
+                            f"of {transcription_stats['videos']} video(s)")
         if engine.aborted:
             warnings.append(f"run stopped early ({engine.aborted}); partial results kept")
         if not posts:
@@ -73,7 +84,8 @@ class InstagramAdapter(PlatformAdapter):
         return ScrapeResult(
             raw_products=posts,
             warnings=warnings,
-            run_meta=self._run_meta(request, options, engine, posts, duplicates_removed),
+            run_meta={**self._run_meta(request, options, engine, posts, duplicates_removed),
+                      "video_transcription": transcription_stats or "not_requested"},
         )
 
     def to_records(
@@ -103,8 +115,12 @@ class InstagramAdapter(PlatformAdapter):
             keep=lambda post: self.reject_reason(post, request, window),
             keep_final=lambda post: self.final_reject_reason(post, request, options),
             headless=settings.browser_headless,
-            browser_channel=settings.browser_channel,
-            chrome_profile_dir=settings.profile_for("instagram"),
+            browser_channel=settings.instagram_browser_channel,
+            # Chrome keeps the original profile; any other browser gets its own,
+            # since Edge and Chrome profiles aren't interchangeable.
+            chrome_profile_dir=settings.profile_for(
+                "instagram" if settings.instagram_browser_channel == "chrome"
+                else f"instagram_{settings.instagram_browser_channel}"),
             nav_timeout_ms=settings.nav_timeout_ms,
             captcha_wait_seconds=settings.captcha_wait_seconds,
             min_delay_seconds=settings.instagram_min_delay_seconds,

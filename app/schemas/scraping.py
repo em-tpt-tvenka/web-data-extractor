@@ -216,12 +216,14 @@ _INSTAGRAM_REQUEST_EXAMPLE = {
             "include_videos": True,
             "include_engagement": True,
             "include_comments": True,
-            "max_comments_per_post": 50,
+            "max_comments_per_post": None,
             "include_product_specs": True,
             "perform_sentiment_analysis": True,
             "detect_influencer": True,
             "influencer_min_followers": 10000,
             "remove_duplicates": True,
+            "transcribe_videos": True,
+            "transcription_language": None,
         }
     },
 }

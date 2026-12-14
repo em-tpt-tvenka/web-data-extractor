@@ -57,16 +57,20 @@ def _is_comment(d: dict) -> bool:
 
 def iter_comments(payload: Any) -> Iterator[dict]:
     """Yield raw comment dicts found anywhere in ``payload`` (top-level comments
-    and their inline replies)."""
-    stack = [payload]
+    and their inline replies). A reply nested inside its comment's JSON gets
+    ``parent_comment_id`` set from that comment when it does not carry one."""
+    stack: list[tuple[Any, str | None]] = [(payload, None)]
     while stack:
-        node = stack.pop()
+        node, parent = stack.pop()
         if isinstance(node, dict):
             if _is_comment(node):
+                if parent and not node.get("parent_comment_id"):
+                    node["parent_comment_id"] = parent
                 yield node
-            stack.extend(v for k, v in node.items() if k not in ("user", "owner"))
+                parent = str(node.get("pk") or node.get("id") or "") or parent
+            stack.extend((v, parent) for k, v in node.items() if k not in ("user", "owner"))
         elif isinstance(node, list):
-            stack.extend(reversed(node))
+            stack.extend((v, parent) for v in reversed(node))
 
 
 def _is_profile(d: dict) -> bool:
@@ -345,6 +349,20 @@ def parse_comment(c: dict) -> dict:
         "reply_count": _first(_int(c.get("child_comment_count")), _edge_count(c, "edge_threaded_comments")),
         "parent_comment_id": str(c.get("parent_comment_id")) if c.get("parent_comment_id") else None,
     }
+
+
+def limit_comments(comments: list[dict], limit: int) -> list[dict]:
+    """The first ``limit`` top-level comments, each with all of its replies
+    (max_comments_per_post counts comments, not replies)."""
+    top = [c for c in comments if not c.get("parent_comment_id")][:limit]
+    kept_ids = {id(c) for c in top}
+    top_ids = {c.get("comment_id") for c in top}
+    out: list[dict] = []
+    for c in comments:
+        parent = c.get("parent_comment_id")
+        if (id(c) in kept_ids) if not parent else (parent in top_ids):
+            out.append(c)
+    return out
 
 
 def merge_comments(existing: list[dict], new: list[dict]) -> list[dict]:

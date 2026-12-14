@@ -15,9 +15,12 @@ from pydantic import BaseModel
 from app.core.config import settings
 from app.core.logging import get_logger
 from app.processing.collection_splitter import split_records
-from app.schemas.record import SocialMentionRecord
-from app.schemas.record import SOCIAL_ONLY_FIELDS, SocialMentionRecord, is_social_platform
-from app.schemas.record import STANDARD_SOCIAL_RECORD, SocialMentionRecord
+from app.schemas.record import (
+    SOCIAL_ONLY_FIELDS,
+    STANDARD_SOCIAL_RECORD,
+    SocialMentionRecord,
+    is_social_platform,
+)
 
 _log = get_logger("local_storage")
 
@@ -192,30 +195,37 @@ class LocalStorage:
         csv_file: bool | None = None,
         output_options: dict[str, Any] | None = None,
     ) -> dict[str, str]:
-        """Write the job's records to local files. Each format can be chosen per
-        job; None falls back to settings (export_json / export_excel; CSV off).
+        """Write the job's records to local files.
+
+        Formats: ``output_options["formats"]`` (Twitter requests) wins when
+        given; otherwise the per-job ``json_file`` / ``excel`` / ``csv_file``
+        flags (social request ``storage``), each falling back to settings
+        (export_json / export_excel; CSV off). Twitter always gets JSON + Excel.
 
         ``records`` may be SocialMentionRecord objects or already-dumped
         dicts (STORE-7: the orchestrator dumps .to_mongo() once and passes
         the same dicts here, to record_repository, and to
-        collections_repository instead of each re-dumping the same record)."""
+        collections_repository instead of each re-dumping the same record).
+        With ``output_options`` set, a failed write raises instead of only
+        being logged."""
         paths: dict[str, str] = {}
         requested_formats = set((output_options or {}).get("formats") or [])
-        use_requested_formats = bool(output_options and requested_formats)
-        export_json = "json" in requested_formats if use_requested_formats else settings.export_json
-        export_excel = "excel" in requested_formats if use_requested_formats else settings.export_excel
-        export_csv = "csv" in requested_formats
+        if output_options and requested_formats:
+            want_json = "json" in requested_formats
+            want_excel = "excel" in requested_formats
+            want_csv = "csv" in requested_formats
+        else:
+            want_json = settings.export_json if json_file is None else json_file
+            want_excel = settings.export_excel if excel is None else excel
+            want_csv = bool(csv_file)
         is_twitter = platform == "twitter"
         if is_twitter:
             # Same deliverables as every other platform: JSON + Excel always
             # (CSV additionally when the request asks for it).
-            export_json, export_excel = True, True
-        if not (export_json or export_excel or export_csv):
-        want_json = settings.export_json if json_file is None else json_file
-        want_excel = settings.export_excel if excel is None else excel
-        want_csv = bool(csv_file)
+            want_json, want_excel = True, True
         if not (want_json or want_excel or want_csv):
             return paths
+        strict = output_options is not None
 
         target = self.platform_dir(platform)
         target.mkdir(parents=True, exist_ok=True)
@@ -225,7 +235,7 @@ class LocalStorage:
         parts = [_safe(platform), stamp, _slug(label), _safe(run_id)]
         stem = "_".join(p for p in parts if p)
 
-        dicts = [r.to_mongo() for r in records]
+        dicts = [r.to_mongo() if isinstance(r, SocialMentionRecord) else r for r in records]
         if (
             not is_twitter
             and output_options
@@ -236,8 +246,10 @@ class LocalStorage:
                 (data.get("provenance") or {}).pop("ingestion_timestamp", None)
                 (data.get("lifecycle") or {}).pop("first_seen_at", None)
                 (data.get("lifecycle") or {}).pop("last_seen_at", None)
-        dicts = [r.to_mongo() if isinstance(r, SocialMentionRecord) else r for r in records]
-        if is_social_platform(platform):
+
+        if is_twitter:
+            columns = _STANDARD_SOCIAL_COLUMNS
+        elif is_social_platform(platform):
             columns = _RECORD_COLUMNS + (_extra_columns(dicts) if platform in _EXTRA_FIELD_PLATFORMS else [])
         else:  # e-commerce: no empty social-only columns (engagement, followers, hashtags...)
             social = tuple(f"{b}.{f}" for b, f in SOCIAL_ONLY_FIELDS)
@@ -257,44 +269,27 @@ class LocalStorage:
             except Exception as exc:
                 _log.error("event=export_json_failed platform=%s run_id=%s error=%s",
                            platform, run_id, exc)
-                if output_options is not None:
+                if strict:
                     raise
 
         if want_excel:
-        if export_excel:
             try:
-                paths["excel"] = self._write_excel(
-                    target / f"{stem}.xlsx",
-                    dicts,
-                    columns=_STANDARD_SOCIAL_COLUMNS if is_twitter else None,
-                    review_sheet=is_twitter,
-                )
-                paths["excel"] = self._write_excel(target / f"{stem}.xlsx", dicts, columns)
+                paths["excel"] = self._write_excel(target / f"{stem}.xlsx", dicts,
+                                                   columns=columns, review_sheet=is_twitter)
             except Exception as exc:
                 _log.error("event=export_excel_failed platform=%s run_id=%s error=%s",
                            platform, run_id, exc)
-                if output_options is not None:
-                    raise
-
-        if export_csv:
-            try:
-                paths["csv"] = self._write_csv(
-                    target / f"{stem}.csv",
-                    dicts,
-                    columns=_STANDARD_SOCIAL_COLUMNS if is_twitter else None,
-                )
-            except Exception as exc:
-                _log.error("event=export_csv_failed platform=%s run_id=%s error=%s",
-                           platform, run_id, exc)
-                if output_options is not None:
+                if strict:
                     raise
 
         if want_csv:
             try:
-                paths["csv"] = self._write_csv(target / f"{stem}.csv", dicts, columns)
+                paths["csv"] = self._write_csv(target / f"{stem}.csv", dicts, columns=columns)
             except Exception as exc:
                 _log.error("event=export_csv_failed platform=%s run_id=%s error=%s",
                            platform, run_id, exc)
+                if strict:
+                    raise
 
         if paths:
             _log.info("event=export_done platform=%s run_id=%s records=%d files=%s",
@@ -314,24 +309,6 @@ class LocalStorage:
         columns: list[str] | None = None,
         review_sheet: bool = False,
     ) -> str:
-        columns = columns or _RECORD_COLUMNS
-    def _write_csv(path: Path, dicts: list[dict], columns: list[str] | None = None) -> str:
-        """Same columns as the Excel sheet. utf-8-sig so Excel shows emoji /
-        non-Latin text correctly; nested values are JSON strings."""
-        columns = columns or _RECORD_COLUMNS
-        with path.open("w", encoding="utf-8-sig", newline="") as fh:
-            writer = csv.writer(fh)
-            writer.writerow(["product_name", *columns])
-            for data in dicts:
-                row = [_product_name(data), *(_get_by_path(data, col) for col in columns)]
-                writer.writerow(["" if v is None else
-                                 (v if isinstance(v, (str, int, float, bool))
-                                  else json.dumps(v, ensure_ascii=False, default=str))
-                                 for v in row])
-        return str(path)
-
-    @staticmethod
-    def _write_excel(path: Path, dicts: list[dict], columns: list[str] | None = None) -> str:
         columns = columns or _RECORD_COLUMNS
         wb = Workbook(write_only=True)
         ws = wb.create_sheet(title="records")
@@ -362,6 +339,10 @@ class LocalStorage:
 
     @staticmethod
     def _write_csv(path: Path, dicts: list[dict], columns: list[str] | None = None) -> str:
+        """Same columns as the Excel sheet. utf-8-sig so Excel shows emoji /
+        non-Latin text correctly; nested values are JSON strings; cells that
+        start with = + - @ are prefixed with ' so spreadsheet apps don't run
+        them as formulas."""
         record_columns = columns or _RECORD_COLUMNS
         with path.open("w", encoding="utf-8-sig", newline="") as fh:
             writer = csv.writer(fh)

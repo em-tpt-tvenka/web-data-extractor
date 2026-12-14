@@ -52,6 +52,11 @@ class InstagramOptions(BaseModel):
     detect_influencer: bool = True
     influencer_min_followers: int = Field(default=10_000, ge=0)
     remove_duplicates: bool = True
+    # Speech-to-text of reels / video posts via ElevenLabs (needs
+    # elevenlabs_api_key in .env; skipped with a warning without it).
+    transcribe_videos: bool = True
+    # ISO-639-1/3 code of the spoken language; None = ElevenLabs detects it.
+    transcription_language: str | None = None
     # Filters from the social request format (empty = no filter).
     content_types: list[str] = Field(default_factory=list)
     sentiment_filter: list[str] = Field(default_factory=list)
@@ -96,6 +101,8 @@ _FLAG_DOCS = {
     "perform_sentiment_analysis": "Classify caption and comment sentiment (positive/negative/neutral/mixed).",
     "detect_influencer": "Fetch author profiles and classify influencer tier (nano/micro/macro/mega) and sponsorship.",
     "remove_duplicates": "Drop posts found more than once in a run (same post, or identical caption reposts).",
+    "transcribe_videos": "Transcribe the speech in reels / video posts with ElevenLabs speech-to-text "
+                         "(needs elevenlabs_api_key; only posts kept in the output are transcribed).",
 }
 
 
@@ -125,6 +132,11 @@ def config_schema() -> PlatformConfigSchema:
             name="max_comments_per_post", label="Max comments per post", type=FieldType.integer,
             default=None, validation=ValidationRule(minimum=0),
             description="Empty = all comments and replies; 0 = none.",
+        ),
+        ConfigField(
+            name="transcription_language", label="Video transcription language", type=FieldType.string,
+            default=None,
+            description="Spoken language code (e.g. 'en', 'hi'); empty = detected automatically.",
         ),
         ConfigField(
             name="influencer_min_followers", label="Influencer minimum followers", type=FieldType.integer,

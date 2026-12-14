@@ -258,6 +258,34 @@ class _PostContext:
         videos = self.m.get("videos") if self.opts.include_videos else []
         return media_items(images, videos)
 
+    def transcripts(self) -> list[dict] | None:
+        """One entry per video of the post (ElevenLabs speech-to-text), or None
+        when the post was not transcribed. The video's URL is only repeated
+        here when include_videos allows video URLs in the output."""
+        raw = self.m.get("transcripts")
+        if raw is None or not self.opts.transcribe_videos:
+            return None
+        videos = self.m.get("videos") or []
+        out: list[dict] = []
+        for t in raw:
+            item = {
+                "video_index": t.get("video_index"),
+                "media_url": (videos[t["video_index"]]
+                              if self.opts.include_videos and isinstance(t.get("video_index"), int)
+                              and t["video_index"] < len(videos) else None),
+                "provider": "elevenlabs",
+                "status": t.get("status"),
+                "text": t.get("text"),
+                "language_code": t.get("language_code"),
+                "language_probability": t.get("language_probability"),
+                "duration_seconds": t.get("duration_seconds"),
+                "error": t.get("error"),
+            }
+            if self.opts.perform_sentiment_analysis and t.get("text"):
+                item["sentiment"] = sentiment_of(t["text"])
+            out.append(item)
+        return out
+
     def comments(self) -> tuple[list[dict], dict | None]:
         if not self.opts.include_comments:
             return [], None
@@ -291,24 +319,50 @@ class _PostContext:
                 item["sentiment"] = sentiment_of(text)
                 counts[item["sentiment"]] += 1
             out.append(item)
-        available = self.m.get("comment_count")
+        extracted = len(out)
         replies = sum(1 for c in out if c.get("parent_comment_id"))
+        nested = _nest_replies(out)
+        available = self.m.get("comment_count")
         summary = {
             "comments_available": available,
-            "comments_extracted": len(out),
-            "top_level_extracted": len(out) - replies,
+            "comments_extracted": extracted,
+            "top_level_extracted": extracted - replies,
             "replies_extracted": replies,
-            "coverage_percent": round(len(out) / available * 100, 1) if available else None,
+            "coverage_percent": round(extracted / available * 100, 1) if available else None,
             "collection_method": self.m.get("comments_source"),
         }
-        if available and len(out) < available and self.m.get("comments_source") == "api" \
+        if available and extracted < available and self.m.get("comments_source") == "api" \
                 and self.opts.max_comments_per_post is None:
             # Everything the API pages through was taken; the rest of Instagram's
             # count is comments it does not serve (filtered/hidden/restricted/deleted).
-            summary["not_served_by_instagram"] = available - len(out)
+            summary["not_served_by_instagram"] = available - extracted
         if self.opts.perform_sentiment_analysis:
             summary["sentiment_distribution"] = dict(counts)
-        return out, summary
+        return nested, summary
+
+
+def _nest_replies(items: list[dict]) -> list[dict]:
+    """Top-level comments, each with its replies under ``replies`` (oldest
+    first; [] when it has none). A reply whose parent comment was not
+    collected stays top-level, keeping its ``parent_comment_id`` so it is
+    not lost."""
+    top_by_id: dict[str, dict] = {}
+    for item in items:
+        if not item.get("parent_comment_id"):
+            item["replies"] = []
+            if item.get("review_id"):
+                top_by_id[item["review_id"]] = item
+    out: list[dict] = []
+    for item in items:
+        parent = top_by_id.get(item.get("parent_comment_id") or "")
+        if parent is not None:
+            item["review_type"] = "reply"
+            parent["replies"].append(item)
+        else:
+            out.append(item)
+    for parent in top_by_id.values():
+        parent["replies"].sort(key=lambda r: r.get("posted_at") or "")
+    return out
 
 
 def build_records(model: dict, request: ScrapeJobRequest, run_id: str) -> list[SocialMentionRecord]:
@@ -339,6 +393,10 @@ def _post_record(model: dict, request: ScrapeJobRequest, run_id: str) -> SocialM
     )
     if opts.perform_sentiment_analysis:
         content.sentiment = sentiment_of(ctx.text_for_analysis)
+    transcripts = ctx.transcripts()
+    if transcripts is not None:
+        content.transcripts = transcripts
+        content.transcript = " ".join(t["text"] for t in transcripts if t.get("text")) or None
     content.is_sponsored = ctx.sponsored
     content.content_types = ctx.content_types()
     if ctx.sponsored:

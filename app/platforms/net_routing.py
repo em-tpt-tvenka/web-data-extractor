@@ -123,7 +123,7 @@ async def open_routed_context(
     headless: bool,
     channel: str,
     profile_dir: str | None,
-    user_agent: str,
+    user_agent: str | None,
     launch_args: list[str],
     locale: str = "en-US",
     viewport: dict | None = None,

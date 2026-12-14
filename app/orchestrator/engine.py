@@ -34,6 +34,12 @@ def _now() -> datetime:
 # these -- it would do exactly the harm the error is raised to prevent.
 _NON_RETRYABLE_MARKERS = (
     "to avoid extending", "rate-limited", "cooldown", "run again after",
+    # The user closed the visible browser window: retrying would just reopen
+    # it against their wishes (instagram.engine.BROWSER_CLOSED_MESSAGE).
+    "browser window was closed",
+    # Instagram account checkpoint (risky email, suspended...): a retry lands
+    # on the same page again (instagram.engine.CHECKPOINT_MARKER).
+    "account checkpoint",
 )
 
 
@@ -221,6 +227,11 @@ class Orchestrator:
             request.platform.value, job_id, record_dicts, label=request.search.product,
             json_file=storage_opts.json_file if storage_opts else None,
             csv_file=storage_opts.csv if storage_opts else None,
+            output_options=(
+                request.output_options.model_dump()
+                if request.platform.value == "twitter" and request.output_options
+                else None
+            ),
         )
         if not use_mongo:
             written = len(records) if exports else 0
@@ -229,19 +240,6 @@ class Orchestrator:
                                     "(enable storage.json / storage.csv or export_excel)")
         if store is not None and exports.get("reviews"):
             store.discard_partial_file()
-            exports = self.local.export_records(
-                request.platform.value,
-                job_id,
-                records,
-                label=request.search.product,
-                output_options=(
-                    request.output_options.model_dump()
-                    if request.platform.value == "twitter" and request.output_options
-                    else None
-                ),
-            )
-            if store is not None and exports.get("reviews"):
-                store.discard_partial_file()
 
         await self.jobs.mark_status(
             job_id, JobStatus.completed, finished_at=_now(),
@@ -382,9 +380,6 @@ class Orchestrator:
 
         scope_ids = report_scope_ids(request.scraping_options.date_range)
 
-        source_ids = [r.source.source_item_id for r in records]
-        assigned = await self.records.existing_ids_by_source(tenant_id, platform, source_ids,
-                                                             enabled=use_mongo)
         by_platform: dict[str, list[SocialMentionRecord]] = {}
         for record in records:
             by_platform.setdefault(record.source.platform, []).append(record)
@@ -392,7 +387,8 @@ class Orchestrator:
         reused = 0
         for plat, plat_records in by_platform.items():
             source_ids = [r.source.source_item_id for r in plat_records]
-            assigned = await self.records.existing_ids_by_source(tenant_id, plat, source_ids)
+            assigned = await self.records.existing_ids_by_source(tenant_id, plat, source_ids,
+                                                                 enabled=use_mongo)
             for record in plat_records:
                 sid = record.source.source_item_id
                 existing = assigned.get(sid)

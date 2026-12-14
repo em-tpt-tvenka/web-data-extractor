@@ -80,17 +80,15 @@ def _upsert_op(doc: dict, now: str) -> UpdateOne:
     on_insert = {k: None for k, v in doc.items() if v is None}
     on_insert["first_seen_at"] = now
     update = {"$set": set_fields, "$setOnInsert": on_insert}
-    add_to_set: dict = {}
     if record_ids:
         # $push + $slice keeps only the most recent N instead of growing unbounded.
+        # (Don't also $addToSet this path: Mongo rejects two operators on one
+        # field with "would create a conflict at 'source_record_ids'".)
         update["$push"] = {
             "source_record_ids": {"$each": record_ids, "$slice": -_SOURCE_RECORD_IDS_CAP}
         }
-        add_to_set["source_record_ids"] = {"$each": record_ids}
     if linked_pids:
-        add_to_set["linked_product_ids"] = {"$each": linked_pids}
-    if add_to_set:
-        update["$addToSet"] = add_to_set
+        update["$addToSet"] = {"linked_product_ids": {"$each": linked_pids}}
     return UpdateOne({"_id": _id}, update, upsert=True)
 
 

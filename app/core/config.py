@@ -147,9 +147,25 @@ class Settings(BaseSettings):
     # Alternative to username/password that avoids login checkpoints: the
     # `sessionid` cookie copied from a browser where the account is logged in.
     instagram_sessionid: str | None = None
+    # Browser used for Instagram only (every other platform keeps
+    # browser_channel). "msedge" = installed Microsoft Edge, with its own
+    # profile dir (profile_base_dir/instagram_msedge) and its native user agent.
+    instagram_browser_channel: str = "chrome"
     instagram_min_delay_seconds: float = 3.0
     instagram_max_delay_seconds: float = 7.0
     instagram_max_comments_default: int = 50
+
+    # ElevenLabs speech-to-text, used to transcribe Instagram reels / videos
+    # (platform_options.instagram.transcribe_videos). Without an API key the
+    # transcription step is skipped with a warning; the scrape still runs.
+    elevenlabs_api_key: str | None = None
+    elevenlabs_base_url: str = "https://api.elevenlabs.io"
+    elevenlabs_stt_model: str = "scribe_v2"
+    elevenlabs_timeout_seconds: float = 300.0
+    # Videos larger than this are not downloaded / sent (reels are a few MB).
+    elevenlabs_max_video_mb: int = 200
+    # Videos transcribed at the same time.
+    elevenlabs_concurrency: int = 2
 
     # Twitter / X engine (social media scraping via dedicated dummy account
     # session). Sign in manually once in `twitter_profile_dir` (recommended) or
