@@ -4,10 +4,15 @@ import re
 
 from app.core.config import settings
 from app.core.periods import resolve_window
+from app.platforms import transcription
 from app.platforms.base import PlatformAdapter, ScrapeResult
 from app.platforms.twitter import mapper
 from app.platforms.twitter.analysis import normalize_brand
-from app.platforms.twitter.engine import TwitterEngine, TwitterEngineConfig
+from app.platforms.twitter.engine import (
+    TwitterEngine,
+    TwitterEngineConfig,
+    resolve_video_files,
+)
 from app.platforms.twitter.options import (
     TwitterOptions,
     TwitterSearchTab,
@@ -196,8 +201,6 @@ class TwitterAdapter(PlatformAdapter):
                 require_price=options.require_price,
                 target_accounts=options.target_accounts,
                 include_quote_tweets=options.include_quote_tweets,
-                transcribe_videos=options.transcribe_videos,
-                transcription_language=options.transcription_language,
             )
         )
         posts = await engine.run()
@@ -210,6 +213,26 @@ class TwitterAdapter(PlatformAdapter):
                 reverse=True,
             )
         warnings = list(engine.warnings)
+        # Posts whose video was only seen as a poster image get the real mp4
+        # (needed for media URLs and for transcription).
+        if options.include_videos and posts:
+            await resolve_video_files(posts)
+        # After every filter, so only posts that reach the output are sent to
+        # ElevenLabs (shared with Instagram: app/platforms/transcription.py).
+        transcription_stats = None
+        if options.transcribe_videos and posts:
+            transcription_stats = await transcription.transcribe_posts(
+                posts, language=options.transcription_language, platform="twitter"
+            )
+            if transcription_stats["stopped_reason"]:
+                warnings.append(
+                    f"video transcription stopped: {transcription_stats['stopped_reason']}"
+                )
+            if transcription_stats["failed"]:
+                warnings.append(
+                    f"video transcription failed for {transcription_stats['failed']} "
+                    f"of {transcription_stats['videos']} video(s)"
+                )
         if include_comments and posts:
             for post in posts:
                 reported = (post.get("engagement") or {}).get("comments") or 0
@@ -255,7 +278,9 @@ class TwitterAdapter(PlatformAdapter):
                     "specs_extracted": sum(1 for post in posts if post.get("specifications")),
                     "tweet_relevance": engine.relevance_stats,
                     "reply_collection": engine.reply_collection_stats,
-                    "video_transcription": engine.video_transcription_stats,
+                    "video_transcription": transcription_stats or "not_requested",
+                    "search": getattr(engine, "search_stats", {}),
+                    "timings_seconds": getattr(engine, "timings", {}),
                 },
                 "warnings": warnings,
             },

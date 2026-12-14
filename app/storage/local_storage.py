@@ -16,7 +16,6 @@ from app.core.config import settings
 from app.core.logging import get_logger
 from app.schemas.record import (
     SOCIAL_ONLY_FIELDS,
-    STANDARD_SOCIAL_RECORD,
     SocialMentionRecord,
     is_social_platform,
 )
@@ -102,7 +101,7 @@ _RECORD_COLUMNS: list[str] = _ordered_columns(_schema_columns(SocialMentionRecor
 
 # Platforms whose records carry useful extra (non-schema) fields - sentiment,
 # content types, influencer tier... - that get their own spreadsheet columns.
-_EXTRA_FIELD_PLATFORMS = {"instagram"}
+_EXTRA_FIELD_PLATFORMS = {"instagram", "twitter"}
 
 
 def _extra_columns(dicts: list[dict]) -> list[str]:
@@ -124,26 +123,6 @@ def _extra_columns(dicts: list[dict]) -> list[str]:
     for d in dicts:
         walk(d, "")
     return list(found)
-
-
-def _template_columns(template: dict, prefix: str = "") -> list[str]:
-    """Dotted leaf paths of a standard-record template; nested lists of
-    objects (media, brands, reviews, ...) stay one JSON column."""
-    columns: list[str] = []
-    for key, child in template.items():
-        col = f"{prefix}.{key}" if prefix else key
-        if isinstance(child, dict):
-            columns.extend(_template_columns(child, col))
-        else:
-            columns.append(col)
-    return columns
-
-
-# Twitter (standard social record) columns, in the agreed schema order.
-_STANDARD_SOCIAL_COLUMNS: list[str] = [
-    c for c in _template_columns(STANDARD_SOCIAL_RECORD) if c != "reviews"
-]
-_STANDARD_REVIEW_COLUMNS: list[str] = _template_columns(STANDARD_SOCIAL_RECORD["reviews"][0])
 
 
 def _get_by_path(data: dict, dotted: str) -> Any:
@@ -201,6 +180,10 @@ class LocalStorage:
         (Twitter requests), then the per-job ``json_file`` / ``excel`` /
         ``csv_file`` flags, then settings (export_json / export_excel; CSV off).
         Twitter always gets JSON + Excel.
+        Formats: ``output_options["formats"]`` wins when given; otherwise the
+        per-job ``json_file`` / ``excel`` / ``csv_file`` flags (social request
+        ``storage``), each falling back to settings (export_json /
+        export_excel; CSV off). The same rules apply to every platform.
 
         ``records`` may be SocialMentionRecord objects or already-dumped
         dicts (STORE-7: the orchestrator dumps .to_mongo() once and passes
@@ -216,11 +199,6 @@ class LocalStorage:
             want_json = settings.export_json if json_file is None else json_file
             want_excel = settings.export_excel if excel is None else excel
             want_csv = bool(csv_file)
-        is_twitter = platform == "twitter"
-        if is_twitter:
-            # Same deliverables as every other platform: JSON + Excel always
-            # (CSV additionally when the request asks for it).
-            want_json, want_excel = True, True
         if not (want_json or want_excel or want_csv):
             return paths
         # Failures are re-raised only when the request explicitly chose formats.
@@ -235,20 +213,14 @@ class LocalStorage:
         stem = "_".join(p for p in parts if p)
 
         dicts = [r.to_mongo() if isinstance(r, SocialMentionRecord) else r for r in records]
-        if (
-            not is_twitter
-            and output_options
-            and not output_options.get("include_scraping_timestamp", True)
-        ):
+        if output_options and not output_options.get("include_scraping_timestamp", True):
             for data in dicts:
                 (data.get("source") or {}).pop("collected_at", None)
                 (data.get("provenance") or {}).pop("ingestion_timestamp", None)
                 (data.get("lifecycle") or {}).pop("first_seen_at", None)
                 (data.get("lifecycle") or {}).pop("last_seen_at", None)
 
-        if is_twitter:
-            columns = _STANDARD_SOCIAL_COLUMNS
-        elif is_social_platform(platform):
+        if is_social_platform(platform):
             columns = _RECORD_COLUMNS + (_extra_columns(dicts) if platform in _EXTRA_FIELD_PLATFORMS else [])
         else:  # e-commerce: no empty social-only columns (engagement, followers, hashtags...)
             social = tuple(f"{b}.{f}" for b, f in SOCIAL_ONLY_FIELDS)
@@ -274,6 +246,7 @@ class LocalStorage:
                 )
                 paths["excel"] = self._write_excel(target / f"{stem}.xlsx", dicts,
                                                    columns=columns, review_sheet=is_twitter)
+                paths["excel"] = self._write_excel(target / f"{stem}.xlsx", dicts, columns=columns)
             except Exception as exc:
                 _log.error("event=export_excel_failed platform=%s run_id=%s error=%s",
                            platform, run_id, exc)
@@ -301,12 +274,7 @@ class LocalStorage:
         return str(path)
 
     @staticmethod
-    def _write_excel(
-        path: Path,
-        dicts: list[dict],
-        columns: list[str] | None = None,
-        review_sheet: bool = False,
-    ) -> str:
+    def _write_excel(path: Path, dicts: list[dict], columns: list[str] | None = None) -> str:
         columns = columns or _RECORD_COLUMNS
         wb = Workbook(write_only=True)
         ws = wb.create_sheet(title="records")
@@ -318,20 +286,6 @@ class LocalStorage:
                 _excel_cell(_product_name(data)),
                 *(_excel_cell(_get_by_path(data, col)) for col in columns),
             ])
-        if review_sheet:
-            # One row per embedded review/comment, linked back to its record.
-            rs = wb.create_sheet(title="reviews")
-            rs.freeze_panes = "A2"
-            rs.append(["record_id", "source_item_id", "source_url", *_STANDARD_REVIEW_COLUMNS])
-            for data in dicts:
-                source = data.get("source") or {}
-                for review in data.get("reviews") or []:
-                    rs.append([
-                        _excel_cell(data.get("_id")),
-                        _excel_cell(source.get("source_item_id")),
-                        _excel_cell(source.get("source_url")),
-                        *(_excel_cell(_get_by_path(review, col)) for col in _STANDARD_REVIEW_COLUMNS),
-                    ])
         wb.save(path)
         return str(path)
 

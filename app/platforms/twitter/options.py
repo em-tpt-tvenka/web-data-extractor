@@ -74,12 +74,12 @@ class TwitterOptions(BaseModel):
     filter_unrelated_tweets: bool = True
     filter_unrelated_replies: bool = False
     calculate_engagement_rate: bool = True
-    transcribe_videos: bool = True
-    transcription_language: str | None = None
     product_aliases: list[str] = Field(default_factory=list)
     synonyms: list[str] = Field(default_factory=list)
     industry: str | None = None
     include_quote_tweets: bool = False
+    transcribe_videos: bool = True
+    transcription_language: str | None = None
 
     model_config = {"extra": "forbid"}
 
@@ -261,10 +261,10 @@ def config_schema() -> PlatformConfigSchema:
         ),
         ConfigField(
             name="transcribe_videos",
-            label="Transcribe videos locally",
+            label="Transcribe videos",
             type=FieldType.boolean,
             default=True,
-            description="Download X-hosted video media and transcribe speech locally with the tiny Whisper model.",
+            description="Transcribe the speech in X videos with ElevenLabs speech-to-text (needs elevenlabs_api_key; only posts kept in the output are transcribed).",
         ),
         ConfigField(
             name="transcription_language",
