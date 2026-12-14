@@ -144,6 +144,7 @@ class ExtractionOptions(BaseModel):
     perform_sentiment_analysis: bool | None = None
     detect_influencers: bool | None = None
     remove_duplicates: bool | None = None
+    transcribe_videos: bool | None = None
 
     def resolved(self) -> dict[str, bool]:
         return {k: (True if v is None else bool(v)) for k, v in self.model_dump().items()}
@@ -182,6 +183,7 @@ class SocialScrapeRequest(_Lenient):
             "perform_sentiment_analysis": flags["perform_sentiment_analysis"],
             "detect_influencer": flags["detect_influencers"],
             "remove_duplicates": flags["remove_duplicates"],
+            "transcribe_videos": flags["transcribe_videos"],
             "content_types": [c.value for c in f.content_types],
             "sentiment_filter": [x.value for x in f.sentiment],
             "country": s.country,

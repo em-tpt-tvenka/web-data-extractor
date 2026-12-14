@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 from playwright.async_api import Page, async_playwright
 
@@ -116,6 +116,54 @@ class LoginRequired(RuntimeError):
     pass
 
 
+# Wording matched by orchestrator.engine._NON_RETRYABLE_MARKERS: a window the
+# user closed must not be reopened by an automatic retry.
+BROWSER_CLOSED_MESSAGE = ("the browser window was closed during the run; "
+                          "leave it open (minimizing is fine) while a job runs")
+
+
+# Instagram security pages that replace every page until the account owner
+# acts. "fixable": the owner can complete it in the browser (verify a code,
+# replace a risky email, log in again). "fatal": nothing to complete -- the
+# account itself is suspended/disabled. A checkpointed account still has its
+# sessionid cookie, so these are only visible from the page URL.
+_CHECKPOINTS_FATAL = {
+    "/accounts/suspended": "suspended",
+    "/accounts/disabled": "disabled",
+}
+_CHECKPOINTS_FIXABLE = {
+    "/accounts/update_risky_contactpoint": "asks to replace the account's email (\"Your email may not be secure\")",
+    "/accounts/confirm_email": "asks to confirm the account's email",
+    "/challenge": "asks to verify the account (security challenge)",
+    "/checkpoint": "asks to verify the account (security checkpoint)",
+    "/auth_platform/": "asks for a verification code",
+    "/accounts/login": "asks to log in again",
+}
+# Wording matched by orchestrator.engine._NON_RETRYABLE_MARKERS: retrying would
+# just land on the same checkpoint again.
+CHECKPOINT_MARKER = "account checkpoint"
+
+
+def checkpoint_kind(url: str) -> tuple[str, str] | None:
+    """("fatal"|"fixable", description) when ``url`` is an Instagram account
+    checkpoint page, else None."""
+    path = urlsplit(url or "").path
+    for prefix, label in _CHECKPOINTS_FATAL.items():
+        if path.startswith(prefix):
+            return "fatal", label
+    for prefix, label in _CHECKPOINTS_FIXABLE.items():
+        if path.startswith(prefix):
+            return "fixable", label
+    return None
+
+
+def _is_browser_closed(exc: BaseException) -> bool:
+    """Playwright's TargetClosedError (private class, so matched by name), or
+    any error saying the page/context/browser has been closed."""
+    return (exc.__class__.__name__ == "TargetClosedError"
+            or "has been closed" in str(exc))
+
+
 class RateLimited(RuntimeError):
     pass
 
@@ -129,7 +177,9 @@ class EngineConfig:
     sort_by: str = "relevance"
     include_comments: bool = True
     max_comments: int | None = None  # None = all comments
-    max_comment_pages: int = 200       # safety bound per post (~15 comments per page)
+    # Runaway guard only (~15 comments per page = 150k comments); paging
+    # normally ends when Instagram has no next page.
+    max_comment_pages: int = 10_000
     fetch_profiles: bool = True
     # Adapter filter: returns None to keep a post, or a short rejection reason.
     keep: Callable[[dict], str | None] | None = None
@@ -139,7 +189,7 @@ class EngineConfig:
     # Candidates visited at most = max_posts * this (bounds runtime on strict filters).
     candidate_factor: int = 4
     headless: bool = False
-    browser_channel: str = "chrome"
+    browser_channel: str = "msedge||chrome"
     chrome_profile_dir: str | None = None
     nav_timeout_ms: int = 90_000
     captcha_wait_seconds: int = 300
@@ -165,6 +215,7 @@ class InstagramEngine:
         self.rejected: dict[str, int] = {}
         self.failures: list[dict] = []
         self.aborted: str | None = None
+        self._kept: list[dict] = []  # posts kept so far (survives an aborted run)
         self.sources_scanned: dict[str, int] = {}
 
     # ── public ──────────────────────────────────────────────────────────
@@ -180,9 +231,13 @@ class InstagramEngine:
             async def _on_context(c):
                 await c.add_init_script(_STEALTH)
 
+            # Edge keeps its own user agent: a rotated Chrome UA would contradict
+            # the Edge client hints (sec-ch-ua) and look more bot-like.
+            user_agent = (None if cfg.browser_channel.startswith("msedge")
+                          else random_user_agent(UA))
             ctx, browser, route = await net_routing.open_routed_context(
                 pw, "instagram", headless=cfg.headless, channel=cfg.browser_channel,
-                profile_dir=cfg.chrome_profile_dir, user_agent=random_user_agent(UA),
+                profile_dir=cfg.chrome_profile_dir, user_agent=user_agent,
                 launch_args=launch_args, on_context=_on_context)
             _log.info("event=browser_launched route=%s", route.value)
             ctx.on("response", lambda resp: asyncio.ensure_future(self._on_response(resp)))
@@ -193,16 +248,24 @@ class InstagramEngine:
                 await self._discover(page)
                 _log.info("event=discovery_done candidates=%d", len(self.candidates))
                 kept = await self._visit_posts(page)
-            except LoginRequired as exc:
-                self.aborted = f"login_required: {exc}"
-                _log.error("event=login_required error=%s", exc)
-            except RateLimited as exc:
-                self.aborted = f"rate_limited: {exc}"
-                _log.error("event=rate_limited error=%s", exc)
-            except Exception as exc:  # keep whatever was collected
-                self.aborted = f"{exc.__class__.__name__}: {str(exc)[:200]}"
-                _log.exception("event=engine_error")
-                await self._save_debug(page, "error")
+            except Exception as exc:
+                # _visit_posts fills self._kept as it goes, so whatever was
+                # collected before the run broke is still returned.
+                kept = list(self._kept)
+                if _is_browser_closed(exc):
+                    self.aborted = f"browser_closed: {BROWSER_CLOSED_MESSAGE}"
+                    _log.error("event=browser_closed_by_user kept=%d msg=%s",
+                               len(kept), BROWSER_CLOSED_MESSAGE)
+                elif isinstance(exc, LoginRequired):
+                    self.aborted = f"login_required: {exc}"
+                    _log.error("event=login_required error=%s", exc)
+                elif isinstance(exc, RateLimited):
+                    self.aborted = f"rate_limited: {exc}"
+                    _log.error("event=rate_limited error=%s", exc)
+                else:
+                    self.aborted = f"{exc.__class__.__name__}: {str(exc)[:200]}"
+                    _log.exception("event=engine_error")
+                    await self._save_debug(page, "error")
             finally:
                 for closer in (ctx.close, browser.close if browser is not None else None):
                     if closer is None:
@@ -277,10 +340,14 @@ class InstagramEngine:
         cfg = self.cfg
         await self._goto(page, f"{BASE}/")
         await self._dismiss(page)
+        # A checkpointed account keeps its sessionid cookie, so "logged in" is
+        # only true once the home page is not a checkpoint (_check_blocked).
         if await self._logged_in(ctx):
             _log.info("event=session_ok")
+            await self._check_blocked(page)
             return page
         if cfg.session_id and await self._login_with_session_cookie(page, ctx):
+            await self._check_blocked(page)
             return page
         if cfg.username and cfg.password:
             _log.info("event=login_attempt user=%s", cfg.username)
@@ -330,7 +397,7 @@ class InstagramEngine:
                                 "BROWSER_HEADLESS=false and log in, or set INSTAGRAM_USERNAME/PASSWORD")
         _log.warning("event=login_wait seconds=%d msg=log in to Instagram (and finish any 2FA / "
                      "checkpoint) in the opened browser window", cfg.captcha_wait_seconds)
-        if "/accounts/login" not in page.url and "/challenge" not in page.url:
+        if checkpoint_kind(page.url) is None:  # already on a login/checkpoint page: stay there
             await self._goto(page, f"{BASE}/accounts/login/")
         # Poll the browser's cookies, not the tab: logging in can replace or
         # close the tab, which must not abort the run.
@@ -430,7 +497,7 @@ class InstagramEngine:
         before_posts = set(self.posts)
         if not await self._goto(page, url):
             return
-        await self._check_blocked(page)
+        await self._check_blocked(page, retry_url=url)
         await self._dismiss(page)
         rounds = max(1, self.cfg.max_pages)
         for _ in range(rounds):
@@ -458,6 +525,7 @@ class InstagramEngine:
     async def _visit_posts(self, page: Page) -> list[dict]:
         cfg = self.cfg
         kept: list[dict] = []
+        self._kept = kept  # same list: run() reads it if this loop raises
         for code, source in self.candidates:
             if len(kept) >= cfg.max_posts:
                 break
@@ -467,6 +535,9 @@ class InstagramEngine:
             except (LoginRequired, RateLimited):
                 raise
             except Exception as exc:
+                if _is_browser_closed(exc):
+                    raise  # every later post would fail the same way
+
                 self.failures.append({"shortcode": code, "error": f"{exc.__class__.__name__}: {str(exc)[:160]}"})
                 _log.error("event=post_failed shortcode=%s error=%s", code, exc)
                 continue
@@ -484,7 +555,8 @@ class InstagramEngine:
             if cfg.include_comments and cfg.max_comments != 0:
                 await self._load_comments(page, post)
                 if cfg.max_comments is not None:
-                    post["comments"] = (post.get("comments") or [])[: cfg.max_comments]
+                    post["comments"] = parsing.limit_comments(post.get("comments") or [],
+                                                              cfg.max_comments)
             if cfg.fetch_profiles:
                 post["author_profile"] = await self._author_profile(page, post)
             reason = cfg.keep_final(post) if cfg.keep_final else None
@@ -505,7 +577,7 @@ class InstagramEngine:
         self._current = code
         if not await self._goto(page, f"{BASE}/p/{code}/"):
             return self.posts.get(code)
-        await self._check_blocked(page)
+        await self._check_blocked(page, retry_url=f"{BASE}/p/{code}/")
         await page.wait_for_timeout(2500)
         post = self.posts.get(code)
         # Always read the post page's embedded JSON: grid/XHR sightings often lack
@@ -538,8 +610,10 @@ class InstagramEngine:
                 post["comments"] = parsing.merge_comments(post.get("comments") or [], fetched)
                 post["comments_source"] = "api"
                 return
+        # Fallback: keep pressing "load more" until 3 rounds bring nothing new
+        # (500 rounds is only a runaway guard).
         stall = 0
-        for _ in range(12):
+        for _ in range(500):
             have = len(post.get("comments") or [])
             if limit is not None and have >= limit:
                 return
@@ -551,57 +625,108 @@ class InstagramEngine:
         post["comments_source"] = "page_scroll"
 
     async def _fetch_all_comments(self, page: Page, media_id: str, limit: int | None) -> list[dict] | None:
-        """Top-level comments (min_id paging) then replies (child_comments,
-        head and tail cursors). None when the first API call fails."""
-        out: list[dict] = []
-        parents: list[tuple[str, int]] = []
-        cursor = None
-        for page_no in range(self.cfg.max_comment_pages):
-            url = f"{BASE}/api/v1/media/{media_id}/comments/?can_support_threading=true&permalink_enabled=false"
-            if cursor:
-                url += f"&min_id={quote(cursor)}"
-            data = await self._fetch_json(page, url)
+        """Top-level comments (min_id paging), then every reply of each kept
+        comment (child_comments, head and tail cursors). ``limit`` caps the
+        top-level comments only: a kept comment always comes with all of its
+        replies. None when the first API call fails."""
+        top: list[dict] = []
+        seen_ids: set[str] = set()
+        reply_counts: dict[str, int] = {}
+        base = f"{BASE}/api/v1/media/{media_id}/comments/?can_support_threading=true&permalink_enabled=false"
+        # Instagram pages comments in both directions: next_min_id (with
+        # has_more_headload_comments) and next_max_id (with has_more_comments);
+        # which one it sends depends on the post. Follow every cursor until no
+        # page is left or pages stop bringing new comments.
+        queue: list[str] = [""]
+        tried: set[str] = set()
+        empty_pages = 0
+        page_no = 0
+        while queue and page_no < self.cfg.max_comment_pages:
+            q = queue.pop(0)
+            if q in tried:
+                continue
+            tried.add(q)
+            data = await self._fetch_json(page, base + q)
             if data is None:
-                return None if page_no == 0 else out
+                if page_no == 0:
+                    return None
+                # A failed page (rate limit, hiccup): wait and try it once more.
+                await asyncio.sleep(random.uniform(4.0, 7.0))
+                data = await self._fetch_json(page, base + q)
+                if data is None:
+                    _log.warning("event=comments_page_failed media_id=%s collected=%d", media_id, len(top))
+                    continue
+            page_no += 1
+            new = 0
             for raw in data.get("comments") or []:
-                out.append(parsing.parse_comment(raw))
+                c = parsing.parse_comment(raw)
+                key = c.get("comment_id") or f"{c.get('username')}|{c.get('text')}"
+                if key in seen_ids:
+                    continue
+                seen_ids.add(key)
+                top.append(c)
+                new += 1
                 if raw.get("child_comment_count"):
-                    parents.append((str(raw.get("pk")), int(raw["child_comment_count"])))
-            if limit is not None and len(out) >= limit:
-                return out[:limit]
-            cursor = data.get("next_min_id")
-            if not cursor:
+                    reply_counts[str(raw.get("pk"))] = int(raw["child_comment_count"])
+            if limit is not None and len(top) >= limit:
+                top = top[:limit]
                 break
+            empty_pages = 0 if new else empty_pages + 1
+            if empty_pages >= 3:
+                break
+            if data.get("next_max_id") and data.get("has_more_comments", True):
+                queue.append(f"&max_id={quote(str(data['next_max_id']))}")
+            if data.get("next_min_id") and data.get("has_more_headload_comments", True):
+                queue.append(f"&min_id={quote(str(data['next_min_id']))}")
             await asyncio.sleep(random.uniform(0.8, 1.6))
-        for parent_id, expected in parents:
-            if limit is not None and len(out) >= limit:
-                break
-            out.extend(await self._fetch_replies(page, media_id, parent_id, expected))
-        return out[:limit] if limit is not None else out
+        _log.info("event=comments_paged media_id=%s pages=%d top_level=%d expected_total=%s",
+                  media_id, page_no, len(top), (data or {}).get("comment_count") if page_no else None)
+        out = list(top)
+        for c in top:
+            expected = reply_counts.get(c.get("comment_id") or "")
+            if expected:
+                out.extend(await self._fetch_replies(page, media_id, c["comment_id"], expected))
+        return out
 
     async def _fetch_replies(self, page: Page, media_id: str, parent_id: str, expected: int) -> list[dict]:
+        """Every reply of one comment, paged with both child cursors until
+        Instagram has no more (``expected`` is only used in the log)."""
         replies: list[dict] = []
+        reply_ids: set[str] = set()
         params, seen = [""], set()
-        for _ in range(max(1, min(50, expected // 3 + 2))):
-            if not params:
-                break
+        empty_pages = 0
+        while params and len(seen) < self.cfg.max_comment_pages:
             q = params.pop(0)
             if q in seen:
                 continue
             seen.add(q)
-            data = await self._fetch_json(
-                page, f"{BASE}/api/v1/media/{media_id}/comments/{parent_id}/child_comments/{q}")
+            url = f"{BASE}/api/v1/media/{media_id}/comments/{parent_id}/child_comments/{q}"
+            data = await self._fetch_json(page, url)
             if data is None:
-                break
+                await asyncio.sleep(random.uniform(3.0, 5.0))
+                data = await self._fetch_json(page, url)
+                if data is None:
+                    break
+            new = 0
             for raw in data.get("child_comments") or []:
                 c = parsing.parse_comment(raw)
+                key = c.get("comment_id") or f"{c.get('username')}|{c.get('text')}"
+                if key in reply_ids:
+                    continue
+                reply_ids.add(key)
                 c["parent_comment_id"] = c.get("parent_comment_id") or parent_id
                 replies.append(c)
+                new += 1
+            empty_pages = 0 if new else empty_pages + 1
+            if empty_pages >= 3:
+                break
             if data.get("has_more_tail_child_comments") and data.get("next_max_child_cursor"):
                 params.append(f"?max_id={quote(str(data['next_max_child_cursor']))}")
             if data.get("has_more_head_child_comments") and data.get("next_min_child_cursor"):
                 params.append(f"?min_id={quote(str(data['next_min_child_cursor']))}")
             await asyncio.sleep(random.uniform(0.5, 1.0))
+        if len(replies) < expected:
+            _log.info("event=replies_short parent=%s got=%d expected=%d", parent_id, len(replies), expected)
         return replies
 
     async def _author_profile(self, page: Page, post: dict) -> dict | None:
@@ -630,7 +755,7 @@ class InstagramEngine:
         self._current = None  # profile payloads must not be read as comments
         if not await self._goto(page, f"{BASE}/{quote(username)}/"):
             return self.profiles.get(key)
-        await self._check_blocked(page)
+        await self._check_blocked(page, retry_url=f"{BASE}/{quote(username)}/")
         try:
             await page.wait_for_selector('header, meta[property="og:description"]', timeout=10_000)
         except Exception:
@@ -657,20 +782,19 @@ class InstagramEngine:
                 await page.wait_for_timeout(3000 * (i + 1))
         return False
 
-    async def _check_blocked(self, page: Page) -> None:
-        url = page.url
-        if "/accounts/login" in url or "/challenge" in url:
-            if self.cfg.headless:
-                raise LoginRequired(f"redirected to {url}")
-            _log.warning("event=checkpoint_wait url=%s seconds=%d msg=complete the check in the browser",
-                         url, self.cfg.captcha_wait_seconds)
-            waited = 0
-            while waited < self.cfg.captcha_wait_seconds:
-                await page.wait_for_timeout(5000)
-                waited += 5
-                if "/accounts/login" not in page.url and "/challenge" not in page.url:
-                    return
-            raise LoginRequired(f"stuck on {page.url}")
+    async def _check_blocked(self, page: Page, retry_url: str | None = None) -> None:
+        """Raise / wait when Instagram shows an account checkpoint or a rate
+        limit instead of the requested page. After a checkpoint is completed
+        in the visible window Instagram lands on its home page, so
+        ``retry_url`` (the page that was wanted) is opened again."""
+        kind = checkpoint_kind(page.url)
+        if kind is not None:
+            await self._wait_out_checkpoint(page, *kind)
+            if retry_url:
+                await self._goto(page, retry_url)
+                if checkpoint_kind(page.url) is not None:  # a second checkpoint in a row
+                    await self._wait_out_checkpoint(page, *checkpoint_kind(page.url))
+                    await self._goto(page, retry_url)
         try:
             text = await page.locator("body").inner_text(timeout=4000)
         except Exception:
@@ -678,6 +802,29 @@ class InstagramEngine:
         if _RATE_LIMIT_RE.search(text[:3000]):
             await self._save_debug(page, "rate_limited")
             raise RateLimited("Instagram asked to wait before continuing")
+
+    async def _wait_out_checkpoint(self, page: Page, severity: str, label: str) -> None:
+        url = page.url
+        await self._save_debug(page, "checkpoint")
+        if severity == "fatal":
+            raise LoginRequired(f"{CHECKPOINT_MARKER}: Instagram has {label} this account ({url}); "
+                                "use a different scraping account")
+        if self.cfg.headless:
+            raise LoginRequired(f"{CHECKPOINT_MARKER}: Instagram {label} ({url}); open the account in a "
+                                "normal browser and complete it, or run with BROWSER_HEADLESS=false")
+        _log.warning("event=checkpoint_wait url=%s seconds=%d msg=Instagram %s - complete it in the "
+                     "opened browser window; the run continues by itself afterwards",
+                     url, self.cfg.captcha_wait_seconds, label)
+        waited = 0
+        while waited < self.cfg.captcha_wait_seconds:
+            await page.wait_for_timeout(5000)
+            waited += 5
+            if checkpoint_kind(page.url) is None:
+                _log.info("event=checkpoint_cleared waited=%ds", waited)
+                await page.wait_for_timeout(2000)
+                return
+        raise LoginRequired(f"{CHECKPOINT_MARKER}: Instagram {label} and it was not completed within "
+                            f"{self.cfg.captcha_wait_seconds}s ({page.url})")
 
     async def _fetch_json(self, page: Page, url: str):
         data = await self._eval(page, _JS_FETCH_JSON, None, [url, _IG_APP_ID])
