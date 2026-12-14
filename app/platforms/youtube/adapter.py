@@ -16,6 +16,15 @@ from app.schemas.scraping import ScrapeJobRequest
 _log = get_logger("youtube.adapter")
 
 
+def _headless(options: YouTubeOptions) -> bool:
+    """Request option first, then youtube_headless, then browser_headless."""
+    if options.headless is not None:
+        return options.headless
+    if settings.youtube_headless is not None:
+        return settings.youtube_headless
+    return settings.browser_headless
+
+
 def _transcripts_found(videos: list[dict[str, Any]]) -> int:
     return sum(1 for v in videos if (v.get("transcript") or {}).get("available"))
 
@@ -37,10 +46,8 @@ class YouTubeAdapter(PlatformAdapter):
             request.search.brand,
             request.search.keywords,
         )
-        max_videos = options.max_videos or min(
-            request.scraping_options.max_products,
-            max(1, settings.youtube_max_videos),
-        )
+        # No cap unless one is configured: the date range bounds the search.
+        max_videos = options.max_videos or settings.youtube_max_videos
         cfg = self._engine_config(query, request, options, max_videos=max_videos)
         engine = YouTubeEngine(cfg)
         videos = await engine.run()
@@ -154,7 +161,7 @@ class YouTubeAdapter(PlatformAdapter):
         request: ScrapeJobRequest,
         options: YouTubeOptions,
         *,
-        max_videos: int,
+        max_videos: int | None,
     ) -> YouTubeEngineConfig:
         window_start, window_end = resolve_window(request.scraping_options.date_range)
         return YouTubeEngineConfig(
@@ -189,7 +196,7 @@ class YouTubeAdapter(PlatformAdapter):
                 if options.include_replies is not None
                 else settings.youtube_include_replies
             ),
-            headless=settings.browser_headless,
+            headless=_headless(options),
             browser_channel=settings.browser_channel,
             chrome_profile_dir=settings.profile_for("youtube"),
             nav_timeout_ms=settings.nav_timeout_ms,

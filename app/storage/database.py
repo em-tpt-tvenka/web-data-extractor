@@ -5,6 +5,10 @@ import asyncio
 from motor.motor_asyncio import AsyncIOMotorClient, AsyncIOMotorDatabase
 
 from app.core.config import settings
+from app.core.logging import get_logger
+
+_log = get_logger("database")
+_host_logged = False
 
 # One Motor client per live event loop, keyed by the loop object itself (not
 # id(loop), which a closed-and-GC'd loop could reuse). Celery runs each task
@@ -33,7 +37,7 @@ def get_client() -> AsyncIOMotorClient:
             return client
     kwargs: dict = {"serverSelectionTimeoutMS": settings.mongo_timeout_ms}
     if settings.mongo_uri.startswith("mongodb+srv://"):
-        # Atlas: use certifi's CA bundle (Windows' store can miss the chain).
+        # Atlas (mongodb+srv) needs a CA bundle on Windows Pythons.
         try:
             import certifi
 
@@ -42,6 +46,13 @@ def get_client() -> AsyncIOMotorClient:
             pass
     client = AsyncIOMotorClient(settings.mongo_uri, **kwargs)
     _clients.append((loop, client))
+    global _host_logged
+    if not _host_logged:
+        # Host and database only (credentials stripped), so a process pointed at
+        # the wrong MongoDB is visible in the API and worker logs.
+        _host_logged = True
+        host = settings.mongo_uri.split("@")[-1].split("/")[0].split("?")[0]
+        _log.info("event=mongo_connect host=%s db=%s", host, settings.mongo_db)
     return client
 
 def get_db() -> AsyncIOMotorDatabase:

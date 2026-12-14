@@ -14,7 +14,6 @@ from pydantic import BaseModel
 
 from app.core.config import settings
 from app.core.logging import get_logger
-from app.processing.collection_splitter import split_records
 from app.schemas.record import (
     SOCIAL_ONLY_FIELDS,
     STANDARD_SOCIAL_RECORD,
@@ -195,22 +194,21 @@ class LocalStorage:
         csv_file: bool | None = None,
         output_options: dict[str, Any] | None = None,
     ) -> dict[str, str]:
-        """Write the job's records to local files.
+        """Write the job's records to local files: one JSON and one Excel
+        workbook (plus CSV when asked for).
 
-        Formats: ``output_options["formats"]`` (Twitter requests) wins when
-        given; otherwise the per-job ``json_file`` / ``excel`` / ``csv_file``
-        flags (social request ``storage``), each falling back to settings
-        (export_json / export_excel; CSV off). Twitter always gets JSON + Excel.
+        Format choice, highest priority first: ``output_options["formats"]``
+        (Twitter requests), then the per-job ``json_file`` / ``excel`` /
+        ``csv_file`` flags, then settings (export_json / export_excel; CSV off).
+        Twitter always gets JSON + Excel.
 
         ``records`` may be SocialMentionRecord objects or already-dumped
         dicts (STORE-7: the orchestrator dumps .to_mongo() once and passes
         the same dicts here, to record_repository, and to
-        collections_repository instead of each re-dumping the same record).
-        With ``output_options`` set, a failed write raises instead of only
-        being logged."""
+        collections_repository instead of each re-dumping the same record)."""
         paths: dict[str, str] = {}
         requested_formats = set((output_options or {}).get("formats") or [])
-        if output_options and requested_formats:
+        if requested_formats:
             want_json = "json" in requested_formats
             want_excel = "excel" in requested_formats
             want_csv = "csv" in requested_formats
@@ -225,6 +223,7 @@ class LocalStorage:
             want_json, want_excel = True, True
         if not (want_json or want_excel or want_csv):
             return paths
+        # Failures are re-raised only when the request explicitly chose formats.
         strict = output_options is not None
 
         target = self.platform_dir(platform)
@@ -259,13 +258,9 @@ class LocalStorage:
             # A single JSON file per job: the full normalized records (the
             # "full-record array" reference format) with embedded reviews.
             # The DB still writes products/retailers/reviews/social_users to
-            # their own tables via the splitter; when social-platform users are
-            # present we also export a dedicated *_users.json file.
+            # their own tables via the splitter.
             try:
                 paths["json"] = self._write_json(target / f"{stem}.json", dicts)
-                social_users = split_records(dicts).get("social_users") or []
-                if social_users:
-                    paths["users_json"] = self._write_json(target / f"{stem}_users.json", social_users)
             except Exception as exc:
                 _log.error("event=export_json_failed platform=%s run_id=%s error=%s",
                            platform, run_id, exc)
@@ -274,6 +269,9 @@ class LocalStorage:
 
         if want_excel:
             try:
+                paths["excel"] = self._write_excel(
+                    target / f"{stem}.xlsx", dicts, columns=columns, review_sheet=is_twitter,
+                )
                 paths["excel"] = self._write_excel(target / f"{stem}.xlsx", dicts,
                                                    columns=columns, review_sheet=is_twitter)
             except Exception as exc:
@@ -341,8 +339,7 @@ class LocalStorage:
     def _write_csv(path: Path, dicts: list[dict], columns: list[str] | None = None) -> str:
         """Same columns as the Excel sheet. utf-8-sig so Excel shows emoji /
         non-Latin text correctly; nested values are JSON strings; cells that
-        start with = + - @ are prefixed with ' so spreadsheet apps don't run
-        them as formulas."""
+        start with = + - @ are prefixed with ' so spreadsheets don't run them."""
         record_columns = columns or _RECORD_COLUMNS
         with path.open("w", encoding="utf-8-sig", newline="") as fh:
             writer = csv.writer(fh)
@@ -353,7 +350,8 @@ class LocalStorage:
                     *(_excel_cell(_get_by_path(data, col)) for col in record_columns),
                 ]
                 writer.writerow([
-                    "'" + value if isinstance(value, str) and value.startswith(("=", "+", "-", "@"))
+                    "" if value is None
+                    else "'" + value if isinstance(value, str) and value.startswith(("=", "+", "-", "@"))
                     else value
                     for value in values
                 ])

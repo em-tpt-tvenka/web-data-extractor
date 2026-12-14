@@ -186,10 +186,36 @@ def _comment_summary(
     }
 
 
-def _review_from_comment(c: dict[str, Any], parent_product_id: str | None) -> dict[str, Any]:
-    """A comment in the e-commerce ``reviews[]`` field layout. Fields a YouTube
-    comment has no equivalent for (rating, title, verified purchase, variant…)
-    are null; YouTube-only details follow the standard review fields."""
+def _date_only(value: str | None) -> str | None:
+    return str(value)[:10] if value else None
+
+
+def _reply_from_comment(r: dict[str, Any]) -> dict[str, Any]:
+    """One reply nested under its parent comment's ``replies`` list.
+    YouTube shows no repost or view count on a comment, so those are null."""
+    return {
+        "reply_id": r.get("comment_id"),
+        "reply_author_name": r.get("author_name"),
+        "reply_author_username": r.get("author_username"),
+        "reply_text": r.get("text"),
+        "posted_date": _date_only(r.get("published_at")),
+        "like_count": r.get("like_count") or 0,
+        "comment_count": r.get("reply_count") or 0,
+        "repost_count": None,
+        "view_count": None,
+    }
+
+
+def _review_from_comment(
+    c: dict[str, Any],
+    parent_product_id: str | None,
+    replies: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """A top-level comment in the e-commerce ``reviews[]`` field layout, with
+    its replies nested in ``replies``. Fields a YouTube comment has no
+    equivalent for (rating, title, verified purchase, variant, reposts,
+    views…) are null; YouTube-only details follow the standard review fields."""
+    replies = replies or []
     return {
         # ── standard e-commerce review fields ──
         "reviewer_name": c.get("author_name"),
@@ -197,9 +223,14 @@ def _review_from_comment(c: dict[str, Any], parent_product_id: str | None) -> di
         "title": None,
         "review_text": c.get("text"),
         "verified_purchase": None,
-        "posted_date": c.get("published_at"),
+        "posted_date": _date_only(c.get("published_at")),
         "posted_relative": c.get("published_relative"),
         "helpful_count": c.get("like_count") or 0,
+        "like_count": c.get("like_count") or 0,
+        # Replies YouTube reports for the comment (at least the ones collected).
+        "comment_count": max(int(c.get("reply_count") or 0), len(replies)),
+        "repost_count": None,
+        "view_count": None,
         "review_id": c.get("comment_id"),
         "reviewer_location": None,
         "country_code": None,
@@ -218,9 +249,6 @@ def _review_from_comment(c: dict[str, Any], parent_product_id: str | None) -> di
         # ── YouTube-only fields ──
         "review_type": "youtube_comment",
         "reviewer_type": "creator" if c.get("author_is_creator") else "commenter",
-        "is_reply": bool(c.get("is_reply")),
-        "parent_comment_id": c.get("parent_comment_id"),
-        "reply_count": c.get("reply_count") or 0,
         "reviewer_username": c.get("author_username"),
         "reviewer_channel_id": c.get("author_channel_id"),
         "reviewer_profile_url": c.get("author_channel_url"),
@@ -230,7 +258,23 @@ def _review_from_comment(c: dict[str, Any], parent_product_id: str | None) -> di
         "review_url": c.get("url"),
         "hashtags": c.get("hashtags") or [],
         "sentiment": c.get("sentiment"),
+        "replies": [_reply_from_comment(r) for r in replies],
     }
+
+
+def _nested_reviews(
+    comments: list[dict[str, Any]], parent_product_id: str | None
+) -> list[dict[str, Any]]:
+    """Top-level comments as ``reviews``, each carrying its own replies."""
+    replies_by_parent: dict[str, list[dict[str, Any]]] = {}
+    for c in comments:
+        if c.get("is_reply") and c.get("parent_comment_id"):
+            replies_by_parent.setdefault(str(c["parent_comment_id"]), []).append(c)
+    return [
+        _review_from_comment(c, parent_product_id, replies_by_parent.get(str(c.get("comment_id")), []))
+        for c in comments
+        if not c.get("is_reply")
+    ]
 
 
 def _review_summary(cs: dict[str, Any]) -> dict[str, Any]:
@@ -379,7 +423,7 @@ def _video_record(
         quality=QualityBlock(),
         lifecycle=LifecycleBlock(first_seen_at=scraped_at, last_seen_at=scraped_at),
         review_summary=_review_summary(comment_summary or {}),
-        reviews=[_review_from_comment(c, linked_pid) for c in comments],
+        reviews=_nested_reviews(comments, linked_pid),
         **extras,
     )
 
@@ -397,11 +441,20 @@ def build_records(
     Fields YouTube has no equivalent for are null."""
     window = resolve_window(request.scraping_options.date_range)
     all_comments = video.get("comments") or []
-    kept: list[dict[str, Any]] = []
-    for c in all_comments:
-        pub_date = parse_date(_published_date_str(c.get("published_at")))
-        if in_window(pub_date, window):
-            kept.append(c)
+
+    def _in_range(c: dict[str, Any]) -> bool:
+        return in_window(parse_date(_published_date_str(c.get("published_at"))), window)
+
+    # The date range applies to comments and replies alike. A reply is kept
+    # only under a kept parent comment, since it is shown nested inside it.
+    kept_top_ids = {
+        str(c.get("comment_id")) for c in all_comments if not c.get("is_reply") and _in_range(c)
+    }
+    kept = [
+        c for c in all_comments
+        if _in_range(c)
+        and (not c.get("is_reply") or str(c.get("parent_comment_id")) in kept_top_ids)
+    ]
 
     langs = detect_languages([c.get("text") for c in kept])
     embedded = [_embedded_comment(c, lang) for c, lang in zip(kept, langs)]

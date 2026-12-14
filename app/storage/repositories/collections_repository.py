@@ -82,8 +82,8 @@ def _upsert_op(doc: dict, now: str) -> UpdateOne:
     update = {"$set": set_fields, "$setOnInsert": on_insert}
     if record_ids:
         # $push + $slice keeps only the most recent N instead of growing unbounded.
-        # (Don't also $addToSet this path: Mongo rejects two operators on one
-        # field with "would create a conflict at 'source_record_ids'".)
+        # (Not also $addToSet on the same field: MongoDB rejects one update that
+        # touches a path twice - "would create a conflict" - so the whole write failed.)
         update["$push"] = {
             "source_record_ids": {"$each": record_ids, "$slice": -_SOURCE_RECORD_IDS_CAP}
         }
@@ -102,13 +102,23 @@ class CollectionsRepository:
         return get_db()
 
     async def ensure_indexes(self) -> None:
+        """Create the collection indexes. An index that cannot be built (for
+        example a unique index over older documents that already contain
+        duplicates) is logged and skipped: it must not stop the other
+        collections - YouTube videos, social users... - from being saved."""
         db = self._db
         key = id(db.client)
         if key in self._indexed_dbs:
             return
         for name, specs in _INDEXES.items():
             for keys, opts in specs:
-                await db[name].create_index(keys, **opts)
+                try:
+                    await db[name].create_index(keys, **opts)
+                except PyMongoError as exc:
+                    _log.warning(
+                        "event=collection_index_skipped collection=%s index=%s error=%s",
+                        name, opts.get("name"), str(exc)[:300],
+                    )
         self._indexed_dbs.add(key)
 
     async def _bulk_upsert(self, collection: str, docs: list[dict]) -> dict:

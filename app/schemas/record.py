@@ -39,23 +39,6 @@ from app.schemas.review import (
 
 SCHEMA_VERSION = "1.0"
 
-# Social-media platforms. Records from every other (e-commerce) platform leave
-# out the social-only fields below - they are always empty there (no likes,
-# shares, reposts, views, followers, hashtags or @mentions on a product page).
-SOCIAL_PLATFORMS = frozenset({"instagram", "facebook", "youtube", "x", "twitter", "tiktok",
-                              "linkedin", "reddit"})
-SOCIAL_ONLY_FIELDS: tuple[tuple[str, str], ...] = (
-    ("metrics", "engagement"),
-    ("metrics", "author_followers"),
-    ("metrics", "reach"),
-    ("content", "hashtags"),
-    ("content", "mentions"),
-)
-
-
-def is_social_platform(platform: str | None) -> bool:
-    return (platform or "").lower() in SOCIAL_PLATFORMS
-
 # Standard social-mention output shape (the reference record agreed for social
 # platforms). A record is projected onto it key-for-key: every key below is
 # always present, in this order, and nothing outside it is emitted. ``None``
@@ -200,6 +183,23 @@ def project_standard_social_record(data: dict[str, Any]) -> dict[str, Any]:
     return _project(STANDARD_SOCIAL_RECORD, data)
 
 
+# Social-media platforms. Records from every other (e-commerce) platform leave
+# out the social-only fields below - they are always empty there (no likes,
+# shares, reposts, views, followers, hashtags or @mentions on a product page).
+SOCIAL_PLATFORMS = frozenset({"instagram", "facebook", "youtube", "x", "twitter", "tiktok",
+                              "linkedin", "reddit"})
+SOCIAL_ONLY_FIELDS: tuple[tuple[str, str], ...] = (
+    ("metrics", "engagement"),
+    ("metrics", "author_followers"),
+    ("metrics", "reach"),
+    ("content", "hashtags"),
+    ("content", "mentions"),
+)
+
+
+def is_social_platform(platform: str | None) -> bool:
+    return (platform or "").lower() in SOCIAL_PLATFORMS
+
 class TenantBlock(BaseModel):
     model_config = ConfigDict(extra="allow")
 
@@ -288,7 +288,7 @@ class SocialMentionRecord(BaseModel):
         if d.get("location") is None:
             d.pop("location", None)
         if (d.get("source") or {}).get("platform") == "twitter":
-            # Twitter emits the agreed standard social record, key for key.
+            # Twitter exports the agreed standard social shape key-for-key.
             return project_standard_social_record(d)
         if not is_social_platform(self.source.platform):
             for block, field in SOCIAL_ONLY_FIELDS:
@@ -319,15 +319,11 @@ class SocialMentionRecord(BaseModel):
                 if isinstance(d.get(blk), dict):
                     d[blk] = {k: v for k, v in d[blk].items() if v is not None}
             if isinstance(d.get("metrics"), dict):
-                # engagement is exempt: its keys (likes, comments, shares, views,
-                # reactions) are part of the standard social shape, so they stay
-                # even when null (null = the platform did not report it).
-                metrics = {k: v for k, v in d["metrics"].items()
-                           if v is not None or k == "engagement"}
-                if not isinstance(metrics.get("engagement"), dict):
-                    metrics["engagement"] = {}
-                for key in STANDARD_SOCIAL_RECORD["metrics"]["engagement"]:
-                    metrics["engagement"].setdefault(key, None)
+                metrics = {k: v for k, v in d["metrics"].items() if v is not None}
+                if isinstance(metrics.get("engagement"), dict):
+                    metrics["engagement"] = {
+                        k: v for k, v in metrics["engagement"].items() if v is not None
+                    }
                 d["metrics"] = metrics
         else:
             if entities.get("user") is None:

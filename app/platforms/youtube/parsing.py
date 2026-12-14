@@ -356,6 +356,12 @@ def parse_comment_thread(
     return out
 
 
+def parse_reply_item(item: dict[str, Any], video_id: str, parent_comment_id: str) -> dict[str, Any]:
+    """One reply from ``comments.list?parentId=...`` (Data API), in the same
+    shape as the replies ``parse_comment_thread`` returns."""
+    return _parse_single_comment(item, video_id, parent_comment_id=parent_comment_id, reply_count=0)
+
+
 def normalize_pw_video(
     video_id: str,
     raw: dict[str, Any],
