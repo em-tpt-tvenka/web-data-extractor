@@ -37,9 +37,22 @@ def _product_id_of(d: dict) -> str | None:
     return pe.get("product_id") or src.get("parent_item_id")
 
 
+_VALID_LABELS = {"positive", "negative", "mixed", "neutral", "unclassified"}
+
+
+def _platform_label(sentiment: Any) -> str | None:
+    """A label the platform's own classifier already put on the item, e.g.
+    YouTube's ``{"label": "positive", "score": ...}`` (its emoji / slang /
+    Telugu / Hindi-aware classifier). Reusing it keeps one comment's label the
+    same in every collection instead of recomputing a different one."""
+    label = sentiment.get("label") if isinstance(sentiment, dict) else sentiment
+    return label if isinstance(label, str) and label in _VALID_LABELS else None
+
+
 def _row(
     *, row_id: str, review_id: str, record: dict, text: str | None,
     rating: Any, review_date: Any, language: str | None, computed_at: str,
+    label: str | None = None,
 ) -> ReviewSentiment | None:
     text = (text or "").strip()
     if not text:
@@ -48,7 +61,7 @@ def _row(
         rating = float(rating) if rating is not None else None
     except (TypeError, ValueError):
         rating = None
-    sentiment = classify(rating, text)
+    sentiment = label or classify(rating, text)
     source = record.get("source") or {}
     tenant = record.get("tenant") or {}
     taxonomy = record.get("taxonomy") or {}
@@ -84,6 +97,7 @@ def _embedded_rows(record: dict, record_id: str, items: list[dict], computed_at:
             text=item.get("review_text") or item.get("text"), rating=item.get("rating"),
             review_date=item.get("posted_date") or item.get("posted_at"),
             language=item.get("language"), computed_at=computed_at,
+            label=_platform_label(item.get("sentiment")),
         )
         if row is not None:
             rows.append(row)
@@ -104,11 +118,18 @@ def rows_for_records(records: list[dict]) -> list[ReviewSentiment]:
         if record.get("record_type") != RECORD_TYPE_LISTING:
             content = record.get("content") or {}
             metrics = record.get("metrics") or {}
+            # YouTube: the post text is the video description, already
+            # labelled by YouTube's classifier in sentiment_summary.
+            # (With no description the mapper uses the title as the text.)
+            summary = record.get("sentiment_summary") or {}
+            if content.get("text") and content.get("text") == content.get("title"):
+                summary = {"description_sentiment": summary.get("title_sentiment")}
             row = _row(
                 row_id=f"{record_id}:post", review_id=str(record_id), record=record,
                 text=content.get("text"), rating=(metrics.get("rating") or {}).get("value"),
                 review_date=(record.get("source") or {}).get("published_at"),
                 language=content.get("language"), computed_at=computed_at,
+                label=_platform_label(content.get("sentiment") or summary.get("description_sentiment")),
             )
             if row is not None:
                 rows.append(row)
