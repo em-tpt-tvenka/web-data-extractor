@@ -173,7 +173,7 @@ def config_schema() -> PlatformConfigSchema:
             label="Remove duplicates",
             type=FieldType.boolean,
             default=True,
-            description="Deduplicate repeated search cards by tweet ID; different tweets with identical text remain separate.",
+            description="Compatibility setting; repeated search cards are always deduplicated by tweet ID regardless of this value (a tweet ID is the record's key). Different tweets with identical text remain separate.",
         ),
         ConfigField(
             name="scrape_account_details",

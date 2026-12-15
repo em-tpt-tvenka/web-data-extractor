@@ -127,15 +127,36 @@ def _reviews(post: dict, post_id: str, window, now: datetime) -> tuple[list[dict
     A comment is a direct reply to the post. Any deeper reply (to a comment,
     or to a reply of a comment) is nested under the top-level comment its
     thread starts from. A reply whose thread start was not collected stays a
-    review entry of its own so it is not lost.
+    review entry of its own so it is not lost, but it is counted as a reply,
+    not as a comment.
+
+    Ads are never reviews: entries marked promoted, and any "reply" older
+    than the post (X ids grow with time, so a real reply is always newer than
+    its post), are dropped.
     """
     kept: list[tuple[dict, str | None]] = []
     seen: set[str] = set()
     before_filter = 0
     outside = 0
-    for reply in post.get("comments") or []:
+    comments = list(post.get("comments") or [])
+    ads: set[str] = set()
+    for reply in comments:
         reply_id = str(reply.get("review_id") or "")
-        if not reply_id or reply_id == post_id or reply_id in seen:
+        if reply.get("is_promoted") or reply.get("promoted") or (
+            reply_id.isdigit() and post_id.isdigit() and int(reply_id) < int(post_id)
+        ):
+            ads.add(reply_id)
+    # Replies to an ad (or to a reply of an ad) belong to the ad, not the post.
+    parents = {str(r.get("review_id") or ""): str(r.get("parent_id") or "") for r in comments}
+    for reply_id in list(parents):
+        current, chain = reply_id, 0
+        while current and current not in ads and chain < 50:
+            current, chain = parents.get(current, ""), chain + 1
+        if current in ads:
+            ads.add(reply_id)
+    for reply in comments:
+        reply_id = str(reply.get("review_id") or "")
+        if not reply_id or reply_id == post_id or reply_id in seen or reply_id in ads:
             continue
         seen.add(reply_id)
         before_filter += 1
@@ -165,12 +186,15 @@ def _reviews(post: dict, post_id: str, window, now: datetime) -> tuple[list[dict
     out: list[dict] = []
     by_id: dict[str, dict] = {}
     nested: list[tuple[str, dict, str | None]] = []
+    orphans = 0  # replies to a comment that was not collected
     for reply, posted_at in kept:
         reply_id = str(reply["review_id"])
         root = thread_root(reply_id)
         if root is not None and root != reply_id:
             nested.append((root, reply, posted_at))
             continue
+        if root is None:
+            orphans += 1
         review = {
             "reviewer_name": _handle(reply.get("author_handle")),
             "rating": None,
@@ -214,8 +238,10 @@ def _reviews(post: dict, post_id: str, window, now: datetime) -> tuple[list[dict
     counts = {
         "before_filter": before_filter,
         "outside": outside,
-        "top_level": len(out),
-        "nested": nested_count,
+        # direct comments on the post (comparable to X's reply count)
+        "top_level": len(out) - orphans,
+        # every reply inside a comment's thread, plus orphaned replies
+        "nested": nested_count + orphans,
     }
     return out, counts
 
@@ -334,6 +360,10 @@ def build_records(
         if is_verified is None:
             is_verified = post.get("author_verified")
 
+        # total_reviews is X's own reply count for the post (read from the post
+        # page when it is opened). X counts only direct replies to the post,
+        # so it compares with top_level_reviews; reviews_collected also counts
+        # the replies inside each comment's thread and can be larger.
         review_summary = {
             "average_rating": None,
             "total_reviews": engagement.get("comments"),

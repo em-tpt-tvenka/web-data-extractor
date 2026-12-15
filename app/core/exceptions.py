@@ -22,6 +22,12 @@ class ScrapingError(AppError):
     status_code = 502
     code = "scraping_failed"
 
+class JobCancelledError(AppError):
+    """Raised from inside a running job (e.g. a long login wait) when its
+    cancellation was requested; the orchestrator marks the job cancelled."""
+    status_code = 409
+    code = "job_cancelled"
+
 class PlatformNotImplementedError(AppError):
     status_code = 501
     code = "platform_not_implemented"
