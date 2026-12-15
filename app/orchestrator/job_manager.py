@@ -29,19 +29,14 @@ _log = get_logger("job_manager")
 
 _INLINE_TASKS: set[asyncio.Task] = set()
 
-# Cooperative cancellation. A job already running isn't killed outright (its
-# browser/DB-write state could be left inconsistent) -- its job_id is recorded
-# here, and the orchestrator's own retry loop / safe processing boundaries
-# observe it at the next checkpoint and stop there instead.
-_CANCEL_REQUESTED: set[str] = set()
-
-
-def cancel_requested(job_id: str) -> bool:
-    return job_id in _CANCEL_REQUESTED
-
-
-def clear_cancel_requested(job_id: str) -> None:
-    _CANCEL_REQUESTED.discard(job_id)
+# Cooperative cancellation flags live in app.orchestrator.cancellation (shared
+# with the worker process through Redis); re-exported here for old imports.
+from app.orchestrator.cancellation import (  # noqa: E402,F401
+    _CANCEL_REQUESTED,
+    cancel_requested,
+    clear_cancel_requested,
+    request_cancel,
+)
 
 class JobManager:
     def __init__(self) -> None:
@@ -123,7 +118,7 @@ class JobManager:
             )
             _log.info("event=job_cancelled_before_start job_id=%s", job_id)
         else:
-            _CANCEL_REQUESTED.add(job_id)
+            await request_cancel(job_id)
             _log.info("event=job_cancel_requested job_id=%s", job_id)
         return await self.get_job(job_id)
 

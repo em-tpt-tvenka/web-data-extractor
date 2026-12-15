@@ -19,15 +19,19 @@ from __future__ import annotations
 import argparse
 import asyncio
 import re
+from collections.abc import Awaitable, Callable
 
 from playwright.async_api import BrowserContext, Page, async_playwright
 
 from app.core.config import settings
-from app.core.exceptions import ScrapingError
+from app.core.exceptions import JobCancelledError, ScrapingError
 from app.core.logging import get_logger
 from app.platforms.browser_launch import with_chrome_fallback
 
 _log = get_logger("twitter.auth")
+
+# Async check "was this job cancelled?" (None: not run as a job, e.g. the CLI).
+StopCheck = Callable[[], Awaitable[bool]] | None
 
 _CHALLENGE_RE = re.compile(
     r"arkose|captcha|are you a human|verify your identity|suspicious|unusual login|"
@@ -123,6 +127,7 @@ async def _wait_for_manual_auth(
     *,
     timeout_seconds: int,
     reason: str,
+    should_stop: StopCheck = None,
 ) -> bool:
     _log.warning(
         "event=twitter_manual_auth_wait reason=%s timeout_s=%d "
@@ -135,6 +140,11 @@ async def _wait_for_manual_auth(
         if await is_logged_in(page, ctx):
             _log.info("event=twitter_manual_auth_success")
             return True
+        if should_stop is not None and await should_stop():
+            # Cooperative cancellation: a cancelled job must not sit here
+            # for the rest of captcha_wait_seconds.
+            _log.info("event=twitter_manual_auth_cancelled reason=%s", reason)
+            raise JobCancelledError("job cancelled while waiting for X sign-in")
         await asyncio.sleep(2.0)
     return False
 
@@ -149,6 +159,7 @@ async def login_with_credentials(
     email: str | None = None,
     headless: bool = True,
     captcha_wait_seconds: int = 300,
+    should_stop: StopCheck = None,
 ) -> bool:
     """Sign into X using dummy account credentials on `/i/flow/login`."""
     login_url = f"{base_url.rstrip('/')}/i/flow/login"
@@ -200,7 +211,8 @@ async def login_with_credentials(
                 "once in the persistent profile."
             )
         return await _wait_for_manual_auth(
-            page, ctx, timeout_seconds=captcha_wait_seconds, reason="login_challenge"
+            page, ctx, timeout_seconds=captcha_wait_seconds, reason="login_challenge",
+            should_stop=should_stop,
         )
 
     await pass_input.fill(password)
@@ -230,7 +242,8 @@ async def login_with_credentials(
             )
         return False
     return await _wait_for_manual_auth(
-        page, ctx, timeout_seconds=captcha_wait_seconds, reason="post_password_unresolved"
+        page, ctx, timeout_seconds=captcha_wait_seconds, reason="post_password_unresolved",
+        should_stop=should_stop,
     )
 
 
@@ -246,6 +259,7 @@ async def ensure_authenticated(
     ct0: str | None = None,
     headless: bool = True,
     captcha_wait_seconds: int = 300,
+    should_stop: StopCheck = None,
 ) -> bool:
     """Ensure the browser context has an authenticated dummy Twitter session."""
     if auth_token and ct0:
@@ -276,12 +290,14 @@ async def ensure_authenticated(
             email=email,
             headless=headless,
             captcha_wait_seconds=captcha_wait_seconds,
+            should_stop=should_stop,
         )
 
     if not headless:
         await page.goto(f"{base_url.rstrip('/')}/i/flow/login", wait_until="domcontentloaded")
         return await _wait_for_manual_auth(
-            page, ctx, timeout_seconds=captcha_wait_seconds, reason="no_active_session"
+            page, ctx, timeout_seconds=captcha_wait_seconds, reason="no_active_session",
+            should_stop=should_stop,
         )
 
     _log.warning("event=twitter_unauthenticated_headless")

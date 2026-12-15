@@ -4,6 +4,7 @@ import asyncio
 import random
 import re
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -25,7 +26,7 @@ from app.core.exceptions import ScrapingError
 from app.core.logging import get_logger
 from app.platforms.browser import proxy_settings, random_user_agent
 from app.platforms.browser_launch import with_chrome_fallback
-from app.platforms.twitter.auth import ensure_authenticated
+from app.platforms.twitter.auth import ensure_authenticated, has_auth_cookies
 from app.platforms.twitter.analysis import (
     account_post_counts,
     classify_account,
@@ -46,6 +47,36 @@ window.chrome = { runtime: {} };
 """
 
 _GRAPHQL_BODY_TIMEOUT_S = 20.0
+# Reply pages opened per post to collect replies to replies (each ~5-10 s).
+_MAX_SUB_THREAD_VISITS = 20
+# GraphQL caches keep everything X sends (sidebars and suggestions too), so
+# they are bounded: past this many entries the least recently updated ones
+# are dropped. Far above what one job needs (max_comments_per_post is 5000).
+_MAX_GQL_TWEETS = 20_000
+# Longest reply chain followed when checking a reply belongs to a post
+# (matches mapper.thread_root).
+_MAX_PARENT_WALK = 50
+_MAX_GQL_USERS = 20_000
+
+
+class _BoundedDict(OrderedDict):
+    """dict that keeps at most ``max_items`` entries, dropping the least
+    recently written one first; ``evicted`` counts the drops."""
+
+    def __init__(self, max_items: int):
+        super().__init__()
+        self.max_items = max_items
+        self.evicted = 0
+
+    def __setitem__(self, key, value) -> None:
+        if key in self:
+            self.move_to_end(key)
+        super().__setitem__(key, value)
+        while len(self) > self.max_items:
+            self.popitem(last=False)
+            self.evicted += 1
+# Reply pages opened per post to collect replies to replies (each ~5-10 s).
+_MAX_SUB_THREAD_VISITS = 20
 
 _TWITTER_HOSTS = {"x.com", "www.x.com", "twitter.com", "www.twitter.com", "t.co", "mobile.twitter.com"}
 
@@ -220,6 +251,18 @@ def _snowflake_time(post_id: str | int | None) -> str | None:
     )
 
 
+# --- Undocumented public endpoint ----------------------------------------
+# NOTE: this is the ONLY place in the Twitter scraper that does not use the
+# logged-in browser / GraphQL flow. resolve_video_files() calls X's public
+# embed endpoint (the one embedded tweets on other sites use) with a token
+# reverse-engineered from X's embed widget (_syndication_token). Neither the
+# endpoint nor the token is documented, so X can change or remove them
+# without notice. Breakage is made visible, not silent: lookups are counted
+# in run_meta (execution_meta.actual.video_url_resolution) and the job gets a
+# warning when every lookup fails. If that warning starts appearing, check
+# the endpoint and token here first. Only the media URLs depend on it: the
+# post itself still comes from the normal flow, and a failed lookup leaves
+# the post exactly as scraped (the video just cannot be transcribed).
 _SYNDICATION_URL = "https://cdn.syndication.twimg.com/tweet-result"
 _VIDEO_HOST = "video.twimg.com"
 
@@ -230,7 +273,8 @@ def _is_video_file(url: str | None) -> bool:
 
 
 def _syndication_token(post_id: str) -> str:
-    """Token X's embed widget sends with tweet-result:
+    """Token X's embed widget sends with tweet-result (reverse-engineered,
+    undocumented; see the note above _SYNDICATION_URL):
     ``((id / 1e15) * Math.PI).toString(36).replace(/(0+|\\.)/g, '')``."""
     value = (int(post_id) / 1e15) * 3.141592653589793
     digits = "0123456789abcdefghijklmnopqrstuvwxyz"
@@ -248,15 +292,17 @@ def _syndication_token(post_id: str) -> str:
     return re.sub(r"(0+|\.)", "", text)
 
 
-async def resolve_video_files(posts: list[dict[str, Any]]) -> int:
+async def resolve_video_files(posts: list[dict[str, Any]]) -> dict[str, int]:
     """Replace video poster images with the real mp4 files.
 
     When X's GraphQL response for a post is not captured, the page only plays
     the video as a ``blob:`` stream, so the scraper can keep just the poster
     image (pbs.twimg.com). That is not a video file and cannot be
     transcribed. For those posts the mp4 variants are read from X's public
-    embed endpoint (the one embedded tweets use). Returns how many posts were
-    fixed; posts it cannot resolve are left as they were.
+    embed endpoint (the one embedded tweets use; undocumented, see the note
+    above _SYNDICATION_URL). Posts it cannot resolve are left as they were.
+    Returns counts: attempted, resolved, failed (request/response errors) and
+    no_video_found (answered, but without an mp4).
     """
     import httpx
 
@@ -266,10 +312,11 @@ async def resolve_video_files(posts: list[dict[str, Any]]) -> int:
         and post.get("videos")
         and not all(_is_video_file(url) for url in post["videos"])
     ]
+    stats = {"attempted": len(pending), "resolved": 0, "failed": 0, "no_video_found": 0}
     if not pending:
-        return 0
+        return stats
 
-    async def fetch(client: httpx.AsyncClient, post: dict[str, Any]) -> bool:
+    async def fetch(client: httpx.AsyncClient, post: dict[str, Any]) -> str:
         post_id = str(post["post_id"])
         try:
             resp = await client.get(
@@ -279,8 +326,10 @@ async def resolve_video_files(posts: list[dict[str, Any]]) -> int:
             resp.raise_for_status()
             data = resp.json()
         except Exception as exc:  # noqa: BLE001 - best effort, post keeps its poster
-            _log.info("twitter_video_resolve_failed", post_id=post_id, error=str(exc))
-            return False
+            _log.warning(
+                "event=twitter_video_resolve_failed post_id=%s error=%s", post_id, exc
+            )
+            return "failed"
         files: list[tuple[str, str | None]] = []
         for item in data.get("mediaDetails") or []:
             if item.get("type") != "video":
@@ -293,7 +342,7 @@ async def resolve_video_files(posts: list[dict[str, Any]]) -> int:
                 best = max(mp4s, key=lambda v: v.get("bitrate") or 0)
                 files.append((best["url"], item.get("media_url_https")))
         if not files:
-            return False
+            return "no_video_found"
         posters = [url for url in post["videos"] if not _is_video_file(url)]
         kept = [url for url in post["videos"] if _is_video_file(url)]
         post["videos"] = list(dict.fromkeys([*kept, *(url for url, _ in files)]))
@@ -307,11 +356,11 @@ async def resolve_video_files(posts: list[dict[str, Any]]) -> int:
                     break
                 media["thumbnail_url"] = media.get("url") or thumb
                 media["url"] = url
-        return True
+        return "resolved"
 
     sem = asyncio.Semaphore(4)
 
-    async def guarded(client: httpx.AsyncClient, post: dict[str, Any]) -> bool:
+    async def guarded(client: httpx.AsyncClient, post: dict[str, Any]) -> str:
         async with sem:
             return await fetch(client, post)
 
@@ -319,7 +368,9 @@ async def resolve_video_files(posts: list[dict[str, Any]]) -> int:
         timeout=20, headers={"User-Agent": random_user_agent()}, follow_redirects=True
     ) as client:
         results = await asyncio.gather(*(guarded(client, p) for p in pending))
-    return sum(results)
+    for outcome in results:
+        stats[outcome] += 1
+    return stats
 
 
 def _legacy_view(node: dict[str, Any]) -> dict[str, Any]:
@@ -393,6 +444,12 @@ _NEW_UI_SNAPSHOT_JS = r"""
       verified: !!(author && author.querySelector('[aria-label*="Verified"]')),
       text: textEl ? (textEl.innerText || '').trim() : '',
       counts_label: counts ? counts.getAttribute('aria-label') : null,
+      // With every count at zero X renders no counts group, but each action
+      // button still says "0 Replies. Reply", "0 reposts. Repost", ...
+      action_label: Array.from(article.querySelectorAll('button[aria-label]'))
+        .map(b => b.getAttribute('aria-label') || '')
+        .filter(l => /^\d[\d,.]*\s*[KMB]?\s+(repl|repost|retweet|quote|like|bookmark|view)/i.test(l))
+        .join(', ') || null,
       images: media.map(n => n.src).filter(Boolean),
       alts: media.map(n => n.alt).filter(a => a && a !== 'Image'),
       videos: videos.map(v => {
@@ -439,6 +496,18 @@ def _profile_counts_from_links(links: list[dict[str, str]], handle: str) -> dict
     }
 
 
+class TwitterSessionError(ScrapingError):
+    """The X session itself stopped working (logged out, account locked or
+    suspended): every further page would fail the same way, so the job stops
+    instead of reporting each post as unavailable."""
+
+
+# URLs X redirects to when the session is gone or the account is restricted.
+_SESSION_LOST_URL_MARKERS = (
+    "/i/flow/login", "/login", "/account/access", "/account/suspended", "/i/flow/consent",
+)
+
+
 @dataclass(frozen=True)
 class TwitterEngineConfig:
     search_text: str
@@ -458,7 +527,6 @@ class TwitterEngineConfig:
     include_videos: bool
     include_engagement: bool
     include_product_urls: bool
-    remove_duplicates: bool
     include_comments: bool
     max_comments_per_post: int
     include_reviews: bool
@@ -485,15 +553,27 @@ class TwitterEngineConfig:
     require_price: bool = False
     target_accounts: list[str] = field(default_factory=list)
     include_quote_tweets: bool = False
+    # The job this engine runs for; lets long waits (manual X sign-in) stop
+    # when the job is cancelled. None outside a job.
+    run_id: str | None = None
 
 
 class TwitterEngine:
     def __init__(self, config: TwitterEngineConfig):
         self.cfg = config
         self.warnings: list[str] = []
-        self._gql_tweets: dict[str, dict[str, Any]] = {}
-        self._gql_users: dict[str, dict[str, Any]] = {}
+        self._gql_tweets: dict[str, dict[str, Any]] = _BoundedDict(_MAX_GQL_TWEETS)
+        self._gql_users: dict[str, dict[str, Any]] = _BoundedDict(_MAX_GQL_USERS)
         self._graphql_tasks: set[asyncio.Task] = set()
+        # GraphQL responses that arrived too late or never finished; reported
+        # in the run metadata so missing data is visible, not silent.
+        self.graphql_stats = {
+            "responses_ingested": 0,
+            "body_timeouts": 0,
+            "unreadable_bodies": 0,
+            "flush_waits_timed_out": 0,
+            "cancelled_at_close": 0,
+        }
         self.relevance_stats = {
             "evaluated": 0,
             "accepted": 0,
@@ -519,6 +599,25 @@ class TwitterEngine:
         self.timings: dict[str, float] = {}
         # Commenter profile pages opened this run (see _commenter_profile).
         self._commenter_profile_visits = 0
+        self.commenter_profile_stats = {
+            "from_reply_data": 0,
+            "pages_opened": 0,
+            "skipped_over_cap": 0,
+            "page_cap_per_job": self._MAX_COMMENTER_PROFILE_VISITS,
+        }
+        # Set once a 401/403 was checked and the session was still valid.
+        self._session_verified = False
+
+    def _cancel_check(self):
+        run_id = getattr(self.cfg, "run_id", None)
+        if not run_id:
+            return None
+        from app.orchestrator.cancellation import is_cancel_requested
+
+        async def check() -> bool:
+            return await is_cancel_requested(run_id)
+
+        return check
 
     def _mark_phase(self, phase: str, started: float) -> None:
         elapsed = time.monotonic() - started - sum(self.timings.values())
@@ -566,14 +665,18 @@ class TwitterEngine:
                     raise ScrapingError(
                         f"X returned HTTP {response.status} for tweet {tweet_id or 'search'} after 3 attempts."
                     )
+                if response and response.status in {401, 403}:
+                    await self._raise_if_session_lost(page, response.status)
                 if response and response.status in {401, 403, 404}:
                     raise ScrapingError(
                         f"X returned HTTP {response.status}; tweet {tweet_id or 'search'} is unavailable."
                     )
                 current_url = (getattr(page, "url", "") or "").casefold()
                 if "/i/flow/login" in current_url or current_url.rstrip("/").endswith("/login"):
-                    raise ScrapingError(
-                        f"X displayed a login wall while loading tweet {tweet_id or 'search'}."
+                    raise TwitterSessionError(
+                        f"X displayed a login wall while loading tweet {tweet_id or 'search'}; "
+                        "the X session is no longer logged in. Re-authenticate with "
+                        "`python -m app.platforms.twitter.auth`."
                     )
                 return response
             except PlaywrightError as exc:
@@ -589,6 +692,58 @@ class TwitterEngine:
         if last_error is not None:
             raise last_error
         return None
+
+    async def _raise_if_session_lost(self, page: Page, status: int) -> None:
+        """A 401/403 means either this tweet is restricted (deleted,
+        protected, withheld) or the session itself was dropped or blocked.
+        Tell them apart once: if the session is gone, stop the whole job with
+        one clear error instead of a warning per post."""
+        url = (getattr(page, "url", "") or "").casefold()
+        reason = None
+        if any(marker in url for marker in _SESSION_LOST_URL_MARKERS):
+            reason = f"X redirected to {url}"
+        else:
+            ctx = getattr(page, "context", None)
+            if ctx is not None and not await has_auth_cookies(ctx, self.cfg.base_url):
+                reason = "the auth_token cookie is gone"
+            elif ctx is not None and not self._session_verified:
+                reason = await self._probe_session(ctx)
+                if reason is None:
+                    self._session_verified = True
+        if reason:
+            _log.error("event=twitter_session_lost status=%d reason=%s", status, reason)
+            raise TwitterSessionError(
+                f"X returned HTTP {status} and the X session is no longer valid ({reason}). "
+                "The account may be logged out, locked or suspended; re-authenticate with "
+                "`python -m app.platforms.twitter.auth`."
+            )
+
+    async def _probe_session(self, ctx) -> str | None:
+        """Open the home timeline in a separate tab: it only loads for a
+        working session. Returns why the session is unusable, or None."""
+        probe = None
+        try:
+            probe = await ctx.new_page()
+            response = await probe.goto(
+                f"{self.cfg.base_url.rstrip('/')}/home", wait_until="domcontentloaded"
+            )
+            await probe.wait_for_timeout(1500)
+            url = (probe.url or "").casefold()
+            if any(marker in url for marker in _SESSION_LOST_URL_MARKERS):
+                return f"the home timeline redirected to {url}"
+            if response is not None and response.status in {401, 403}:
+                return f"the home timeline returned HTTP {response.status}"
+            return None
+        except PlaywrightError as exc:
+            # Network trouble is not proof the session is gone.
+            _log.warning("event=twitter_session_probe_failed error=%s", exc)
+            return None
+        finally:
+            if probe is not None:
+                try:
+                    await probe.close()
+                except PlaywrightError:
+                    pass
 
     def _attach_graphql_listener(self, page: Page) -> None:
         if not hasattr(page, "on"):
@@ -617,7 +772,12 @@ class TwitterEngine:
                 payload = await asyncio.wait_for(
                     response.json(), timeout=_GRAPHQL_BODY_TIMEOUT_S
                 )
+            except asyncio.TimeoutError:
+                self.graphql_stats["body_timeouts"] += 1
+                _log.info("event=twitter_graphql_body_timeout url=%s", url)
+                return
             except Exception as exc:
+                self.graphql_stats["unreadable_bodies"] += 1
                 # Empty / truncated bodies happen (navigation away, 204-like
                 # replies); nothing to ingest, not an error worth a warning.
                 _log.debug(
@@ -627,6 +787,7 @@ class TwitterEngine:
                 )
                 return
             self._ingest_graphql_node(payload)
+            self.graphql_stats["responses_ingested"] += 1
 
         def _schedule_response(response: Response) -> None:
             task = asyncio.create_task(_on_response(response))
@@ -644,9 +805,21 @@ class TwitterEngine:
         if pending:
             _done, still_pending = await asyncio.wait(pending, timeout=timeout_s)
             if still_pending:
+                self.graphql_stats["flush_waits_timed_out"] += 1
                 _log.info(
                     "event=twitter_graphql_flush_timeout pending=%d", len(still_pending)
                 )
+
+    async def _cancel_graphql_tasks(self) -> None:
+        """Stop responses still downloading when the browser closes: their
+        data can no longer be used, and leaving them would end as 'Task was
+        destroyed but it is pending' noise or errors on a closed page."""
+        pending = [task for task in self._graphql_tasks if not task.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+            self.graphql_stats["cancelled_at_close"] += len(pending)
 
     def _ingest_graphql_node(self, node: Any) -> None:
         if isinstance(node, list):
@@ -951,6 +1124,7 @@ class TwitterEngine:
                     ct0=settings.twitter_ct0,
                     headless=self.cfg.headless,
                     captcha_wait_seconds=self.cfg.captcha_wait_seconds,
+                    should_stop=self._cancel_check(),
                 )
                 if not authenticated:
                     raise ScrapingError(
@@ -1085,6 +1259,8 @@ class TwitterEngine:
                                 posts.append(post)
                                 if len(posts) >= self.cfg.max_products:
                                     break
+                        except TwitterSessionError:
+                            raise
                         except (PlaywrightError, ScrapingError) as exc:
                             self.warnings.append(f"Could not read account timeline for @{handle}: {exc}")
                             _log.error(
@@ -1114,6 +1290,9 @@ class TwitterEngine:
                     )
                 return posts
             finally:
+                await self._cancel_graphql_tasks()
+                self.graphql_stats["tweets_evicted"] = getattr(self._gql_tweets, "evicted", 0)
+                self.graphql_stats["users_evicted"] = getattr(self._gql_users, "evicted", 0)
                 await context.close()
 
     async def _enrich_posts(self, context: BrowserContext, posts: list[dict]) -> None:
@@ -1134,6 +1313,8 @@ class TwitterEngine:
                     if cache_key not in profile_cache:
                         try:
                             profile_cache[cache_key] = await self._extract_profile(page, handle)
+                        except TwitterSessionError:
+                            raise
                         except Exception as exc:
                             profile_cache[cache_key] = None
                             _log.error(
@@ -1181,6 +1362,8 @@ class TwitterEngine:
                 if self.cfg.include_comments:
                     try:
                         comments = await self._extract_comments(page, post)
+                    except TwitterSessionError:
+                        raise
                     except Exception as exc:
                         comments = []
                         self.warnings.append(
@@ -1203,6 +1386,8 @@ class TwitterEngine:
                                 profile_cache[commenter_key] = await self._commenter_profile(
                                     page, commenter
                                 )
+                            except TwitterSessionError:
+                                raise
                             except Exception as exc:
                                 profile_cache[commenter_key] = None
                                 _log.error(
@@ -1306,13 +1491,22 @@ class TwitterEngine:
         """
         cached = self._gql_users.get(handle.casefold())
         if cached:
+            self.commenter_profile_stats["from_reply_data"] += 1
             return {
                 **cached,
                 "is_verified": cached.get("is_verified") if self.cfg.collect_verified_status else None,
             }
         if self._commenter_profile_visits >= self._MAX_COMMENTER_PROFILE_VISITS:
+            if not self.commenter_profile_stats["skipped_over_cap"]:
+                self.warnings.append(
+                    f"Commenter profile pages are capped at {self._MAX_COMMENTER_PROFILE_VISITS} "
+                    "per job; commenters whose profile was not in X's reply data after that "
+                    "have no author_location (count: execution_meta.actual.commenter_profiles)."
+                )
+            self.commenter_profile_stats["skipped_over_cap"] += 1
             return None
         self._commenter_profile_visits += 1
+        self.commenter_profile_stats["pages_opened"] += 1
         return await self._extract_profile(page, handle)
 
     async def _extract_profile(self, page: Page, handle: str) -> dict | None:
@@ -1451,6 +1645,8 @@ class TwitterEngine:
             await self._goto_with_retry(page, post["url"], post_id)
             await page.wait_for_timeout(300)
             await self._flush_graphql_responses()
+        except TwitterSessionError:
+            raise
         except (PlaywrightTimeoutError, ScrapingError) as exc:
             self.warnings.append(f"Could not open replies for X post {post_id}: {exc}")
             if isinstance(exc, ScrapingError) and "unavailable" in str(exc).casefold():
@@ -1491,6 +1687,19 @@ class TwitterEngine:
                 return False
             if reply_id in seen_ids:
                 self.reply_collection_stats["duplicates"] += 1
+                return False
+            if item.get("is_promoted") or item.get("promoted"):
+                # An ad X shows under the post, not a reply to it.
+                self.reply_collection_stats["promoted_skipped"] = (
+                    self.reply_collection_stats.get("promoted_skipped", 0) + 1
+                )
+                return False
+            if reply_id.isdigit() and post_id.isdigit() and int(reply_id) < int(post_id):
+                # X ids grow with time, so a reply can never be older than
+                # its post: this is an unlabelled ad or a suggestion.
+                self.reply_collection_stats["older_than_post"] = (
+                    self.reply_collection_stats.get("older_than_post", 0) + 1
+                )
                 return False
             conversation_id = item.get("conversation_id")
             if not self._belongs_to_conversation(item, root_conversation_id):
@@ -1555,9 +1764,17 @@ class TwitterEngine:
             return True
 
         if await self._snapshot_entries(page) is not None:
-            return await self._extract_comments_new_ui(
+            await self._extract_comments_new_ui(
                 page, post, post_id, root_conversation_id, append_reply, comments
             )
+            # Replies X loaded (TweetDetail) but never rendered on the page.
+            self._merge_graphql_replies(
+                post_id, root_conversation_id, set(), append_reply, comments
+            )
+            await self._expand_sub_threads(
+                page, post_id, root_conversation_id, append_reply, comments
+            )
+            return comments
 
         stalled_scrolls = 0
         more_clicks = 0
@@ -1593,30 +1810,12 @@ class TwitterEngine:
                 ):
                     return comments
 
-            for reply_id, gql_item in list(self._gql_tweets.items()):
-                if reply_id in seen_graphql_ids or reply_id == post_id:
-                    continue
-                seen_graphql_ids.add(reply_id)
-                conversation_id = gql_item.get("conversation_id")
-                if (
-                    conversation_id is not None
-                    and str(conversation_id) != root_conversation_id
-                ):
-                    continue
-                parent_id = gql_item.get("in_reply_to_status_id")
-                if not parent_id and str(conversation_id or "") != root_conversation_id:
-                    continue
-                item = {
-                    **gql_item,
-                    "post_id": reply_id,
-                    "parent_tweet_id": parent_id,
-                }
-                newly_seen += int(append_reply(item))
-                if (
-                    self.cfg.max_comments_per_post > 0
-                    and len(comments) >= self.cfg.max_comments_per_post
-                ):
-                    return comments
+            added, full = self._merge_graphql_replies(
+                post_id, root_conversation_id, seen_graphql_ids, append_reply, comments
+            )
+            newly_seen += added
+            if full:
+                return comments
 
             stalled_scrolls = stalled_scrolls + 1 if not newly_seen and not more_loaded else 0
             if more_clicks >= 100:
@@ -1664,7 +1863,7 @@ class TwitterEngine:
             newly_seen = 0
             prev: dict[str, Any] | None = None
             for entry in entries:
-                if entry.get("ad"):
+                if entry.get("ad") or entry.get("promoted"):
                     continue
                 if entry.get("after_discover"):
                     break
@@ -1702,6 +1901,150 @@ class TwitterEngine:
             await page.evaluate("window.scrollBy(0, Math.round(window.innerHeight * 0.8))")
             await asyncio.sleep(random.uniform(1, 2))
         return comments
+
+    def _limit_reached(self, comments: list[dict]) -> bool:
+        limit = self.cfg.max_comments_per_post
+        return limit > 0 and len(comments) >= limit
+
+    def _merge_graphql_replies(
+        self,
+        post_id: str,
+        root_conversation_id: str,
+        seen_graphql_ids: set[str],
+        append_reply,
+        comments: list[dict],
+    ) -> tuple[int, bool]:
+        """Add replies of this conversation that X sent in its GraphQL
+        responses but the page did not render (or rendered off-screen).
+        Returns (how many were added, whether the reply limit is reached)."""
+        added = 0
+        for reply_id, gql_item in list(self._gql_tweets.items()):
+            if reply_id in seen_graphql_ids or reply_id == post_id:
+                continue
+            seen_graphql_ids.add(reply_id)
+            conversation_id = gql_item.get("conversation_id")
+            if conversation_id is not None and str(conversation_id) != root_conversation_id:
+                continue
+            parent_id = gql_item.get("in_reply_to_status_id")
+            if not parent_id and str(conversation_id or "") != root_conversation_id:
+                continue
+            item = {**gql_item, "post_id": reply_id, "parent_tweet_id": parent_id}
+            added += int(append_reply(item))
+            if self._limit_reached(comments):
+                return added, True
+        return added, False
+
+    async def _expand_sub_threads(
+        self,
+        page: Page,
+        post_id: str,
+        root_conversation_id: str,
+        append_reply,
+        comments: list[dict],
+    ) -> None:
+        """Collect replies to replies.
+
+        X's reply count includes replies to replies, but the post page only
+        shows the start of each sub-thread; the rest is on the reply's own
+        page. Every collected reply whose own reply count is higher than the
+        replies collected under it is opened (most missing first), up to
+        _MAX_SUB_THREAD_VISITS pages per post.
+        """
+        visited: set[str] = set()
+        while not self._limit_reached(comments) and len(visited) < _MAX_SUB_THREAD_VISITS:
+            children: dict[str, int] = {}
+            for comment in comments:
+                parent = str(comment.get("parent_id") or "")
+                children[parent] = children.get(parent, 0) + 1
+            pending = sorted(
+                (
+                    ((comment.get("comment_count") or 0) - children.get(comment["review_id"], 0),
+                     comment["review_id"])
+                    for comment in comments
+                    if comment["review_id"] not in visited
+                ),
+                reverse=True,
+            )
+            if not pending or pending[0][0] <= 0:
+                return
+            reply_id = pending[0][1]
+            visited.add(reply_id)
+            self.reply_collection_stats["sub_thread_visits"] = (
+                self.reply_collection_stats.get("sub_thread_visits", 0) + 1
+            )
+            await self._collect_sub_thread(
+                page, reply_id, root_conversation_id, append_reply, comments
+            )
+
+    async def _collect_sub_thread(
+        self,
+        page: Page,
+        reply_id: str,
+        root_conversation_id: str,
+        append_reply,
+        comments: list[dict],
+    ) -> None:
+        """Replies shown on one reply's own page (below that reply)."""
+        url = f"{self.cfg.base_url.rstrip('/')}/i/status/{reply_id}"
+        try:
+            await asyncio.sleep(random.uniform(0.5, 1.0))
+            await self._goto_with_retry(page, url, reply_id)
+            await page.wait_for_timeout(300)
+            await self._flush_graphql_responses()
+        except TwitterSessionError:
+            raise
+        except (PlaywrightTimeoutError, ScrapingError) as exc:
+            _log.info("event=twitter_sub_thread_open_failed reply_id=%s error=%s", reply_id, exc)
+            return
+        if await _first_visible_locator(
+            page, ("article[data-testid='tweet']", "article"), min(self.cfg.nav_timeout_ms, 10_000)
+        ) is None:
+            return
+
+        ancestors: set[str] = set()  # the post and the chain above this reply
+        focal_seen = False
+        parent_of: dict[str, str] = {}
+        stalled = 0
+        more_clicks = 0
+        while True:
+            more_loaded = await self._load_more_replies(page, reply_id)
+            more_clicks += int(more_loaded)
+            await self._flush_graphql_responses()
+            entries = await self._snapshot_entries(page) or []
+            newly_seen = 0
+            prev: dict[str, Any] | None = None
+            for entry in entries:
+                if entry.get("ad") or entry.get("promoted"):
+                    continue
+                if entry.get("after_discover"):
+                    break
+                entry_id = str(entry["post_id"])
+                if entry_id == reply_id:
+                    focal_seen = True
+                    prev = entry
+                    continue
+                if not focal_seen:
+                    ancestors.add(entry_id)
+                    continue
+                if entry_id in ancestors:
+                    continue
+                if entry_id not in parent_of:
+                    if prev is None or str(prev["post_id"]) == reply_id or prev.get("thread_end"):
+                        parent_of[entry_id] = reply_id
+                    else:
+                        parent_of[entry_id] = str(prev["post_id"])
+                prev = entry
+                item = self._post_from_entry(entry, in_conversation_of=root_conversation_id)
+                item["parent_tweet_id"] = item.get("parent_tweet_id") or parent_of[entry_id]
+                newly_seen += int(append_reply(item))
+                if self._limit_reached(comments):
+                    return
+            stalled = stalled + 1 if not newly_seen and not more_loaded else 0
+            if more_clicks >= 20 or stalled >= 2:
+                break
+            await page.evaluate("window.scrollBy(0, Math.round(window.innerHeight * 0.8))")
+            await asyncio.sleep(random.uniform(1, 2))
+        self._merge_graphql_replies(reply_id, root_conversation_id, set(), append_reply, comments)
 
     async def _refresh_focal_post(self, articles: Locator, post: dict) -> None:
         """Re-read the post's own counts on its detail page.
@@ -1741,7 +2084,9 @@ class TwitterEngine:
 
         parent_id = str(item.get("parent_tweet_id") or "")
         visited: set[str] = set()
-        while parent_id and parent_id not in visited:
+        # Same explicit depth cap as mapper.thread_root (range(50)), on top
+        # of the cycle guard.
+        while parent_id and parent_id not in visited and len(visited) < _MAX_PARENT_WALK:
             if parent_id == root_id:
                 return True
             visited.add(parent_id)
@@ -1908,8 +2253,9 @@ class TwitterEngine:
         if self.cfg.include_engagement:
             dom_metrics: dict[str, int] = {}
             complete = False
-            if entry.get("counts_label"):
-                dom_metrics = _metrics_from_label(entry["counts_label"])
+            label = entry.get("counts_label") or entry.get("action_label")
+            if label:
+                dom_metrics = _metrics_from_label(label)
                 for key in ("comments", "reposts", "likes", "bookmarks"):
                     dom_metrics.setdefault(key, 0)
                 complete = True

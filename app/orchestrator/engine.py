@@ -4,11 +4,11 @@ import asyncio
 from datetime import datetime, timezone
 
 from app.core.config import settings
-from app.core.exceptions import ScrapingError
+from app.core.exceptions import JobCancelledError, ScrapingError
 from app.core.logging import get_logger
 from app.core.periods import report_scope_ids
 from app.orchestrator import platform_locks, result_aggregator
-from app.orchestrator.job_manager import cancel_requested, clear_cancel_requested
+from app.orchestrator.cancellation import clear_cancel_request, is_cancel_requested
 from app.platforms.base import ScrapeResult
 from app.platforms.categories import RECORD_TYPE_LISTING
 from app.platforms.registry import get_adapter
@@ -112,8 +112,8 @@ class Orchestrator:
             # Checked between every retry attempt, including before the
             # first -- a safe boundary since no work for this attempt has
             # started yet.
-            if cancel_requested(job_id):
-                clear_cancel_requested(job_id)
+            if await is_cancel_requested(job_id):
+                await clear_cancel_request(job_id)
                 _log.info("event=job_cancelled job_id=%s attempt=%d/%d", job_id, attempt, max_attempts)
                 await self._safe_mark_status(job_id, JobStatus.cancelled, finished_at=_now(),
                                              error="cancelled by request")
@@ -121,8 +121,8 @@ class Orchestrator:
             try:
                 await self._run_job_once(job_id)
                 return
-            except _JobCancelled:
-                clear_cancel_requested(job_id)
+            except (_JobCancelled, JobCancelledError):
+                await clear_cancel_request(job_id)
                 _log.info("event=job_cancelled job_id=%s attempt=%d/%d", job_id, attempt, max_attempts)
                 await self._safe_mark_status(job_id, JobStatus.cancelled, finished_at=_now(),
                                              error="cancelled by request")
@@ -155,7 +155,7 @@ class Orchestrator:
         job = await self.jobs.get(job_id)
         if job is None:
             raise ScrapingError(f"job '{job_id}' disappeared mid-run")
-        if cancel_requested(job_id):
+        if await is_cancel_requested(job_id):
             # Another safe boundary -- nothing for this attempt (incremental
             # store, platform lock, browser) has opened yet, so there's
             # nothing to tear down.

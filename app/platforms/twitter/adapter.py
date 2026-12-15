@@ -145,11 +145,9 @@ class TwitterAdapter(PlatformAdapter):
             else True
         )
         output = request.output_options
-        remove_duplicates = (
-            output.remove_duplicate_posts
-            if output is not None
-            else options.remove_duplicates
-        )
+        # remove_duplicates / output_options.remove_duplicate_posts are not
+        # passed on: the engine always keeps one record per tweet ID (the
+        # record's key), so neither value changes the result.
         min_relevance_score = (
             request.filters.min_relevance_score
             if request.filters.min_relevance_score is not None
@@ -174,7 +172,6 @@ class TwitterAdapter(PlatformAdapter):
                 include_videos=options.include_videos,
                 include_engagement=include_engagement,
                 include_product_urls=options.include_product_urls,
-                remove_duplicates=remove_duplicates,
                 include_comments=include_comments,
                 max_comments_per_post=max_comments,
                 include_reviews=include_reviews,
@@ -201,6 +198,7 @@ class TwitterAdapter(PlatformAdapter):
                 require_price=options.require_price,
                 target_accounts=options.target_accounts,
                 include_quote_tweets=options.include_quote_tweets,
+                run_id=run_id,
             )
         )
         posts = await engine.run()
@@ -215,8 +213,17 @@ class TwitterAdapter(PlatformAdapter):
         warnings = list(engine.warnings)
         # Posts whose video was only seen as a poster image get the real mp4
         # (needed for media URLs and for transcription).
+        video_url_stats = None
         if options.include_videos and posts:
-            await resolve_video_files(posts)
+            video_url_stats = await resolve_video_files(posts)
+            if video_url_stats["attempted"] and video_url_stats["failed"] == video_url_stats["attempted"]:
+                # Every lookup failed: most likely X changed the undocumented
+                # embed endpoint (see engine._SYNDICATION_URL).
+                warnings.append(
+                    f"Could not resolve the video file of {video_url_stats['failed']} X post(s) "
+                    "(X's public embed endpoint failed); those videos keep their poster "
+                    "image and are not transcribed."
+                )
         # After every filter, so only posts that reach the output are sent to
         # ElevenLabs (shared with Instagram: app/platforms/transcription.py).
         transcription_stats = None
@@ -280,6 +287,9 @@ class TwitterAdapter(PlatformAdapter):
                     "reply_collection": engine.reply_collection_stats,
                     "video_transcription": transcription_stats or "not_requested",
                     "search": getattr(engine, "search_stats", {}),
+                    "commenter_profiles": getattr(engine, "commenter_profile_stats", {}),
+                    "graphql": getattr(engine, "graphql_stats", {}),
+                    "video_url_resolution": video_url_stats or "not_requested",
                     "timings_seconds": getattr(engine, "timings", {}),
                 },
                 "warnings": warnings,
