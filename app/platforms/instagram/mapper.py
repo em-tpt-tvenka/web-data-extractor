@@ -293,12 +293,22 @@ class _PostContext:
         counts: Counter = Counter()
         owner = (self.owner.get("username") or "").lower()
         caption_head = self.caption.strip()[:80]
+        caption_pk = self.m.get("caption_pk")
+        posted_at = self.m.get("taken_at")
         for c in self.m.get("comments") or []:
             text = c.get("text")
             if not text:
                 continue
-            # Instagram returns the caption as the first "comment" by the owner.
-            if caption_head and (c.get("username") or "").lower() == owner                     and text.strip()[:80] == caption_head:
+            # Instagram can return the caption as the first "comment" by the
+            # owner. Drop it by its id; without one, only an owner comment
+            # with the caption's text and the post's own time (when both are
+            # known): a later owner comment repeating the caption is kept (M1).
+            if caption_pk:
+                if c.get("comment_id") == caption_pk:
+                    continue
+            elif caption_head and (c.get("username") or "").lower() == owner \
+                    and text.strip()[:80] == caption_head \
+                    and (not c.get("created_at") or not posted_at or c.get("created_at") == posted_at):
                 continue
             item = {
                 "review_id": c.get("comment_id"),
@@ -331,8 +341,17 @@ class _PostContext:
             "coverage_percent": round(extracted / available * 100, 1) if available else None,
             "collection_method": self.m.get("comments_source"),
         }
+        failures = self.m.get("comment_fetch_failures") or 0
+        if failures:
+            # Requests Instagram kept refusing after every retry: the missing
+            # comments exist but were not collected.
+            summary["comment_requests_failed"] = failures
+        truncated = self.m.get("comments_truncated")
+        if truncated:
+            # Stopped by instagram_max_comment_fetch_seconds: more were available.
+            summary["comments_truncated"] = truncated
         if available and extracted < available and self.m.get("comments_source") == "api" \
-                and self.opts.max_comments_per_post is None:
+                and self.opts.max_comments_per_post is None and not failures and not truncated:
             # Everything the API pages through was taken; the rest of Instagram's
             # count is comments it does not serve (filtered/hidden/restricted/deleted).
             summary["not_served_by_instagram"] = available - extracted

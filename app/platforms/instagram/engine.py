@@ -40,6 +40,16 @@ UA = (
 )
 # Public id of Instagram's own web client; its XHRs send it on every API call.
 _IG_APP_ID = "936619743392459"
+# Waits before each retry of a failed comments request, in multiples of
+# min_delay_seconds (3s default -> 6, 15, 30, 60, 120s): Instagram throttles
+# bursts with 429 / "please wait a few minutes" for up to minutes.
+_COMMENT_RETRY_FACTORS = (2, 5, 10, 20, 40)
+# Statuses meaning the resource is gone or the request is wrong: retrying
+# cannot help, so these fail at once (M3).
+_NO_RETRY_STATUSES = {400, 404, 410}
+# Accepted operational risk (audit L3): unofficial web endpoints plus this
+# fingerprint masking can break whenever Instagram tightens detection; there is
+# no official-API fallback.
 _STEALTH = """
 Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
 window.chrome = { runtime: {} };
@@ -64,7 +74,7 @@ _JS_MORE_COMMENTS = r"""
   let clicked = 0;
   for (const el of document.querySelectorAll('button, div[role="button"], span[role="button"]')) {
     const label = ((el.getAttribute('aria-label') || '') + ' ' + (el.innerText || '')).toLowerCase();
-    if (/load more comments|view all \d* ?comments|view more comments|more comments/.test(label)) {
+    if (/load more comments|view all \d* ?comments|view more comments|more comments|hidden comments/.test(label)) {
       try { el.click(); clicked++; } catch (e) {}
     }
   }
@@ -76,6 +86,41 @@ _JS_MORE_COMMENTS = r"""
   }
   window.scrollBy(0, 600);
   return clicked;
+}
+"""
+# Scroll the post's comment panel to its end and press "load more" /
+# "View hidden comments" (comments Instagram's filter folds away until the
+# viewer asks for them). Returns what changed so the caller can tell when the
+# list stops growing; the comments themselves arrive through the captured
+# responses.
+_JS_HIDDEN_COMMENTS = r"""
+() => {
+  let clicked = 0, hidden = 0;
+  for (const el of document.querySelectorAll('button, div[role="button"], span[role="button"], a[role="link"], span')) {
+    const label = ((el.getAttribute('aria-label') || '') + ' ' + (el.innerText || '')).trim().toLowerCase();
+    if (label.length > 60 || el.dataset.scraperClicked) continue;
+    if (/hidden comments|comments? from facebook/.test(label)) {
+      // Pressed once: the link stays on the page and would be pressed forever.
+      el.dataset.scraperClicked = '1';
+      try { el.click(); clicked++; hidden++; } catch (e) {}
+    } else if (/^(load more comments|view all \d* ?comments|view more comments)$/.test(label)
+               || el.getAttribute('aria-label') === 'Load more comments') {
+      try { el.click(); clicked++; } catch (e) {}
+    }
+  }
+  // The comment panel: the scrollable element holding the most list items.
+  let best = null, bestItems = 0;
+  for (const el of document.querySelectorAll('ul, div, section')) {
+    const s = getComputedStyle(el);
+    if (!(s.overflowY === 'auto' || s.overflowY === 'scroll') || el.scrollHeight <= el.clientHeight + 20) continue;
+    const items = el.querySelectorAll('li, ul > div, span[dir="auto"]').length;
+    if (items > bestItems) { best = el; bestItems = items; }
+  }
+  if (!best) return {clicked, hidden, found: false, items: 0, x: 0, y: 0};
+  best.scrollTop = best.scrollHeight;
+  const r = best.getBoundingClientRect();
+  return {clicked, hidden, found: true, items: bestItems,
+          x: r.left + r.width / 2, y: r.top + Math.min(r.height / 2, 300)};
 }
 """
 _JS_PROFILE_META = r"""
@@ -110,6 +155,11 @@ async ([url, appId]) => {
   } catch (e) { return {__error: String(e)}; }
 }
 """
+
+
+def _mask(value: str | None) -> str:
+    """Account name for logs: first two characters only (L1)."""
+    return f"{value[:2]}***" if value else "-"
 
 
 class LoginRequired(RuntimeError):
@@ -180,6 +230,8 @@ class EngineConfig:
     # Runaway guard only (~15 comments per page = 150k comments); paging
     # normally ends when Instagram has no next page.
     max_comment_pages: int = 10_000
+    # Wall-clock budget for one post's comments + replies (None = no limit).
+    max_comment_fetch_seconds: float | None = 1800
     fetch_profiles: bool = True
     # Adapter filter: returns None to keep a post, or a short rejection reason.
     keep: Callable[[dict], str | None] | None = None
@@ -217,6 +269,12 @@ class InstagramEngine:
         self.aborted: str | None = None
         self._kept: list[dict] = []  # posts kept so far (survives an aborted run)
         self.sources_scanned: dict[str, int] = {}
+        self._last_fetch_status = None  # HTTP status / error of the last failed _fetch_json
+        self._comment_failures = 0      # comment requests given up on for the current post
+        self._comment_deadline: float | None = None  # loop time when comment fetching must stop
+        self._comments_truncated: str | None = None
+        self._pending: set[asyncio.Future] = set()   # response handlers still running
+        self._watch_comment_urls = False  # log comment request URLs (hidden-comments step)
 
     # ── public ──────────────────────────────────────────────────────────
 
@@ -240,12 +298,13 @@ class InstagramEngine:
                 profile_dir=cfg.chrome_profile_dir, user_agent=user_agent,
                 launch_args=launch_args, on_context=_on_context)
             _log.info("event=browser_launched route=%s", route.value)
-            ctx.on("response", lambda resp: asyncio.ensure_future(self._on_response(resp)))
+            ctx.on("response", self._schedule_response)
             page = ctx.pages[0] if ctx.pages else await ctx.new_page()
             page.set_default_navigation_timeout(cfg.nav_timeout_ms)
             try:
                 page = await self._ensure_logged_in(page, ctx)
                 await self._discover(page)
+                self._prune_to_candidates()
                 _log.info("event=discovery_done candidates=%d", len(self.candidates))
                 kept = await self._visit_posts(page)
             except Exception as exc:
@@ -282,7 +341,21 @@ class InstagramEngine:
 
     # ── response capture ────────────────────────────────────────────────
 
-    async def _on_response(self, resp) -> None:
+    def _schedule_response(self, resp) -> None:
+        # The post on screen is read now, when the response arrives: by the
+        # time its body is parsed the engine may already have moved on to the
+        # next post, and the comments must not be filed under that one (C1).
+        task = asyncio.ensure_future(self._on_response(resp, self._current))
+        self._pending.add(task)
+        task.add_done_callback(self._pending.discard)
+
+    async def _drain_responses(self, timeout: float = 5.0) -> None:
+        """Let response handlers still parsing finish before the post on
+        screen changes."""
+        if self._pending:
+            await asyncio.wait(list(self._pending), timeout=timeout)
+
+    async def _on_response(self, resp, current: str | None = None) -> None:
         url = resp.url
         if "instagram.com" not in url or not ("/api/v1/" in url or "/graphql" in url):
             return
@@ -292,11 +365,34 @@ class InstagramEngine:
             payload = await resp.json()
         except Exception:
             return
+        if self._watch_comment_urls and ("comment" in url or "/graphql" in url):
+            _log.info("event=page_comment_response url=%s", url[:160])
+            # TEMP DEBUG: keep the raw payload to learn how hidden / Facebook comments arrive.
+            self._watch_seq = getattr(self, "_watch_seq", 0) + 1
+            if self.cfg.debug_dir and self._watch_seq <= 20:
+                try:
+                    d = Path(self.cfg.debug_dir) / "instagram"
+                    d.mkdir(parents=True, exist_ok=True)
+                    (d / f"page_response_{current}_{self._watch_seq}.json").write_text(
+                        json.dumps({"url": url, "payload": payload}, ensure_ascii=False, indent=1),
+                        encoding="utf-8")
+                except Exception:
+                    pass
         m = _MEDIA_COMMENTS_RE.search(url)
         target = self._post_id_to_code.get(m.group(1)) if m else None
-        self.ingest(payload, comment_target=target)
+        self.ingest(payload, comment_target=target or self._media_of_comments(payload) or current,
+                    use_current=False)
 
-    def ingest(self, payload, comment_target: str | None = None) -> int:
+    def _media_of_comments(self, payload) -> str | None:
+        """Shortcode of the post a comments payload names itself (comments
+        carry ``media_id``), if that post is known."""
+        for c in parsing.iter_comments(payload):
+            media_id = str(c.get("media_id") or "").split("_")[0]
+            if media_id and media_id in self._post_id_to_code:
+                return self._post_id_to_code[media_id]
+        return None
+
+    def ingest(self, payload, comment_target: str | None = None, use_current: bool = True) -> int:
         """Merge posts, profiles and comments found in one JSON payload.
         Returns the number of posts seen."""
         n = 0
@@ -318,7 +414,7 @@ class InstagramEngine:
                 self.profiles[key] = {**self.profiles.get(key, {}), **{k: v for k, v in prof.items()
                                                                      if v not in (None, [], "")}}
         if n == 0:  # a comments-only payload belongs to the post on screen
-            target = comment_target or self._current
+            target = comment_target or (self._current if use_current else None)
             if target and target in self.posts:
                 comments = [parsing.parse_comment(c) for c in parsing.iter_comments(payload)]
                 if comments:
@@ -350,7 +446,7 @@ class InstagramEngine:
             await self._check_blocked(page)
             return page
         if cfg.username and cfg.password:
-            _log.info("event=login_attempt user=%s", cfg.username)
+            _log.info("event=login_attempt user=%s", _mask(cfg.username))
             await self._goto(page, f"{BASE}/accounts/login/")
             await self._dismiss(page)
             try:
@@ -426,7 +522,8 @@ class InstagramEngine:
             await ctx.add_cookies([{
                 "name": "sessionid", "value": value, "domain": ".instagram.com", "path": "/",
                 "secure": True, "httpOnly": True, "sameSite": "Lax",
-                "expires": int(datetime.now(timezone.utc).timestamp()) + 180 * 86400,
+                # No expiry: only Instagram knows the session's real lifetime;
+                # it is verified right below instead.
             }])
             await self._goto(page, f"{BASE}/")
             await page.wait_for_timeout(4000)
@@ -462,6 +559,15 @@ class InstagramEngine:
         return page
 
     # ── discovery ───────────────────────────────────────────────────────
+
+    def _prune_to_candidates(self) -> None:
+        """Forget posts/profiles seen while scanning grids that will not be
+        visited, so memory follows max_posts * candidate_factor (L2)."""
+        codes = {code for code, _ in self.candidates}
+        self.posts = {k: v for k, v in self.posts.items() if k in codes}
+        self._post_id_to_code = {k: v for k, v in self._post_id_to_code.items() if v in codes}
+        owners = {((p.get("owner") or {}).get("username") or "").lower() for p in self.posts.values()}
+        self.profiles = {k: v for k, v in self.profiles.items() if k in owners}
 
     def _add_candidate(self, code: str, source: str) -> None:
         if code and code not in self._seen_candidates:
@@ -574,6 +680,7 @@ class InstagramEngine:
         return kept
 
     async def _load_post(self, page: Page, code: str) -> dict | None:
+        await self._drain_responses()
         self._current = code
         if not await self._goto(page, f"{BASE}/p/{code}/"):
             return self.posts.get(code)
@@ -604,11 +711,21 @@ class InstagramEngine:
         API like the app does (scrolling only surfaces the first ~15). Falls
         back to scrolling the page when the API is unavailable."""
         limit = self.cfg.max_comments  # None = all
+        budget = self.cfg.max_comment_fetch_seconds
+        self._comment_deadline = (asyncio.get_running_loop().time() + budget) if budget else None
+        self._comments_truncated = None
         if post.get("post_id") and (post.get("comment_count") or 0) > 0:
+            self._comment_failures = 0
             fetched = await self._fetch_all_comments(page, post["post_id"], limit)
             if fetched is not None:
                 post["comments"] = parsing.merge_comments(post.get("comments") or [], fetched)
                 post["comments_source"] = "api"
+                if limit is None and not self._comments_truncated \
+                        and len(post["comments"]) < (post.get("comment_count") or 0):
+                    await self._load_hidden_comments(page, post)
+                post["comment_fetch_failures"] = self._comment_failures
+                if self._comments_truncated:
+                    post["comments_truncated"] = self._comments_truncated
                 return
         # Fallback: keep pressing "load more" until 3 rounds bring nothing new
         # (500 rounds is only a runaway guard).
@@ -617,6 +734,9 @@ class InstagramEngine:
             have = len(post.get("comments") or [])
             if limit is not None and have >= limit:
                 return
+            if self._out_of_comment_time():
+                post["comments_truncated"] = "time_limit"
+                break
             await self._eval(page, _JS_MORE_COMMENTS, 0)
             await page.wait_for_timeout(int(random.uniform(1200, 2200)))
             stall = stall + 1 if len(post.get("comments") or []) == have else 0
@@ -624,68 +744,175 @@ class InstagramEngine:
                 break
         post["comments_source"] = "page_scroll"
 
+    async def _load_hidden_comments(self, page: Page, post: dict) -> None:
+        """Comments the API paging does not return: Instagram folds filtered
+        comments behind "View hidden comments" at the end of the post's comment
+        list and only sends them once that is pressed. Scroll the comment panel
+        with the mouse wheel (what makes the page load more) to its end, press
+        the button, and keep the comments that arrive (captured responses are
+        filed under this post), then fetch their replies."""
+        before = len(post.get("comments") or [])
+        stall, rounds, clicks, hidden_clicks, last_items = 0, 0, 0, 0, -1
+        self._watch_comment_urls = True
+        try:
+            while rounds < 600 and not self._out_of_comment_time():
+                rounds += 1
+                state = await self._eval(page, _JS_HIDDEN_COMMENTS, {}) or {}
+                clicks += state.get("clicked") or 0
+                hidden_clicks += state.get("hidden") or 0
+                if state.get("found"):
+                    try:
+                        await page.mouse.move(state["x"], state["y"])
+                        await page.mouse.wheel(0, 5000)
+                    except Exception:
+                        pass
+                await page.wait_for_timeout(int(random.uniform(1200, 2000)))
+                await self._drain_responses()
+                items = state.get("items") or 0
+                # Nothing pressed and the panel no longer grows: its end is reached.
+                stall = stall + 1 if not state.get("clicked") and items == last_items else 0
+                last_items = items
+                if stall >= 5:
+                    break
+        finally:
+            self._watch_comment_urls = False
+        new = [c for c in (post.get("comments") or [])[before:] if not c.get("parent_comment_id")]
+        _log.info("event=hidden_comments_done shortcode=%s rounds=%d clicks=%d hidden_clicks=%d "
+                  "panel_items=%d new_top_level=%d",
+                  post.get("shortcode"), rounds, clicks, hidden_clicks, last_items, len(new))
+        if not hidden_clicks:
+            await self._save_debug(page, f"hidden_comments_{post.get('shortcode')}")
+        if not new:
+            return
+        post["comments_source"] = "api+page"
+        have: dict[str, int] = {}
+        for c in post.get("comments") or []:
+            if c.get("parent_comment_id"):
+                have[c["parent_comment_id"]] = have.get(c["parent_comment_id"], 0) + 1
+        for c in new:
+            pk = c.get("comment_id")
+            if pk and (c.get("reply_count") or 0) > have.get(pk, 0) and not self._out_of_comment_time():
+                replies = await self._fetch_replies(page, post["post_id"], pk, c["reply_count"])
+                post["comments"] = parsing.merge_comments(post.get("comments") or [], replies)
+
+    def _out_of_comment_time(self) -> bool:
+        if self._comment_deadline is None:
+            return False
+        if asyncio.get_running_loop().time() < self._comment_deadline:
+            return False
+        if not self._comments_truncated:
+            self._comments_truncated = "time_limit"
+            _log.warning("event=comments_time_limit seconds=%s", self.cfg.max_comment_fetch_seconds)
+        return True
+
+    async def _comment_pause(self, factor: float) -> None:
+        """Pause between comment requests, paced by the same min/max delay
+        settings as everything else (H1)."""
+        await self._delay(factor)
+
+    async def _fetch_json_retry(self, page: Page, url: str, attempts: int | None = None):
+        """``_fetch_json`` with backoff. Instagram throttles bursts of comment
+        requests (429 / "please wait"); a failed page must be retried, not
+        skipped, because its cursor is the only way to the pages after it.
+        Gone/bad requests (404...) are not retried; 429 waits twice as long."""
+        factors = _COMMENT_RETRY_FACTORS if attempts is None else _COMMENT_RETRY_FACTORS[: max(attempts - 1, 0)]
+        data = await self._fetch_json(page, url)
+        for factor in factors:
+            if data is not None:
+                return data
+            status = self._last_fetch_status
+            if status in _NO_RETRY_STATUSES or self._out_of_comment_time():
+                break
+            wait = factor * self.cfg.min_delay_seconds * (2 if status == 429 else 1)
+            _log.warning("event=comments_fetch_retry url=%s status=%s wait=%.0fs", url[:110], status, wait)
+            await asyncio.sleep(wait * random.uniform(1.0, 1.3))
+            data = await self._fetch_json(page, url)
+        if data is None:
+            self._comment_failures += 1
+            _log.warning("event=comments_fetch_gave_up url=%s status=%s", url[:110], self._last_fetch_status)
+        return data
+
     async def _fetch_all_comments(self, page: Page, media_id: str, limit: int | None) -> list[dict] | None:
-        """Top-level comments (min_id paging), then every reply of each kept
+        """Top-level comments (both cursors), then every reply of each kept
         comment (child_comments, head and tail cursors). ``limit`` caps the
         top-level comments only: a kept comment always comes with all of its
-        replies. None when the first API call fails."""
+        replies. None when the API is unavailable (first call fails)."""
         top: list[dict] = []
         seen_ids: set[str] = set()
         reply_counts: dict[str, int] = {}
+        previews: dict[str, list[dict]] = {}
         base = f"{BASE}/api/v1/media/{media_id}/comments/?can_support_threading=true&permalink_enabled=false"
         # Instagram pages comments in both directions: next_min_id (with
         # has_more_headload_comments) and next_max_id (with has_more_comments);
         # which one it sends depends on the post. Follow every cursor until no
-        # page is left or pages stop bringing new comments.
+        # page is left. A cursor is only visited once, so this always ends.
         queue: list[str] = [""]
         tried: set[str] = set()
         empty_pages = 0
         page_no = 0
+        expected_total = None
         while queue and page_no < self.cfg.max_comment_pages:
+            if page_no and self._out_of_comment_time():
+                break
             q = queue.pop(0)
             if q in tried:
                 continue
             tried.add(q)
-            data = await self._fetch_json(page, base + q)
+            # The first call only checks the API works: fail fast to the scroll fallback.
+            data = await self._fetch_json_retry(page, base + q, attempts=2 if page_no == 0 else None)
             if data is None:
                 if page_no == 0:
                     return None
-                # A failed page (rate limit, hiccup): wait and try it once more.
-                await asyncio.sleep(random.uniform(4.0, 7.0))
-                data = await self._fetch_json(page, base + q)
-                if data is None:
-                    _log.warning("event=comments_page_failed media_id=%s collected=%d", media_id, len(top))
-                    continue
+                continue
             page_no += 1
+            expected_total = data.get("comment_count") or expected_total
             new = 0
             for raw in data.get("comments") or []:
                 c = parsing.parse_comment(raw)
-                key = c.get("comment_id") or f"{c.get('username')}|{c.get('text')}"
+                key = parsing.comment_key(c)
                 if key in seen_ids:
                     continue
                 seen_ids.add(key)
                 top.append(c)
                 new += 1
+                pk = c.get("comment_id") or ""
                 if raw.get("child_comment_count"):
-                    reply_counts[str(raw.get("pk"))] = int(raw["child_comment_count"])
+                    reply_counts[pk] = int(raw["child_comment_count"])
+                kids = [parsing.parse_comment(k) for k in raw.get("preview_child_comments") or []
+                        if isinstance(k, dict)]
+                for k in kids:
+                    k["parent_comment_id"] = k.get("parent_comment_id") or pk
+                if kids:
+                    previews[pk] = kids
             if limit is not None and len(top) >= limit:
                 top = top[:limit]
                 break
+            # Pages that bring nothing new while still handing out cursors:
+            # only a runaway guard, real paging ends when the cursors stop.
             empty_pages = 0 if new else empty_pages + 1
-            if empty_pages >= 3:
+            if empty_pages >= 10:
+                _log.warning("event=comments_paging_stalled media_id=%s top_level=%d", media_id, len(top))
                 break
             if data.get("next_max_id") and data.get("has_more_comments", True):
                 queue.append(f"&max_id={quote(str(data['next_max_id']))}")
             if data.get("next_min_id") and data.get("has_more_headload_comments", True):
                 queue.append(f"&min_id={quote(str(data['next_min_id']))}")
-            await asyncio.sleep(random.uniform(0.8, 1.6))
+            await self._comment_pause(0.3)
         _log.info("event=comments_paged media_id=%s pages=%d top_level=%d expected_total=%s",
-                  media_id, page_no, len(top), (data or {}).get("comment_count") if page_no else None)
+                  media_id, page_no, len(top), expected_total)
         out = list(top)
+        requests = 0
         for c in top:
-            expected = reply_counts.get(c.get("comment_id") or "")
-            if expected:
-                out.extend(await self._fetch_replies(page, media_id, c["comment_id"], expected))
+            pk = c.get("comment_id") or ""
+            expected = reply_counts.get(pk) or 0
+            got = list(previews.get(pk) or [])
+            if expected > len(got) and pk and not self._out_of_comment_time():
+                fetched = await self._fetch_replies(page, media_id, pk, expected)
+                got = parsing.merge_comments(got, fetched)
+                requests += 1
+                if requests % 40 == 0:  # pace long reply runs to stay under the rate limit
+                    await self._comment_pause(4.0)
+            out.extend(got)
         return out
 
     async def _fetch_replies(self, page: Page, media_id: str, parent_id: str, expected: int) -> list[dict]:
@@ -696,21 +923,20 @@ class InstagramEngine:
         params, seen = [""], set()
         empty_pages = 0
         while params and len(seen) < self.cfg.max_comment_pages:
+            if seen and self._out_of_comment_time():
+                break
             q = params.pop(0)
             if q in seen:
                 continue
             seen.add(q)
             url = f"{BASE}/api/v1/media/{media_id}/comments/{parent_id}/child_comments/{q}"
-            data = await self._fetch_json(page, url)
+            data = await self._fetch_json_retry(page, url)
             if data is None:
-                await asyncio.sleep(random.uniform(3.0, 5.0))
-                data = await self._fetch_json(page, url)
-                if data is None:
-                    break
+                continue
             new = 0
             for raw in data.get("child_comments") or []:
                 c = parsing.parse_comment(raw)
-                key = c.get("comment_id") or f"{c.get('username')}|{c.get('text')}"
+                key = parsing.comment_key(c)
                 if key in reply_ids:
                     continue
                 reply_ids.add(key)
@@ -718,13 +944,13 @@ class InstagramEngine:
                 replies.append(c)
                 new += 1
             empty_pages = 0 if new else empty_pages + 1
-            if empty_pages >= 3:
+            if empty_pages >= 10:
                 break
             if data.get("has_more_tail_child_comments") and data.get("next_max_child_cursor"):
                 params.append(f"?max_id={quote(str(data['next_max_child_cursor']))}")
             if data.get("has_more_head_child_comments") and data.get("next_min_child_cursor"):
                 params.append(f"?min_id={quote(str(data['next_min_child_cursor']))}")
-            await asyncio.sleep(random.uniform(0.5, 1.0))
+            await self._comment_pause(0.25)
         if len(replies) < expected:
             _log.info("event=replies_short parent=%s got=%d expected=%d", parent_id, len(replies), expected)
         return replies
@@ -752,6 +978,7 @@ class InstagramEngine:
         meta description ("12K Followers, 300 Following, 812 Posts") is the
         fallback when no profile JSON arrives."""
         key = username.lower()
+        await self._drain_responses()
         self._current = None  # profile payloads must not be read as comments
         if not await self._goto(page, f"{BASE}/{quote(username)}/"):
             return self.profiles.get(key)
@@ -829,6 +1056,8 @@ class InstagramEngine:
     async def _fetch_json(self, page: Page, url: str):
         data = await self._eval(page, _JS_FETCH_JSON, None, [url, _IG_APP_ID])
         if not isinstance(data, dict) or "__status" in data or "__error" in data:
+            self._last_fetch_status = ((data or {}).get("__status") or (data or {}).get("__error")
+                                       if isinstance(data, dict) else data)
             _log.info("event=fetch_json_failed url=%s result=%s", url[:100],
                       (data or {}).get("__status") or (data or {}).get("__error") if isinstance(data, dict) else data)
             return None

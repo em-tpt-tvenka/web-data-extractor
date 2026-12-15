@@ -29,3 +29,7 @@ local_data/migration/*
 # Local run-id scratch files (runtime job tracking)
 .run_job_ids.json
 local_data/.*_ids.json
+
+
+
+.idea/

@@ -110,6 +110,7 @@ class InstagramAdapter(PlatformAdapter):
             sort_by=opts.sort_by.value,
             include_comments=options.include_comments,
             max_comments=options.max_comments_per_post,
+            max_comment_fetch_seconds=settings.instagram_max_comment_fetch_seconds,
             # Influencer / brand / customer classification needs the author's profile.
             fetch_profiles=(options.detect_influencer or options.include_product_urls
                             or bool(set(options.content_types) - {"videos", "public_posts"})),
