@@ -7,7 +7,7 @@ from urllib.parse import unquote, urlparse
 
 from app.core.config import settings
 from app.core.logging import get_logger
-from app.platforms.browser_launch import with_chrome_fallback
+from app.platforms.browser_launch import redact_credentials, with_chrome_fallback
 
 _log = get_logger("net.routing")
 
@@ -15,6 +15,10 @@ _log = get_logger("net.routing")
 class NetworkRoute(str, Enum):
     DIRECT = "DIRECT"
     US_PROXY = "US_PROXY"
+    # Despite the name, this is just another HTTP proxy endpoint
+    # (settings.us_vpn_url, handled identically to US_PROXY below) -- not a
+    # system-level VPN. Kept as a separate route so a real VPN-backed US exit
+    # can be swapped in later without touching call sites.
     US_VPN = "US_VPN"
 
 
@@ -96,7 +100,7 @@ async def validate_context_country(ctx, expected_country: str, timeout_ms: int):
             return False, None, None
         data = await resp.json()
     except Exception as exc:
-        _log.warning("event=ip_validation_error error=%s", exc)
+        _log.warning("event=ip_validation_error error=%s", redact_credentials(exc))
         return False, None, None
     ip = (data or {}).get("ip")
     country = country_from_payload(data)
@@ -208,7 +212,8 @@ async def open_routed_context(
             except Exception as exc:
                 last_error = exc
                 _log.warning("[%s] route=%s attempt=%d/%d connection failed: %s",
-                             platform_tag, route.value, attempt, max_retries + 1, exc)
+                             platform_tag, route.value, attempt, max_retries + 1,
+                             redact_credentials(exc))
                 await _safe_close(ctx, browser)
                 if attempt <= max_retries:
                     await asyncio.sleep(min(10.0, (2 ** (attempt - 1)) + random.uniform(0, 0.5)))

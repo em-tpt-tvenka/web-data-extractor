@@ -73,7 +73,17 @@ def _now() -> str:
 def _upsert_op(doc: dict, now: str) -> UpdateOne:
     doc = dict(doc)
     _id = doc.pop("_id")
-    record_ids = [r for r in (doc.pop("source_record_ids", None) or [doc.get("source_record_id")]) if r]
+    raw_record_ids = (doc.pop("source_record_ids", None) or [doc.get("source_record_id")])
+    # Dedupe (order-preserving) before the $push below: $push + $slice can't
+    # also $addToSet the same field in one update (Mongo rejects touching one
+    # path twice), so this is the only place duplicates within this call's own
+    # ids can be caught before they count against the array's size cap.
+    seen_ids: set = set()
+    record_ids = []
+    for r in raw_record_ids:
+        if r and r not in seen_ids:
+            seen_ids.add(r)
+            record_ids.append(r)
     linked_pids = [p for p in (doc.pop("linked_product_ids", None) or []) if p]
     set_fields = {k: v for k, v in doc.items() if v is not None}
     set_fields["last_seen_at"] = now

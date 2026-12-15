@@ -241,11 +241,6 @@ class LocalStorage:
 
         if want_excel:
             try:
-                paths["excel"] = self._write_excel(
-                    target / f"{stem}.xlsx", dicts, columns=columns, review_sheet=is_twitter,
-                )
-                paths["excel"] = self._write_excel(target / f"{stem}.xlsx", dicts,
-                                                   columns=columns, review_sheet=is_twitter)
                 paths["excel"] = self._write_excel(target / f"{stem}.xlsx", dicts, columns=columns)
             except Exception as exc:
                 _log.error("event=export_excel_failed platform=%s run_id=%s error=%s",

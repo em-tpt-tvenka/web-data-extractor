@@ -13,6 +13,7 @@ from app.platforms.base import ScrapeResult
 from app.platforms.categories import RECORD_TYPE_LISTING
 from app.platforms.registry import get_adapter
 from app.processing import normalizer, quality_checker
+from app.reporting.services.review_sentiment_sync import sync_records as _sync_review_sentiments
 from app.schemas.record import SocialMentionRecord
 from app.schemas.scraping import JobStatus, Platform, ScrapeJobRequest
 from app.storage.database import get_db
@@ -204,6 +205,12 @@ class Orchestrator:
             try:
                 written = await self.records.upsert_many(pending_dicts, enabled=True) if pending_dicts else 0
                 collections = await self._save_collections(job_id, pending_dicts) if pending_dicts else {}
+                if pending_dicts:
+                    # Lexicon sentiment/aspects/complaints -- the same, non-LLM
+                    # classifier the reporting pipeline uses -- computed now so
+                    # report_review_sentiments has this job's data immediately,
+                    # instead of only after someone later requests a report.
+                    await _sync_review_sentiments(pending_dicts)
             except Exception as exc:
                 if not (storage_opts and storage_opts.mongodb):
                     raise  # service-wide MongoDB mode: same behaviour as before

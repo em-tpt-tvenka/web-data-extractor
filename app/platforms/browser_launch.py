@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import os
 import platform as _platform
+import re
 import shutil
 import socket
 import subprocess
@@ -34,6 +35,16 @@ from pathlib import Path
 from app.core.logging import get_logger
 
 _log = get_logger("browser_launch")
+
+# Matches the userinfo part of a URL (scheme://user:pass@host) so proxy
+# credentials embedded in a Playwright/Chromium error message never reach
+# logs verbatim -- defense in depth, no active leak confirmed as of writing.
+_CREDENTIALS_RE = re.compile(r"://[^/\s@]+:[^/\s@]+@")
+
+
+def redact_credentials(text: str) -> str:
+    """Strip ``user:pass@`` segments from ``text`` before it is logged."""
+    return _CREDENTIALS_RE.sub("://***:***@", str(text))
 
 
 def _free_port() -> int:
@@ -224,7 +235,7 @@ async def with_chrome_fallback(
         _log.warning(
             "event=playwright_launch_failed platform=%s error=%s "
             "message=falling back to a directly-launched Chrome over CDP",
-            platform, exc,
+            platform, redact_credentials(exc),
         )
         return await launch_direct_chrome(
             pw, profile_dir=profile_dir, headless=headless, user_agent=user_agent,

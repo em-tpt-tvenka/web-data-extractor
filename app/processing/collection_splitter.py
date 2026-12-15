@@ -264,9 +264,17 @@ def _review_doc_from_embedded(d: dict, product_id: str, r: dict) -> dict:
     Alibaba). ``review_type`` / ``reviewer_type`` default to a customer review;
     Alibaba sets them to tell supplier (store) feedback apart."""
     src, platform = d.get("source") or {}, (d.get("source") or {}).get("platform")
+    # More entropy than just (reviewer, date, rating, title, text) to shrink
+    # the collision surface for platforms with no native review id: both date
+    # fields (not just whichever is present), plus other per-review signals
+    # that two genuinely distinct reviews are unlikely to share identically.
+    # Deliberately excludes any positional/list-index component -- unlike a
+    # cache key, this id must stay stable across re-scrapes of the same
+    # product so repeats upsert instead of accumulating duplicates.
     review_id = r.get("review_id") or "gen:" + _hash(
-        platform, product_id, r.get("reviewer_name"), r.get("posted_date") or r.get("posted_relative"),
-        r.get("rating"), r.get("title"), r.get("review_text"))
+        platform, product_id, r.get("reviewer_name"), r.get("posted_date"), r.get("posted_relative"),
+        r.get("rating"), r.get("title"), r.get("review_text"),
+        r.get("helpful_count"), r.get("verified_purchase"), r.get("country_code"))
     review_type = r.get("review_type") or "review"
     return {
         # review_type is part of the identity so product / store / other review

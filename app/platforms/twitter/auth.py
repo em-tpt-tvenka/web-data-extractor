@@ -30,7 +30,9 @@ from app.platforms.browser_launch import with_chrome_fallback
 _log = get_logger("twitter.auth")
 
 _CHALLENGE_RE = re.compile(
-    r"arkose|captcha|are you a human|verify your identity|suspicious|unusual login",
+    r"arkose|captcha|are you a human|verify your identity|suspicious|unusual login|"
+    r"something is not right|confirmation code|verification code|enter the code|"
+    r"we sent|check your email|check your phone|enter code|one-time code|otp",
     re.I,
 )
 
@@ -154,7 +156,9 @@ async def login_with_credentials(
     await page.goto(login_url, wait_until="domcontentloaded")
     await page.wait_for_timeout(2000)
 
-    user_input = page.locator('input[autocomplete="username"], input[name="text"]').first
+    user_input = page.locator(
+        'input[name="username_or_email"], input[autocomplete="username"], input[name="text"]'
+    ).first
     await user_input.wait_for(state="visible", timeout=20_000)
     await user_input.fill(username)
     await user_input.press("Enter")
@@ -175,22 +179,29 @@ async def login_with_credentials(
     try:
         await pass_input.wait_for(state="visible", timeout=15_000)
     except Exception:
-        body = ""
-        try:
-            body = await page.inner_text("body")
-        except Exception:
-            pass
-        if _CHALLENGE_RE.search(body):
-            if headless:
-                raise ScrapingError(
-                    "Twitter login triggered a verification/CAPTCHA challenge in headless mode. "
-                    "Re-run with browser_headless=false or run `python -m app.platforms.twitter.auth` "
-                    "to complete dummy account sign-in once in the persistent profile."
-                )
-            return await _wait_for_manual_auth(
-                page, ctx, timeout_seconds=captcha_wait_seconds, reason="login_challenge"
+        # The password field never showed up -- X rejected/interrupted the
+        # flow at the identifier step (known rejection text, an unrecognized
+        # verification step, or anything else). In headed mode, this is never
+        # treated as a hard failure: stay on this exact page and hand off to
+        # whoever is sitting at the browser, since a human typing with their
+        # own keyboard does not hit the automation rejection a scripted
+        # fill()/type() does. Only headless mode (no one to hand off to) is a
+        # real failure.
+        if headless:
+            body = ""
+            try:
+                body = await page.inner_text("body")
+            except Exception:
+                pass
+            raise ScrapingError(
+                "Twitter login did not reach the password step in headless mode "
+                f"(page said: {body[:200]!r}). Re-run with browser_headless=false or run "
+                "`python -m app.platforms.twitter.auth` to complete dummy account sign-in "
+                "once in the persistent profile."
             )
-        return False
+        return await _wait_for_manual_auth(
+            page, ctx, timeout_seconds=captcha_wait_seconds, reason="login_challenge"
+        )
 
     await pass_input.fill(password)
     await pass_input.press("Enter")
@@ -200,21 +211,27 @@ async def login_with_credentials(
         _log.info("event=twitter_credential_login_success")
         return True
 
-    body = ""
-    try:
-        body = await page.inner_text("body")
-    except Exception:
-        pass
-    if _CHALLENGE_RE.search(body) or "/account/access" in (page.url or "").lower():
-        if headless:
+    # Password submitted but not obviously logged in yet: could be a
+    # recognized challenge/OTP prompt, or something the regex above doesn't
+    # cover -- either way, in headed mode this is handed off in place rather
+    # than silently failing (which previously caused the caller's own
+    # fallback to re-navigate to a blank login page, discarding this
+    # progress and looking like nothing had happened at all).
+    if headless:
+        body = ""
+        try:
+            body = await page.inner_text("body")
+        except Exception:
+            pass
+        if _CHALLENGE_RE.search(body) or "/account/access" in (page.url or "").lower():
             raise ScrapingError(
-                "Twitter dummy account requires interactive verification/CAPTCHA. "
+                "Twitter dummy account requires interactive verification/CAPTCHA/OTP. "
                 "Run `python -m app.platforms.twitter.auth` with a visible browser to sign in once."
             )
-        return await _wait_for_manual_auth(
-            page, ctx, timeout_seconds=captcha_wait_seconds, reason="post_password_challenge"
-        )
-    return await is_logged_in(page, ctx)
+        return False
+    return await _wait_for_manual_auth(
+        page, ctx, timeout_seconds=captcha_wait_seconds, reason="post_password_unresolved"
+    )
 
 
 async def ensure_authenticated(
@@ -245,7 +262,12 @@ async def ensure_authenticated(
             _log.warning("event=twitter_session_check_failed error=%s", exc)
 
     if username and password:
-        ok = await login_with_credentials(
+        # In headed mode, login_with_credentials already hands off to a full
+        # manual wait in place for any state it cannot resolve itself, so a
+        # False here means that wait already ran its course -- re-navigating
+        # to a fresh login page and waiting again would only discard
+        # whatever state the browser is in and double the wait for nothing.
+        return await login_with_credentials(
             ctx,
             page,
             base_url=base_url,
@@ -255,8 +277,6 @@ async def ensure_authenticated(
             headless=headless,
             captcha_wait_seconds=captcha_wait_seconds,
         )
-        if ok:
-            return True
 
     if not headless:
         await page.goto(f"{base_url.rstrip('/')}/i/flow/login", wait_until="domcontentloaded")
