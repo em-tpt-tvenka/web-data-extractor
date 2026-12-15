@@ -170,6 +170,8 @@ class Settings(BaseSettings):
     instagram_min_delay_seconds: float = 3.0
     instagram_max_delay_seconds: float = 7.0
     instagram_max_comments_default: int = 50
+    # Wall-clock budget for one post's comments + replies; empty = no limit.
+    instagram_max_comment_fetch_seconds: float | None = 1800
 
     # ElevenLabs speech-to-text (app/platforms/transcription.py), used to
     # transcribe Instagram reels / videos and X/Twitter videos

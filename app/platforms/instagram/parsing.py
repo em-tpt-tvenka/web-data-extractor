@@ -284,6 +284,9 @@ def parse_media_item(d: dict) -> dict:
         "source_type": source_type,
         "product_type": d.get("product_type"),
         "caption": _caption(d),
+        # Id of the caption's own comment object: the one "comment" to drop (M1).
+        "caption_pk": ((str(d["caption"].get("pk") or "") or None)
+                       if isinstance(d.get("caption"), dict) else None),
         "accessibility_caption": clean_text(d.get("accessibility_caption")),
         "taken_at": iso_from_unix(taken),
         "like_count": _first(_int(d.get("like_count")),
@@ -365,11 +368,17 @@ def limit_comments(comments: list[dict], limit: int) -> list[dict]:
     return out
 
 
+def comment_key(c: dict) -> str:
+    """Identity of a comment: its id, else author + time + text, so two equal
+    texts from one user at different times stay two comments (M2)."""
+    return c.get("comment_id") or f"{c.get('username')}|{c.get('created_at')}|{c.get('text')}"
+
+
 def merge_comments(existing: list[dict], new: list[dict]) -> list[dict]:
-    seen = {c.get("comment_id") or (c.get("username"), c.get("text")) for c in existing}
+    seen = {comment_key(c) for c in existing}
     out = list(existing)
     for c in new:
-        key = c.get("comment_id") or (c.get("username"), c.get("text"))
+        key = comment_key(c)
         if key not in seen and c.get("text"):
             seen.add(key)
             out.append(c)
@@ -532,11 +541,12 @@ _GENERIC = {"the", "a", "an", "for", "with", "and", "or", "of", "in", "on", "new
 
 
 def _words(text: str | None) -> set[str]:
-    return set(re.findall(r"[a-z0-9]+", (text or "").lower()))
+    # Apostrophes join their word ("men's" -> "mens") instead of splitting it.
+    return set(re.findall(r"[a-z0-9]+", re.sub(r"['\u2019]", "", (text or "").lower())))
 
 
 def _compact(text: str | None) -> str:
-    return re.sub(r"[^a-z0-9]+", "", (text or "").lower())
+    return re.sub(r"[^a-z0-9]+", "", re.sub(r"['\u2019]", "", (text or "").lower()))
 
 
 def _category_of_words(words: set[str]) -> str | None:
@@ -566,13 +576,35 @@ def _stem(t: str) -> str:
     return t[:-1] if len(t) > 3 and t.endswith("s") else t
 
 
+_ALTERNATIVES_RE = re.compile(r"\s*(?:,|&|/|\band\b|\bor\b)\s*", re.I)
+
+
 def mentions_requested(text: str | None, search) -> bool:
     """True when the caption (incl. hashtags) is about what was requested.
 
+    * A product naming several things ("furniture and home decor",
+      "sofas, beds") matches a caption about ANY of them.
     * A category search ("smartphones", "laptops", "smart tv") matches any
       caption naming that category or a well-known product line of it.
     * A specific product ("iPhone 16", "Galaxy S25 Ultra") needs every model
       token as a word, or the tokens run together as in a hashtag (#iphone16)."""
+    # Tagged with a hashtag that was searched for: about it by the author's own label.
+    tags = set(extract_hashtags(text))
+    if tags & set(derive_hashtags(search, limit=50)):
+        return True
+    parts = [p for p in _ALTERNATIVES_RE.split(search.product or "") if p.strip()]
+    if len(parts) > 1:
+        return any(_mentions_one(text, _with_product(search, p)) for p in parts)
+    return _mentions_one(text, search)
+
+
+def _with_product(search, product: str):
+    from types import SimpleNamespace
+    return SimpleNamespace(product=product, brand=getattr(search, "brand", None),
+                           keywords=getattr(search, "keywords", None))
+
+
+def _mentions_one(text: str | None, search) -> bool:
     required = _required_tokens(search)
     if not required:
         return True
@@ -586,8 +618,30 @@ def mentions_requested(text: str | None, search) -> bool:
         return bool(words & kws) or any(k in compact for k in kws if len(k) > 4)
     if all(t in words or _stem(t) in stems for t in required):
         return True
-    ordered = [t for t in re.findall(r"[a-z0-9]+", (search.product or "").lower()) if t in required]
-    return bool(ordered) and "".join(ordered) in _compact(text)
+    ordered = [t for t in re.findall(r"[a-z0-9]+", _compact_spaces(search.product)) if t in required]
+    if ordered and "".join(ordered) in _compact(text):
+        return True
+    # A broad category ("men's clothing", "skin care", "home decor"): no model
+    # number and no brand to pin it down, so a caption about ANY of its main
+    # words counts, also inside hashtags (#menswear, #skincareroutine).
+    if not getattr(search, "brand", None) and not any(any(ch.isdigit() for ch in t) for t in required):
+        # Everyday words ("home", "care") say nothing on their own.
+        strong = [t for t in required if t not in _WEAK_ALONE] or list(required)
+        if any(t in words or _stem(t) in stems for t in strong):
+            return True
+        tag_text = " ".join(extract_hashtags(text))
+        return any(len(t) >= 4 and (t in tag_text or _stem(t) in tag_text) for t in strong)
+    return False
+
+
+# Words too common to show what a caption is about when they appear alone.
+_WEAK_ALONE = {"home", "house", "care", "life", "style", "day", "love", "good", "time", "world",
+               "art", "design", "set", "kit", "accessories", "products", "items", "stuff", "things"}
+
+
+def _compact_spaces(text: str | None) -> str:
+    """Lower-cased text with apostrophes removed but word gaps kept."""
+    return re.sub(r"['\u2019]", "", (text or "").lower())
 
 
 def derive_hashtags(search, extra: list[str] | None = None, limit: int = 6) -> list[str]:

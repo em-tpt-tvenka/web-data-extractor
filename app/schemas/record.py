@@ -347,6 +347,10 @@ class SocialMentionRecord(BaseModel):
 
             # Drop e-commerce-only blocks from social-media payloads.
             for ecommerce_key in ("product_attributes", "commercial", "campaign", "review_summary"):
+                # Instagram keeps its comment coverage summary (collected vs.
+                # Instagram's count, comments Instagram did not serve).
+                if ecommerce_key == "review_summary" and platform == "instagram" and d.get(ecommerce_key):
+                    continue
                 d.pop(ecommerce_key, None)
             if not d.get("reviews"):
                 d.pop("reviews", None)
