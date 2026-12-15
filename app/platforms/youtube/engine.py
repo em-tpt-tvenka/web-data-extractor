@@ -510,6 +510,8 @@ class YouTubeEngineConfig:
     # None = every thread / every reply (all reply pages are followed).
     max_reply_threads: int | None = None
     max_replies_per_thread: int | None = None
+    # API mode: how many videos have their comments fetched at the same time.
+    comment_concurrency: int = 4
     headless: bool = False
     browser_channel: str = "chrome"
     chrome_profile_dir: str | None = None
@@ -525,7 +527,25 @@ def _comments_off(cfg: YouTubeEngineConfig) -> bool:
     return not cfg.fetch_comments or cfg.max_comments_per_video == 0
 
 
+def _api_error(status: int, raw: str) -> YouTubeAPIError:
+    """YouTubeAPIError from an HTTP error status and its response body."""
+    reason = None
+    msg = f"YouTube API HTTP {status}"
+    try:
+        payload = json.loads(raw) if raw else {}
+        err = payload.get("error") or {}
+        msg = err.get("message") or msg
+        errs = err.get("errors") or []
+        if errs and isinstance(errs[0], dict):
+            reason = errs[0].get("reason")
+    except Exception:
+        if raw:
+            msg = f"{msg}: {raw[:200]}"
+    return YouTubeAPIError(msg, status_code=status, reason=reason)
+
+
 def _default_http_get(url: str, timeout: int) -> dict[str, Any]:
+    """Blocking urllib getter: used only when httpx is not installed."""
     req = urllib.request.Request(url, headers={"Accept": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -536,19 +556,7 @@ def _default_http_get(url: str, timeout: int) -> dict[str, Any]:
             raw = exc.read().decode("utf-8", errors="replace")
         except Exception:
             pass
-        reason = None
-        msg = f"YouTube API HTTP {exc.code}"
-        try:
-            payload = json.loads(raw) if raw else {}
-            err = payload.get("error") or {}
-            msg = err.get("message") or msg
-            errs = err.get("errors") or []
-            if errs and isinstance(errs[0], dict):
-                reason = errs[0].get("reason")
-        except Exception:
-            if raw:
-                msg = f"{msg}: {raw[:200]}"
-        raise YouTubeAPIError(msg, status_code=exc.code, reason=reason) from exc
+        raise _api_error(exc.code, raw) from exc
     except urllib.error.URLError as exc:
         raise YouTubeAPIError(f"YouTube API request failed: {exc.reason}") from exc
 
@@ -561,7 +569,10 @@ class YouTubeEngine:
         http_get: Callable[[str, int], dict[str, Any]] | None = None,
     ) -> None:
         self.cfg = cfg
-        self._http_get = http_get or _default_http_get
+        # An injected getter (tests) is called as before; otherwise one shared
+        # httpx.AsyncClient keeps connections alive across every API call.
+        self._http_get = http_get
+        self._client: Any = None
         self.warnings: list[str] = []
         self.api_calls: int = 0
         self.total_comments_fetched: int = 0
@@ -576,7 +587,38 @@ class YouTubeEngine:
         base = self.cfg.base_url.rstrip("/")
         url = f"{base}/{endpoint.lstrip('/')}?{urllib.parse.urlencode(clean)}"
         self.api_calls += 1
-        return await asyncio.to_thread(self._http_get, url, self.cfg.timeout_seconds)
+        if self._http_get is not None:
+            return await asyncio.to_thread(self._http_get, url, self.cfg.timeout_seconds)
+        client = self._get_client()
+        if client is None:  # httpx not installed
+            return await asyncio.to_thread(_default_http_get, url, self.cfg.timeout_seconds)
+        try:
+            resp = await client.get(url)
+        except Exception as exc:  # httpx.HTTPError: timeout, connection reset...
+            raise YouTubeAPIError(f"YouTube API request failed: {exc}") from exc
+        if resp.status_code >= 400:
+            raise _api_error(resp.status_code, resp.text)
+        return resp.json()
+
+    def _get_client(self) -> Any:
+        if self._client is None:
+            try:
+                import httpx
+            except ImportError:
+                return None
+            self._client = httpx.AsyncClient(
+                timeout=self.cfg.timeout_seconds,
+                headers={"Accept": "application/json"},
+                limits=httpx.Limits(max_connections=10, max_keepalive_connections=10),
+            )
+        return self._client
+
+    async def _close_client(self) -> None:
+        if self._client is not None:
+            try:
+                await self._client.aclose()
+            finally:
+                self._client = None
 
     # ── YouTube Data API v3 mode ─────────────────────────────────────────
 
@@ -788,19 +830,29 @@ class YouTubeEngine:
                     video["channel_url"] = f"https://www.youtube.com/{ch['channel_username']}"
             video["scraped_at"] = scraped_at
             video["search_query"] = cfg.search_text
-            if not _comments_off(cfg) and video.get("comment_count") != 0:
+
+        # Each video's comments are independent: fetch a few videos at once.
+        sem = asyncio.Semaphore(max(1, cfg.comment_concurrency))
+
+        async def _comments_for(video: dict[str, Any]) -> tuple[list[dict[str, Any]], bool]:
+            if _comments_off(cfg) or video.get("comment_count") == 0:
+                return [], False
+            async with sem:
                 try:
-                    comments, disabled = await self.fetch_comments(video["video_id"])
-                except YouTubeAPIError as exc:
+                    return await self.fetch_comments(video["video_id"])
+                except Exception as exc:
+                    # Any failure (API error, malformed payload...) loses only
+                    # this video's comments, never the videos already collected.
                     _log.warning(
                         "event=youtube_comments_failed video_id=%s error=%s",
                         video["video_id"],
                         exc,
                     )
                     self.warnings.append(f"youtube:{video['video_id']}: {exc}")
-                    comments, disabled = [], False
-            else:
-                comments, disabled = [], False
+                    return [], False
+
+        results = await asyncio.gather(*(_comments_for(v) for v in videos))
+        for video, (comments, disabled) in zip(videos, results):
             video["comments"] = comments
             video["comments_disabled"] = disabled
             self.total_comments_fetched += len(comments)
@@ -1060,11 +1112,13 @@ class YouTubeEngine:
             if not _room(count, limit):
                 break
             stagnant = stagnant + 1 if count <= last_count else 0
-            if stagnant >= 2:
+            # Slow pages can pause between batches: stop only after several
+            # scrolls in a row load nothing, waiting longer after each one.
+            if stagnant >= 4:
                 break
             last_count = count
             await page.evaluate("window.scrollBy(0, 1400)")
-            await page.wait_for_timeout(1100)
+            await page.wait_for_timeout(1100 + 900 * stagnant)
 
         if cfg.include_replies:
             try:
@@ -1295,7 +1349,10 @@ class YouTubeEngine:
             cfg.max_comments_per_video,
             cfg.order,
         )
-        videos = await (self._run_api() if cfg.api_key else self._run_playwright())
+        try:
+            videos = await (self._run_api() if cfg.api_key else self._run_playwright())
+        finally:
+            await self._close_client()
         _log.info(
             "event=youtube_engine_done mode=%s query=%r videos=%d comments=%d api_calls=%d",
             self.mode,

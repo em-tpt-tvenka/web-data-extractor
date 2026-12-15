@@ -196,6 +196,17 @@ class YouTubeAdapter(PlatformAdapter):
                 if options.include_replies is not None
                 else settings.youtube_include_replies
             ),
+            max_reply_threads=(
+                options.max_reply_threads
+                if options.max_reply_threads is not None
+                else settings.youtube_max_reply_threads
+            ),
+            max_replies_per_thread=(
+                options.max_replies_per_thread
+                if options.max_replies_per_thread is not None
+                else settings.youtube_max_replies_per_thread
+            ),
+            comment_concurrency=settings.youtube_comment_concurrency,
             headless=_headless(options),
             browser_channel=settings.browser_channel,
             chrome_profile_dir=settings.profile_for("youtube"),
