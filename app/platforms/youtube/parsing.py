@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import calendar
 import html
 import re
 from datetime import date, datetime, timedelta, timezone
@@ -103,15 +102,6 @@ def format_duration(seconds: int | None) -> str | None:
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
 
 
-def _months_before(ref: date, months: int) -> date:
-    """``ref`` minus ``months`` calendar months; the day is clamped to the
-    target month's length (May 31 - 3 months = Feb 28/29)."""
-    total = ref.year * 12 + (ref.month - 1) - months
-    year, month = divmod(total, 12)
-    month += 1
-    return date(year, month, min(ref.day, calendar.monthrange(year, month)[1]))
-
-
 def parse_relative_date(text: str | None, reference: date | None = None) -> str | None:
     """Convert YouTube relative/display dates (e.g. ``'2 months ago'``,
     ``'Jun 15, 2026'``) into an ISO ``YYYY-MM-DD`` date string."""
@@ -125,14 +115,15 @@ def parse_relative_date(text: str | None, reference: date | None = None) -> str 
     if m:
         n = int(m.group(1))
         unit = m.group(2).lower()
-        # Calendar-aware for months/years ("2 months ago" on Mar 31 is
-        # Jan 31, not 60 days back), so dates near a range boundary land on
-        # the right side of it.
-        if unit == "month":
-            return _months_before(ref, n).isoformat()
-        if unit == "year":
-            return _months_before(ref, 12 * n).isoformat()
-        days = {"second": 0, "minute": 0, "hour": 0, "day": n, "week": n * 7}[unit]
+        days = {
+            "second": 0,
+            "minute": 0,
+            "hour": 0,
+            "day": n,
+            "week": n * 7,
+            "month": n * 30,
+            "year": n * 365,
+        }[unit]
         return (ref - timedelta(days=days)).isoformat()
 
     for fmt in ("%b %d, %Y", "%B %d, %Y", "%d %b %Y", "%d %B %Y", "%Y-%m-%d"):

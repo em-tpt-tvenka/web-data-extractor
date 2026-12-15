@@ -248,17 +248,7 @@ class Settings(BaseSettings):
     youtube_order: str = "relevance"
     youtube_region_code: str | None = None
     youtube_include_replies: bool = True
-    # Reply threads expanded per video / replies kept per comment. None = no limit.
-    youtube_max_reply_threads: int | None = None
-    youtube_max_replies_per_thread: int | None = None
-    # API mode: videos whose comments are fetched concurrently.
-    youtube_comment_concurrency: int = 4
     youtube_fetch_transcript: bool = True
-    # Comments + replies kept inside a YouTube video's document in the `records`
-    # collection (most-liked first), so a viral video stays under MongoDB's
-    # 16 MB document limit. Every comment still goes to `youtube_comments` and
-    # to the JSON/Excel export. None = no cap.
-    youtube_record_max_embedded_comments: int | None = 500
     # YouTube runs its browser headless (no visible window) by default, whatever
     # browser_headless says for the other platforms: it needs no login or CAPTCHA
     # solving. None = follow browser_headless. A request can override it with

@@ -203,14 +203,6 @@ def _reply_from_comment(r: dict[str, Any]) -> dict[str, Any]:
         "comment_count": r.get("reply_count") or 0,
         "repost_count": None,
         "view_count": None,
-        "reply_author_channel_id": r.get("author_channel_id"),
-        "reply_author_channel_url": r.get("author_channel_url"),
-        "reply_author_id_hash": r.get("author_id_hash"),
-        "published_at": r.get("published_at"),
-        "reply_url": r.get("url"),
-        "language": r.get("language"),
-        "hashtags": r.get("hashtags") or [],
-        "sentiment": r.get("sentiment"),
     }
 
 
@@ -262,7 +254,6 @@ def _review_from_comment(
         "reviewer_profile_url": c.get("author_channel_url"),
         "reviewer_avatar_url": c.get("author_avatar_url"),
         "reviewer_verified": c.get("author_verified"),
-        "published_at": c.get("published_at"),
         "updated_at": c.get("updated_at"),
         "review_url": c.get("url"),
         "hashtags": c.get("hashtags") or [],

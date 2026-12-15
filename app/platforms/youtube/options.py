@@ -25,11 +25,6 @@ class YouTubeOptions(BaseModel):
     comment_order: CommentOrder = "relevance"
     region_code: str | None = None
     include_replies: bool | None = None
-    # Safety valves for viral comments with huge reply threads.
-    # None = settings default (no limit unless configured); 0 threads = no
-    # extra reply pages beyond what the thread listing already includes.
-    max_reply_threads: int | None = Field(default=None, ge=0)
-    max_replies_per_thread: int | None = Field(default=None, ge=0)
     fetch_comments: bool = True
     fetch_transcript: bool | None = None
     # None = settings.youtube_headless (headless by default).
@@ -97,23 +92,6 @@ def config_schema() -> PlatformConfigSchema:
                 type=FieldType.boolean,
                 default=settings.youtube_include_replies,
                 description="Include inline comment replies returned by commentThreads.list.",
-            ),
-            ConfigField(
-                name="max_reply_threads",
-                label="Max reply threads per video",
-                type=FieldType.integer,
-                default=settings.youtube_max_reply_threads,
-                description="How many comment threads per video have all their replies expanded. "
-                "Leave empty for no limit.",
-                validation=ValidationRule(minimum=0),
-            ),
-            ConfigField(
-                name="max_replies_per_thread",
-                label="Max replies per comment",
-                type=FieldType.integer,
-                default=settings.youtube_max_replies_per_thread,
-                description="Replies kept per comment. Leave empty for no limit.",
-                validation=ValidationRule(minimum=0),
             ),
             ConfigField(
                 name="fetch_comments",

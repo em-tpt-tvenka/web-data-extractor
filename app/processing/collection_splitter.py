@@ -320,7 +320,6 @@ def _youtube_video_doc(d: dict) -> dict:
     brands = [b.get("brand_name") for b in (d.get("entities") or {}).get("brands") or [] if b.get("brand_name")]
     video_id = str(_first(d.get("video_id"), src.get("source_item_id")))
     linked_pid = _first(d.get("linked_product_id"), src.get("parent_item_id"), pe.get("product_id"))
-    transcript = d.get("transcript") or {}
     return {
         "_id": doc_id("youtube", video_id),
         "platform": "youtube",
@@ -348,12 +347,6 @@ def _youtube_video_doc(d: dict) -> dict:
         "linked_product_name": _first(d.get("linked_product_name"), pe.get("product_name")),
         "linked_product_ids": [linked_pid] if linked_pid else [],
         "brand": brands[0] if brands else None,
-        # Sentiment computed by the YouTube mapper: per-video aggregate of the
-        # comments plus title / description / transcript labels.
-        "sentiment_summary": d.get("sentiment_summary"),
-        "transcript_available": bool(transcript.get("available")),
-        "transcript_language": transcript.get("language"),
-        "transcript_sentiment": transcript.get("sentiment"),
         "tenant_id": tenant.get("tenant_id"),
         "project_id": tenant.get("project_id"),
         "marketplace": src.get("marketplace") or "youtube.com",
@@ -361,90 +354,6 @@ def _youtube_video_doc(d: dict) -> dict:
         "last_scraped_at": src.get("collected_at"),
         "source_record_ids": [d.get("_id")],
     }
-
-
-def _youtube_embedded_comment_docs(d: dict) -> list[dict]:
-    """``youtube_comments`` rows for the comments a video record carries in
-    ``reviews[]`` (each with its ``replies[]``), sentiment included. The
-    mapper embeds comments in the video record instead of emitting separate
-    ``youtube_comment`` records, so this is what fills the collection."""
-    src, content = d.get("source") or {}, d.get("content") or {}
-    prov, tenant = d.get("provenance") or {}, d.get("tenant") or {}
-    pe = _product_entity(d)
-    brands = [b.get("brand_name") for b in (d.get("entities") or {}).get("brands") or [] if b.get("brand_name")]
-    video_id = str(_first(d.get("video_id"), src.get("source_item_id")))
-    linked_pid = _first(d.get("linked_product_id"), src.get("parent_item_id"), pe.get("product_id"))
-    common = {
-        "platform": "youtube",
-        "video_id": video_id,
-        "video_title": content.get("title"),
-        "video_url": src.get("source_url"),
-        "linked_platform": d.get("linked_platform"),
-        "linked_product_id": linked_pid,
-        "linked_product_name": _first(d.get("linked_product_name"), pe.get("product_name")),
-        "linked_product_ids": [linked_pid] if linked_pid else [],
-        "brand": brands[0] if brands else None,
-        "tenant_id": tenant.get("tenant_id"),
-        "project_id": tenant.get("project_id"),
-        "marketplace": src.get("marketplace") or "youtube.com",
-        "last_collection_run_id": prov.get("collection_run_id"),
-        "last_scraped_at": src.get("collected_at"),
-        "source_record_id": d.get("_id"),
-    }
-    out: list[dict] = []
-    for r in d.get("reviews") or []:
-        if not isinstance(r, dict) or not r.get("review_id"):
-            continue
-        cid = str(r["review_id"])
-        out.append({
-            "_id": doc_id("youtube", video_id, cid),
-            **common,
-            "comment_id": cid,
-            "parent_comment_id": None,
-            "is_reply": False,
-            "url": r.get("review_url"),
-            "author_name": r.get("reviewer_name"),
-            "author_username": r.get("reviewer_username"),
-            "author_channel_id": r.get("reviewer_channel_id"),
-            "author_channel_url": r.get("reviewer_profile_url"),
-            "author_id_hash": r.get("reviewer_id_hash"),
-            "author_is_creator": r.get("reviewer_type") == "creator",
-            "text": r.get("review_text"),
-            "language": r.get("language"),
-            "hashtags": r.get("hashtags") or [],
-            "like_count": r.get("like_count") or 0,
-            "reply_count": r.get("comment_count") or 0,
-            "published_at": _first(r.get("published_at"), r.get("posted_date")),
-            "updated_at": r.get("updated_at"),
-            "sentiment": r.get("sentiment"),
-            "sentiment_label": (r.get("sentiment") or {}).get("label"),
-        })
-        for rep in r.get("replies") or []:
-            if not isinstance(rep, dict) or not rep.get("reply_id"):
-                continue
-            rid = str(rep["reply_id"])
-            out.append({
-                "_id": doc_id("youtube", video_id, rid),
-                **common,
-                "comment_id": rid,
-                "parent_comment_id": cid,
-                "is_reply": True,
-                "url": rep.get("reply_url"),
-                "author_name": rep.get("reply_author_name"),
-                "author_username": rep.get("reply_author_username"),
-                "author_channel_id": rep.get("reply_author_channel_id"),
-                "author_channel_url": rep.get("reply_author_channel_url"),
-                "author_id_hash": rep.get("reply_author_id_hash"),
-                "text": rep.get("reply_text"),
-                "language": rep.get("language"),
-                "hashtags": rep.get("hashtags") or [],
-                "like_count": rep.get("like_count") or 0,
-                "reply_count": rep.get("comment_count") or 0,
-                "published_at": _first(rep.get("published_at"), rep.get("posted_date")),
-                "sentiment": rep.get("sentiment"),
-                "sentiment_label": (rep.get("sentiment") or {}).get("label"),
-            })
-    return out
 
 
 def _youtube_comment_doc(d: dict) -> dict:
@@ -580,8 +489,6 @@ def split_records(records: list[SocialMentionRecord | dict]) -> dict[str, list[d
                 if src.get("source_type") == "youtube_video":
                     yv = _youtube_video_doc(d)
                     youtube_videos.setdefault(yv["_id"], yv)
-                    for yc in _youtube_embedded_comment_docs(d):
-                        youtube_comments.setdefault(yc["_id"], yc)
                 elif src.get("source_type") == "youtube_comment":
                     yc = _youtube_comment_doc(d)
                     youtube_comments.setdefault(yc["_id"], yc)
