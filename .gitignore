@@ -36,3 +36,8 @@ local_data/.*_ids.json
 
 
 .idea/
+
+# Frontend (frontend/)
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
