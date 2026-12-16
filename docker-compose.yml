@@ -52,5 +52,56 @@ services:
       retries: 5
     restart: unless-stopped
 
+  # Runs scrape jobs (app.workers.tasks.run_scrape_job). Requires .env's
+  # job_executor=celery -- the host API process dispatches jobs to these
+  # workers over the redis broker instead of running them in its own process.
+  # No container_name (replicas need Compose to generate unique names) and no
+  # -Q flag (celery_app.py defines no task_routes, so everything -- scraping,
+  # reporting, ops -- goes to the single default "celery" queue).
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: web-data-extractor-worker
+    command: ["celery", "-A", "app.workers.celery_app", "worker", "--loglevel=info", "--concurrency=1"]
+    volumes:
+      # Job status (local_data/jobs/*.json), exports, debug output and
+      # persistent Chrome profiles are all plain files under local_data/ --
+      # bind-mounted (not a named volume) so this container reads/writes the
+      # exact same files the host-run API process does.
+      - ./local_data:/app/local_data
+      # app/core/config.py's settings_customise_sources() deliberately makes
+      # the .env FILE win over OS env vars (reversed from pydantic-settings'
+      # default, to dodge a stale VS Code terminal env copy) -- so an
+      # `environment:` override here is silently ignored, since the image's
+      # baked-in .env (from the Dockerfile's `COPY . .`) still wins. Mount
+      # .env.worker over it instead: same real secrets, but
+      # celery_broker_url/celery_result_backend/mongo_uri repointed at
+      # container-reachable addresses (redis:6379, host.docker.internal).
+      - ./.env.worker:/app/.env:ro
+    depends_on:
+      redis:
+        condition: service_healthy
+    deploy:
+      replicas: 4
+    restart: unless-stopped
+
+  # Celery beat: the scheduled backup/retention/disk-monitor tasks in
+  # celery_app.py's beat_schedule. Exactly one replica -- running this inside
+  # each of the 4 worker replicas would fire every scheduled task 4x.
+  beat:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: web-data-extractor-worker
+    command: ["celery", "-A", "app.workers.celery_app", "beat", "--loglevel=info"]
+    volumes:
+      - ./local_data:/app/local_data
+      - ./.env.worker:/app/.env:ro
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
 volumes:
   redis_data:

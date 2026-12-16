@@ -1210,10 +1210,10 @@ class TwitterEngine:
                                 if not self._matches_filters(post):
                                     continue
                                 posts.append(post)
-                                if len(posts) >= self.cfg.max_products:
+                                if self.cfg.max_products > 0 and len(posts) >= self.cfg.max_products:
                                     break
 
-                            if len(posts) >= self.cfg.max_products:
+                            if self.cfg.max_products > 0 and len(posts) >= self.cfg.max_products:
                                 break
                             if page_number + 1 >= page_limit:
                                 break
@@ -1224,9 +1224,9 @@ class TwitterEngine:
                             await asyncio.sleep(random.uniform(1.5, 2.5))
                             await self._flush_graphql_responses()
 
-                if self.cfg.target_accounts and len(posts) < self.cfg.max_products:
+                if self.cfg.target_accounts and (self.cfg.max_products <= 0 or len(posts) < self.cfg.max_products):
                     for handle in self.cfg.target_accounts:
-                        if len(posts) >= self.cfg.max_products:
+                        if self.cfg.max_products > 0 and len(posts) >= self.cfg.max_products:
                             break
                         account_url = f"{self.cfg.base_url.rstrip('/')}/{handle}"
                         try:
@@ -1263,7 +1263,7 @@ class TwitterEngine:
                                 if not self._matches_filters(post):
                                     continue
                                 posts.append(post)
-                                if len(posts) >= self.cfg.max_products:
+                                if self.cfg.max_products > 0 and len(posts) >= self.cfg.max_products:
                                     break
                         except TwitterSessionError:
                             raise

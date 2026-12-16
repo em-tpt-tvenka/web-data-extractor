@@ -90,7 +90,7 @@ export default function NewExtraction() {
         brand,
         keywords: keywordsText.split(",").map((s) => s.trim()).filter(Boolean),
         marketplace,
-        maxProducts: Number(maxProducts) || 20,
+        maxProducts: maxProducts === null || maxProducts === "" ? 20 : Number(maxProducts),
         maxPages: Number(maxPages),
         dateRange: resolveDateRange(dateRangeSelection, customStart, customEnd),
         formats,
@@ -188,17 +188,32 @@ export default function NewExtraction() {
               value={keywordsText.split(",").map((s) => s.trim()).filter(Boolean)}
               onChange={(arr) => setKeywordsText(arr.join(", "))}
             />
-            <FormField
-              field={{
-                name: "marketplace",
-                label: "Marketplace",
-                type: "enum",
-                validation: { required: true },
-                options: (MARKETPLACE_OPTIONS[platform] || []).map((m) => ({ value: m, label: m })),
-              }}
-              value={marketplace}
-              onChange={setMarketplace}
-            />
+            {(MARKETPLACE_OPTIONS[platform] || []).length > 1 ? (
+              <FormField
+                field={{
+                  name: "marketplace",
+                  label: "Marketplace",
+                  type: "enum",
+                  validation: { required: true },
+                  options: (MARKETPLACE_OPTIONS[platform] || []).map((m) => ({ value: m, label: m })),
+                }}
+                value={marketplace}
+                onChange={setMarketplace}
+              />
+            ) : (
+              <div className="mb-4">
+                <label className="block text-sm font-medium text-plum mb-1">
+                  Marketplace<span className="text-coral"> *</span>
+                </label>
+                <input
+                  type="text"
+                  value={marketplace}
+                  disabled
+                  readOnly
+                  className="w-full rounded-lg border border-violet/15 bg-lilac/30 px-3 py-2 text-sm text-plum/70 cursor-not-allowed"
+                />
+              </div>
+            )}
             <div className="mb-4">
               <label className="block text-sm font-medium text-plum mb-1">Date range</label>
               <select
@@ -248,7 +263,13 @@ export default function NewExtraction() {
         <Card title="Limits" subtitle="How much to collect" className="mb-6">
           <div className="grid grid-cols-1 md:grid-cols-2 gap-x-6">
             <FormField
-              field={{ name: "max_products", label: "Max products/videos/posts", type: "integer", validation: { minimum: 1, maximum: 500 } }}
+              field={{
+                name: "max_products",
+                label: "Max products/videos/posts",
+                type: "integer",
+                description: "0 = unlimited (collect everything found)",
+                validation: { minimum: 0, maximum: 500 },
+              }}
               value={maxProducts}
               onChange={setMaxProducts}
             />

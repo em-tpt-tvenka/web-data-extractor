@@ -7,7 +7,6 @@ import {
   TrendUpIcon,
   LayersIcon,
   ShieldIcon,
-  SettingsIcon,
 } from "./icons.jsx";
 
 const NAV_ITEMS = [
@@ -18,12 +17,11 @@ const NAV_ITEMS = [
   { to: "/analytics", label: "Analytics & Reports", icon: TrendUpIcon },
   { to: "/platforms", label: "Platforms", icon: LayersIcon },
   { to: "/captcha", label: "CAPTCHA & Access", icon: ShieldIcon },
-  { to: "/system", label: "System Operations", icon: SettingsIcon },
 ];
 
 export default function Sidebar() {
   return (
-    <aside className="w-64 shrink-0 bg-lavender/60 border-r border-violet/20 min-h-screen px-4 py-6">
+    <aside className="w-64 shrink-0 bg-lavender/60 border-r border-violet/20 h-screen overflow-y-auto px-4 py-6">
       <div className="text-[11px] font-semibold tracking-widest text-plum/60 px-3 mb-2">
         WORKSPACE
       </div>

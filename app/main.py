@@ -4,13 +4,13 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from app.api.v1 import captcha, jobs, platforms, scraping, social
+from app.api.v1 import captcha, jobs, platforms, records, scraping, social
 from app.captcha.anomaly_repository import anomaly_repository, baseline_repository
 from app.captcha.state_repository import state_repository as captcha_state_repository
 from app.core.config import settings
 from app.core.exceptions import AppError
 from app.core.logging import configure_logging, get_logger
-from app.orchestrator.job_manager import _INLINE_TASKS
+from app.orchestrator.job_manager import _INLINE_TASKS, job_manager
 from app.reporting.api import routes as reporting_routes
 from app.reporting.repositories.indexes import ensure_reporting_indexes
 from app.storage.database import ensure_indexes
@@ -31,6 +31,12 @@ async def lifespan(app: FastAPI):
             _log.info("event=mongodb_disabled msg=scraped data is saved to local JSON/Excel only")
     except Exception as exc:
         _log.warning("event=index_setup_failed error=%s", exc)
+    try:
+        reconciled = await job_manager.reconcile_orphaned_jobs()
+        if reconciled:
+            _log.warning("event=startup_orphaned_jobs_marked_failed count=%d", reconciled)
+    except Exception as exc:
+        _log.warning("event=orphan_reconciliation_failed error=%s", exc)
     yield
     # Graceful drain: a restart used to kill every in-flight inline job
     # outright (observed repeatedly in practice), discarding all progress on
@@ -65,5 +71,5 @@ async def _app_error_handler(request: Request, exc: AppError) -> JSONResponse:
 async def health() -> dict[str, str]:
     return {"status": "ok"}
 
-for module in (scraping, social, jobs, platforms, captcha, reporting_routes):
+for module in (scraping, social, jobs, platforms, captcha, records, reporting_routes):
     app.include_router(module.router, prefix=settings.api_v1_prefix)

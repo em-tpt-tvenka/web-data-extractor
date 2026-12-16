@@ -10,6 +10,7 @@ venv/
 
 # Environment / secrets
 .env
+.env.worker
 
 # Local runtime data (keep the directory layout, ignore contents)
 local_data/exports/*

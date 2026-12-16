@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import re
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from pymongo import UpdateOne
@@ -85,6 +87,62 @@ class RecordRepository:
         async for doc in cursor:
             out[doc["source"]["source_item_id"]] = doc["_id"]
         return out
+
+    async def list(
+        self, *, platform: str | None = None, q: str | None = None, limit: int = 50, skip: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Browse the records collection for the Data Explorer UI. No text
+        index exists yet, so ``q`` is a case-insensitive regex match against
+        the product name / post title rather than a $text search."""
+        query: dict[str, Any] = {}
+        if platform:
+            query["source.platform"] = platform
+        if q:
+            pattern = {"$regex": re.escape(q), "$options": "i"}
+            query["$or"] = [
+                {"entities.products.product_name": pattern},
+                {"content.title": pattern},
+            ]
+        total = await self._col.count_documents(query)
+        cursor = (
+            self._col.find(query)
+            .sort("lifecycle.last_seen_at", -1)
+            .skip(skip)
+            .limit(limit)
+        )
+        docs = [doc async for doc in cursor]
+        return docs, total
+
+    async def stats(self, days: int = 7) -> dict[str, Any]:
+        """Total record count plus a per-day new-record count for the last
+        ``days`` days, for the Overview dashboard. Grouped by
+        lifecycle.first_seen_at (when a record was newly collected) rather
+        than last_seen_at, so a record re-scraped on a later day isn't
+        counted again as "new" that day. Both are stored as ISO-8601 strings
+        (see app/schemas/history.py's LifecycleBlock), not BSON dates, so
+        this groups in Python rather than via a Mongo date aggregation."""
+        total = await self._col.count_documents({})
+        since = (datetime.now(timezone.utc) - timedelta(days=days - 1)).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        cursor = self._col.find(
+            {"lifecycle.first_seen_at": {"$gte": since.isoformat()}},
+            {"lifecycle.first_seen_at": 1},
+        )
+        counts: dict[str, int] = {}
+        async for doc in cursor:
+            ts = (doc.get("lifecycle") or {}).get("first_seen_at")
+            if not ts or not isinstance(ts, str):
+                continue
+            day = ts[:10]
+            counts[day] = counts.get(day, 0) + 1
+        daily = [
+            {"date": (since + timedelta(days=i)).date().isoformat(), "count": counts.get(
+                (since + timedelta(days=i)).date().isoformat(), 0
+            )}
+            for i in range(days)
+        ]
+        return {"total_records": total, "daily": daily}
 
     async def upsert_many(
         self, records: list[SocialMentionRecord | dict[str, Any]], *, enabled: bool | None = None

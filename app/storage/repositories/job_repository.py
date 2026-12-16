@@ -51,3 +51,8 @@ class JobRepository:
 
     async def mark_status(self, job_id: str, status: JobStatus, **extra: Any) -> None:
         await self.update(job_id, status=status.value, **extra)
+
+    async def list_by_status(self, statuses: set[str]) -> list[dict]:
+        if not settings.use_mongodb:
+            return local_state.job_list(statuses=statuses)
+        return [doc async for doc in self._col.find({"status": {"$in": list(statuses)}}, {"_id": 0})]

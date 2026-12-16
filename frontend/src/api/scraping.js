@@ -38,7 +38,7 @@ export function createScrapeJob({
       exclude_keywords: excludeKeywords || [],
     },
     scraping_options: {
-      max_products: maxProducts || 20,
+      max_products: maxProducts === null || maxProducts === undefined || maxProducts === "" ? 20 : maxProducts,
       max_pages: maxPages ?? 1,
       date_range: dateRange || { type: "last_1_year" },
     },
@@ -46,6 +46,11 @@ export function createScrapeJob({
     platform_options: platformOptions && Object.keys(platformOptions).length
       ? { [platform]: platformOptions }
       : {},
+    // Also write to MongoDB (in addition to the file export above) so this
+    // job's records show up in Data Explorer. The service default is
+    // files-only; a Mongo write failure here falls back to file-only and
+    // doesn't fail the job (see app/orchestrator/engine.py).
+    storage: { mongodb: true },
   };
   return post("/scraping/jobs", body);
 }

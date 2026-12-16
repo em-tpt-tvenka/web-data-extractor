@@ -114,6 +114,35 @@ class JobManager:
             error=doc.get("error"),
         )
 
+    async def reconcile_orphaned_jobs(self) -> int:
+        """Called once at startup. Only meaningful for job_executor=inline:
+        there, a job's execution *is* an asyncio task inside this API server
+        process, so a job still `pending`/`queued`/`running` when the server
+        stops (restart, crash, -Force kill) has that task destroyed with
+        nothing left to ever mark it finished -- it would otherwise show as
+        `running` forever. Skipped entirely for job_executor=celery: there, a
+        job runs in a separate, independently long-lived worker process, so
+        the API server restarting says nothing about whether that job is
+        still genuinely in progress. `waiting_for_verification` is also left
+        alone even in inline mode: that state is resumed by a human resolving
+        the CAPTCHA via a separate API call, not by the original task."""
+        if settings.job_executor != "inline":
+            return 0
+        orphaned = await self.jobs.list_by_status({
+            JobStatus.pending.value, JobStatus.queued.value, JobStatus.running.value,
+        })
+        now = datetime.now(timezone.utc)
+        for doc in orphaned:
+            await self.jobs.mark_status(
+                doc["job_id"], JobStatus.failed, finished_at=now,
+                error="interrupted: the server restarted while this job was running",
+            )
+            _log.warning("event=job_orphan_reconciled job_id=%s previous_status=%s",
+                        doc["job_id"], doc.get("status"))
+        if orphaned:
+            _log.info("event=orphaned_jobs_reconciled count=%d", len(orphaned))
+        return len(orphaned)
+
     async def cancel_job(self, job_id: str) -> JobStatusResponse:
         """Request cancellation; idempotent and never rewrites a job that's
         already finished. A job that hasn't started yet (pending/queued) is

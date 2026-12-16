@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { BarChart, Bar, XAxis, Tooltip, ResponsiveContainer, Cell } from "recharts";
 import PageHeader from "../components/PageHeader.jsx";
@@ -7,29 +7,52 @@ import StatCard from "../components/StatCard.jsx";
 import DataTable from "../components/DataTable.jsx";
 import Badge from "../components/Badge.jsx";
 import Button from "../components/Button.jsx";
+import LoadingSpinner from "../components/LoadingSpinner.jsx";
 import { useTrackedJobs } from "../lib/useJobPolling.js";
 import { TERMINAL_STATUSES } from "../api/jobs.js";
 import { PlusCircleIcon } from "../components/icons.jsx";
+import { getRecordStats } from "../api/records.js";
 
-const WEEKLY_ACTIVITY = [
-  { day: "Mon", records: 1800 },
-  { day: "Tue", records: 2600 },
-  { day: "Wed", records: 2100 },
-  { day: "Thu", records: 3000 },
-  { day: "Fri", records: 2300 },
-  { day: "Sat", records: 3400, peak: true },
-  { day: "Sun", records: 2800 },
-];
+const TERMINAL_FAILURE_STATUSES = new Set([
+  "failed", "access_restricted", "network_error", "cancelled",
+]);
 
 export default function Overview() {
   const navigate = useNavigate();
   const jobs = useTrackedJobs();
+  const [stats, setStats] = useState(null);
+  const [statsError, setStatsError] = useState(null);
+
+  useEffect(() => {
+    getRecordStats(7)
+      .then(setStats)
+      .catch((err) => setStatsError(err.message));
+  }, []);
 
   const { activeCount, completedCount } = useMemo(() => {
     const active = jobs.filter((j) => !TERMINAL_STATUSES.has(j.status)).length;
     const completed = jobs.filter((j) => j.status === "completed").length;
     return { activeCount: active, completedCount: completed };
   }, [jobs]);
+
+  const successRate = useMemo(() => {
+    const finished = jobs.filter(
+      (j) => j.status === "completed" || TERMINAL_FAILURE_STATUSES.has(j.status)
+    );
+    if (!finished.length) return null;
+    const ok = finished.filter((j) => j.status === "completed").length;
+    return Math.round((ok / finished.length) * 1000) / 10;
+  }, [jobs]);
+
+  const weeklyActivity = useMemo(() => {
+    if (!stats) return [];
+    const max = Math.max(...stats.daily.map((d) => d.count), 0);
+    return stats.daily.map((d) => ({
+      day: new Date(d.date).toLocaleDateString(undefined, { weekday: "short" }),
+      records: d.count,
+      peak: max > 0 && d.count === max,
+    }));
+  }, [stats]);
 
   const recentJobs = jobs.slice(0, 5);
 
@@ -51,8 +74,16 @@ export default function Overview() {
       <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mb-6">
         <StatCard value={activeCount} label="Active jobs (this session)" dot="violet" />
         <StatCard value={completedCount} label="Completed jobs (this session)" dot="emerald" />
-        <StatCard value="24,891" label="Products collected" dot="coral" />
-        <StatCard value="96.8%" label="Success rate" dot="plum" />
+        <StatCard
+          value={stats ? stats.total_records.toLocaleString() : "—"}
+          label="Records collected (all time)"
+          dot="coral"
+        />
+        <StatCard
+          value={successRate == null ? "—" : `${successRate}%`}
+          label="Success rate (this session)"
+          dot="plum"
+        />
       </div>
 
       <Card
@@ -60,30 +91,36 @@ export default function Overview() {
         subtitle="Records collected over the last seven days"
         className="mb-6"
       >
-        <ResponsiveContainer width="100%" height={220}>
-          <BarChart data={WEEKLY_ACTIVITY} barCategoryGap="28%">
-            <XAxis
-              dataKey="day"
-              axisLine={false}
-              tickLine={false}
-              tick={{ fill: "#51445E", fontSize: 12 }}
-            />
-            <Tooltip
-              cursor={{ fill: "#E9E2F0", opacity: 0.4 }}
-              contentStyle={{ borderRadius: 12, border: "1px solid #E9E2F0", fontSize: 13 }}
-              formatter={(value) => [`${value.toLocaleString()} records`, "Collected"]}
-            />
-            <Bar dataKey="records" radius={[4, 4, 0, 0]} maxBarSize={48}>
-              {WEEKLY_ACTIVITY.map((entry, i) => (
-                <Cell key={i} fill={entry.peak ? "#D9957E" : "#B99ACB"} />
-              ))}
-            </Bar>
-          </BarChart>
-        </ResponsiveContainer>
-        <p className="text-xs text-plum/50 mt-2">
-          <span className="inline-block w-2 h-2 rounded-full bg-violet mr-1" /> Daily volume
-          <span className="inline-block w-2 h-2 rounded-full bg-coral ml-3 mr-1" /> Highest day
-        </p>
+        {statsError && <p className="text-sm text-coral">Could not load collection activity: {statsError}</p>}
+        {!stats && !statsError && <LoadingSpinner label="Loading collection activity…" />}
+        {stats && (
+          <>
+            <ResponsiveContainer width="100%" height={220}>
+              <BarChart data={weeklyActivity} barCategoryGap="28%">
+                <XAxis
+                  dataKey="day"
+                  axisLine={false}
+                  tickLine={false}
+                  tick={{ fill: "#51445E", fontSize: 12 }}
+                />
+                <Tooltip
+                  cursor={{ fill: "#E9E2F0", opacity: 0.4 }}
+                  contentStyle={{ borderRadius: 12, border: "1px solid #E9E2F0", fontSize: 13 }}
+                  formatter={(value) => [`${value.toLocaleString()} records`, "Collected"]}
+                />
+                <Bar dataKey="records" radius={[4, 4, 0, 0]} maxBarSize={48}>
+                  {weeklyActivity.map((entry, i) => (
+                    <Cell key={i} fill={entry.peak ? "#D9957E" : "#B99ACB"} />
+                  ))}
+                </Bar>
+              </BarChart>
+            </ResponsiveContainer>
+            <p className="text-xs text-plum/50 mt-2">
+              <span className="inline-block w-2 h-2 rounded-full bg-violet mr-1" /> Daily volume
+              <span className="inline-block w-2 h-2 rounded-full bg-coral ml-3 mr-1" /> Highest day
+            </p>
+          </>
+        )}
       </Card>
 
       <Card title="Recent jobs" subtitle="Jobs started from this app">

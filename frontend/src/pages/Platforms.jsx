@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { Link } from "react-router-dom";
 import PageHeader from "../components/PageHeader.jsx";
 import Card from "../components/Card.jsx";
 import LoadingSpinner from "../components/LoadingSpinner.jsx";
@@ -39,9 +40,10 @@ export default function Platforms() {
             {names.map((name) => {
               const status = statusByPlatform[name];
               return (
-                <div
+                <Link
                   key={name}
-                  className="rounded-xl border border-violet/15 bg-lilac/30 p-4 flex flex-col gap-2"
+                  to={`/platforms/${name}`}
+                  className="rounded-xl border border-violet/15 bg-lilac/30 p-4 flex flex-col gap-2 hover:border-violet/40 hover:bg-lilac/50 transition-colors"
                 >
                   <div className="flex items-center justify-between">
                     <span className="font-semibold capitalize text-plum">{name}</span>
@@ -64,7 +66,7 @@ export default function Platforms() {
                       ? "Config schema unavailable"
                       : "—"}
                   </p>
-                </div>
+                </Link>
               );
             })}
           </div>

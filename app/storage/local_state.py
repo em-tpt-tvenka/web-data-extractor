@@ -80,6 +80,18 @@ def job_update(job_id: str, fields: dict) -> None:
         write_json(path, doc)
 
 
+def job_list(*, statuses: set[str] | None = None) -> list[dict]:
+    out = []
+    for path in _jobs_dir().glob("*.json"):
+        doc = read_json(path)
+        if doc is None:
+            continue
+        if statuses is not None and doc.get("status") not in statuses:
+            continue
+        out.append(doc)
+    return out
+
+
 def _captcha_dir() -> Path:
     d = Path(settings.jobs_dir).parent / "captcha_challenges"
     d.mkdir(parents=True, exist_ok=True)

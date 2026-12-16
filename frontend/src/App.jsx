@@ -7,27 +7,29 @@ import JobsMonitor from "./pages/JobsMonitor.jsx";
 import DataExplorer from "./pages/DataExplorer.jsx";
 import AnalyticsReports from "./pages/AnalyticsReports.jsx";
 import Platforms from "./pages/Platforms.jsx";
+import PlatformDetail from "./pages/PlatformDetail.jsx";
 import CaptchaAccess from "./pages/CaptchaAccess.jsx";
-import SystemOperations from "./pages/SystemOperations.jsx";
 
 export default function App() {
   return (
-    <div className="min-h-screen bg-lilac flex">
+    <div className="h-screen bg-lilac flex overflow-hidden">
       <Sidebar />
-      <div className="flex-1 min-w-0">
+      <div className="flex-1 min-w-0 h-screen flex flex-col overflow-hidden">
         <Header />
-        <main className="px-8 py-8 max-w-6xl">
-          <Routes>
-            <Route path="/" element={<Overview />} />
-            <Route path="/new-extraction" element={<NewExtraction />} />
-            <Route path="/jobs" element={<JobsMonitor />} />
-            <Route path="/data-explorer" element={<DataExplorer />} />
-            <Route path="/analytics" element={<AnalyticsReports />} />
-            <Route path="/platforms" element={<Platforms />} />
-            <Route path="/captcha" element={<CaptchaAccess />} />
-            <Route path="/system" element={<SystemOperations />} />
-          </Routes>
-        </main>
+        <div className="flex-1 overflow-y-auto">
+          <main className="px-8 py-8 max-w-6xl">
+            <Routes>
+              <Route path="/" element={<Overview />} />
+              <Route path="/new-extraction" element={<NewExtraction />} />
+              <Route path="/jobs" element={<JobsMonitor />} />
+              <Route path="/data-explorer" element={<DataExplorer />} />
+              <Route path="/analytics" element={<AnalyticsReports />} />
+              <Route path="/platforms" element={<Platforms />} />
+              <Route path="/platforms/:platform" element={<PlatformDetail />} />
+              <Route path="/captcha" element={<CaptchaAccess />} />
+            </Routes>
+          </main>
+        </div>
       </div>
     </div>
   );

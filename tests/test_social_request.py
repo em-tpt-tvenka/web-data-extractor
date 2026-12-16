@@ -70,7 +70,7 @@ def test_filled_example_maps_everything():
 @pytest.mark.parametrize("bad", [
     {"filters": {"content_types": ["memes"]}},
     {"filters": {"sentiment": ["angry"]}},
-    {"filters": {"max_records": 0}},
+    {"filters": {"max_records": -1}},   # 0 is valid now (0 = unlimited)
     {"filters": {"date_range": "custom"}},
     {"search": {"product": "x", "country": "India"}},
     {"platform": "myspace"},
