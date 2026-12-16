@@ -92,6 +92,9 @@ class Settings(BaseSettings):
     # Previously only a dataclass default, never wired from settings, so it
     # could never actually be tuned at runtime like other platforms' retries.
     flipkart_search_page_retries: int = 3
+    # Seconds a whole Flipkart job may spend crawling other variants' pages
+    # (shared by all its products); empty/None = no limit.
+    flipkart_variant_crawl_budget_seconds: float | None = 600
 
     profile_base_dir: str = str(PROJECT_ROOT / "local_data" / "profiles")
     chrome_profile_dir: str | None = str(PROJECT_ROOT / "local_data" / "chrome_scraper_profile")
