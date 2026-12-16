@@ -111,6 +111,9 @@ class Settings(BaseSettings):
     # Previously only a dataclass default, never wired from settings, so it
     # could never actually be tuned at runtime like other platforms' retries.
     flipkart_search_page_retries: int = 3
+    # Seconds a whole Flipkart job may spend crawling other variants' pages
+    # (shared by all its products); empty/None = no limit.
+    flipkart_variant_crawl_budget_seconds: float | None = 600
 
     profile_base_dir: str = str(PROJECT_ROOT / "local_data" / "profiles")
     chrome_profile_dir: str | None = str(PROJECT_ROOT / "local_data" / "chrome_scraper_profile")
@@ -176,6 +179,12 @@ class Settings(BaseSettings):
     amazon_max_requests_per_minute: float = 20.0
 
     amazon_cooldown_minutes: float = 60.0
+    # Hard per-product review budget (AmazonEngineConfig); 0 = no cap.
+    amazon_review_max_listings_per_product: int = 250
+    amazon_review_max_seconds_per_product: float = 1800.0
+    # Extra search pages beyond max_pages fetched to reach max_products when
+    # cards are skipped (sponsored/duplicate/excluded); 0 = respect max_pages.
+    amazon_search_backfill_pages: int = 15
 
     storage_batch_size: int = 500
     # Bounds the incremental writer's in-memory queue so a slow/down MongoDB

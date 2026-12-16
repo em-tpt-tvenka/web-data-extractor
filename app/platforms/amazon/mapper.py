@@ -415,6 +415,13 @@ class _ProductContext:
         # One batched detection per product (parallel for large review sets).
         for entry, lang in zip(out, detect_languages([e["review_text"] or e["title"] for e in out])):
             entry["language"] = lang
+        # How each kept review was matched to a variant; "unknown" reviews are
+        # left out of any variant-level rollup, so their number is reported.
+        self.variant_mapping_counts = {"verified": 0, "inferred": 0, "parent_level": 0, "unknown": 0}
+        for entry in out:
+            status = (entry.get("variant_mapping") or {}).get("status")
+            if status in self.variant_mapping_counts:
+                self.variant_mapping_counts[status] += 1
         return out
 
     def review_summary(self, kept_reviews: int, request: ScrapeJobRequest) -> dict | None:
@@ -428,6 +435,10 @@ class _ProductContext:
         summary["reviews_before_date_filter"] = getattr(self, "reviews_before_filter", kept_reviews)
         summary["reviews_in_output"] = kept_reviews
         summary["date_window"] = request.scraping_options.date_range.type.value
+        counts = getattr(self, "variant_mapping_counts", None)
+        if counts is not None:
+            summary["variant_mapping_counts"] = dict(counts)
+            summary["reviews_variant_unknown"] = counts["unknown"]
         return summary
 
 

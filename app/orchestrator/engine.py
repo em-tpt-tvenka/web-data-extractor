@@ -44,6 +44,8 @@ _NON_RETRYABLE_MARKERS = (
     # The user closed the visible browser window: retrying would just reopen
     # it against their wishes (instagram.engine.BROWSER_CLOSED_MESSAGE).
     "browser window was closed",
+    # Same deliberate stop, older wording still raised by Alibaba's engine.
+    "browser was closed",
     # Instagram account checkpoint (risky email, suspended...): a retry lands
     # on the same page again (instagram.engine.CHECKPOINT_MARKER).
     "account checkpoint",
@@ -327,8 +329,6 @@ class Orchestrator:
             if not exports:
                 raise ScrapingError("MongoDB is off for this job and no local file was written "
                                     "(enable storage.json / storage.csv or export_excel)")
-        if store is not None and exports.get("reviews"):
-            store.discard_partial_file()
 
         # adapter.scrape() returned without raising -- but some platform
         # engines (Alibaba, Samsung) treat an unresolved CAPTCHA/access
@@ -394,7 +394,6 @@ class Orchestrator:
         store = IncrementalStore(
             adapter, request, job_id, db=get_db(), records_repo=self.records,
             collections_repo=self.collections, assign_identity=self._assign_identity,
-            export_dir=self.local.platform_dir(request.platform.value),
             batch_size=settings.storage_batch_size, resume_hours=settings.resume_completed_within_hours,
             queue_maxsize=settings.storage_queue_maxsize,
         )

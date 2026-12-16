@@ -266,6 +266,16 @@ _VARIANT_COLOR_WORDS = {
 }
 
 
+
+def is_requested_product(product_name, search) -> bool:
+    """The one product-identity check shared by a platform's engine (run
+    before the review scrape) and its adapter (run after): the right model
+    or generation, and not an accessory listing. One function so the two
+    checks cannot drift apart."""
+    if not matches_requested_model(product_name, search):
+        return False  # a different model/generation than the one requested
+    return not is_accessory_listing(product_name, search)  # case/charger/... listing
+
 def _strip_variant_tokens(text: str) -> str:
     """Remove storage/RAM-size tokens and colour words, leaving the model-line
     name as a sorted, deduplicated token set (e.g. "Samsung Galaxy A36 5G

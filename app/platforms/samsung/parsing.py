@@ -8,7 +8,10 @@ from urllib.parse import urljoin, urlparse
 
 from bs4 import BeautifulSoup
 
+from app.core.logging import get_logger
 from app.platforms import common
+
+_log = get_logger("samsung.parsing")
 
 # Colour vocabulary used to recover a colour from a product title or URL slug
 # when the specification table does not expose one. Base colours only; marketing
@@ -55,6 +58,18 @@ _PRODUCT_SEGMENTS = (
 
 PRODUCT_MODEL_SUFFIX_REGEX = re.compile(
     r"-([a-z]{1,4}\d{1,4}[a-z0-9\-]+|[a-z0-9]{3,}-[a-z0-9]{3,})/?$", re.I)
+
+# A real Samsung PDP is always <category>/<sub-category>/<product-slug>/.
+# Two-segment paths in the product categories are sub-category listing pages
+# (confirmed against all three sitemaps: e.g. refrigerators/bottom-mount-freezer,
+# smartphones/mobiles-by-ram-size, monitors/32-inch-monitors -- 22 of them, no
+# products), yet PRODUCT_MODEL_SUFFIX_REGEX's loose second branch matches any
+# two-word slug, so such a page was scraped as a "product" and then dropped.
+_MIN_PRODUCT_PATH_SEGMENTS = 3
+
+
+def _looks_like_product_path(parts: list[str]) -> bool:
+    return len(parts) >= _MIN_PRODUCT_PATH_SEGMENTS and bool(PRODUCT_MODEL_SUFFIX_REGEX.search(parts[-1]))
 
 _CATEGORY_KEYWORDS = {
     "laptops": ("laptop", "laptops", "galaxy book", "galaxy-book", "notebook", "copilot"),
@@ -118,7 +133,7 @@ def product_urls_from_sitemap(xml: str, base: str, category: str | None) -> list
             if seg and seg not in low:
                 continue
         parts = [p for p in link.replace(root + "/", "").strip("/").split("/") if p]
-        if len(parts) >= 2 and PRODUCT_MODEL_SUFFIX_REGEX.search(parts[-1]):
+        if _looks_like_product_path(parts):
             clean = link.rstrip("/") + "/"
             if clean not in seen:
                 seen.add(clean)
@@ -176,7 +191,7 @@ def search_result_urls(html: str, base_url: str, base: str) -> list[str]:
         if not any(seg in low for seg in _PRODUCT_SEGMENTS):
             continue
         parts = [p for p in full.replace(root + "/", "").strip("/").split("/") if p]
-        if len(parts) >= 2 and PRODUCT_MODEL_SUFFIX_REGEX.search(parts[-1]):
+        if _looks_like_product_path(parts):
             clean = full.rstrip("/") + "/"
             if clean not in seen:
                 seen.add(clean)
@@ -554,7 +569,17 @@ def _product_id(html: str, url: str, products: list[dict]) -> str:
             if v and str(v).strip():
                 return str(v).strip().upper()
     parts = [p for p in urlparse(url).path.strip("/").split("/") if p]
-    return parts[-1].upper() if parts else "UNKNOWN"
+    if parts:
+        return parts[-1].upper()
+    names = sorted(str(p.get("name")) for p in products if p.get("name"))
+    if not names:
+        title = re.search(r"<title[^>]*>(.*?)</title>", html or "", re.I | re.S)
+        names = [title.group(1).strip()] if title else []
+    if not names and not url:
+        names = [html or ""]
+    fallback = "GEN-" + common.sha_hash(url or "", *names)[:16].upper()
+    _log.warning("event=product_id_fallback url=%s product_id=%s", (url or "")[:100], fallback)
+    return fallback
 
 
 def _product_name(html: str, soup: BeautifulSoup, products: list[dict]) -> str | None:

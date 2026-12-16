@@ -68,14 +68,6 @@ def _money(amount, currency) -> MoneyAmount | None:
     return MoneyAmount(amount=amount, currency=currency) if amount is not None else None
 
 
-def _find(flat: dict, *names):
-    for want in names:
-        for k, v in (flat or {}).items():
-            if k.split(" | ", 1)[-1].strip().lower() == want.lower() and v:
-                return v
-    return None
-
-
 def _capacity(raw):
     if not raw:
         return None
@@ -173,8 +165,8 @@ class _ProductContext:
 
         self.model_number = model.get("model_number")
         self.color = model.get("color")
-        self.capacity = _capacity(_find(self.flat, "Capacity", "Storage", "Total Capacity"))
-        self.energy_rating = _energy(_find(self.flat, "Energy Rating", "Star Rating"))
+        self.capacity = _capacity(parsing._flat_find(self.flat, "Capacity", "Storage", "Total Capacity"))
+        self.energy_rating = _energy(parsing._flat_find(self.flat, "Energy Rating", "Star Rating"))
         self.breadcrumbs = model.get("breadcrumbs") or []
         self.warranty_text = model.get("warranty_text")
         self.highlights = model.get("highlights") or []
@@ -182,6 +174,7 @@ class _ProductContext:
         self.manufacturer = model.get("manufacturer") or None
         self.reviews_before_filter = 0
         self.reviews_outside_window = 0
+        self.reviews_failed_mapping = 0
 
     def entities(self) -> EntitiesBlock:
         capacity_dict = self.capacity.model_dump() if self.capacity else None
@@ -364,6 +357,7 @@ class _ProductContext:
         raw = self.model.get("reviews") or []
         self.reviews_before_filter = len(raw)
         self.reviews_outside_window = 0
+        self.reviews_failed_mapping = 0
         combinations = self.model.get("variant_details") or []
         out, seen = [], set()
         for r in raw:
@@ -390,6 +384,7 @@ class _ProductContext:
                 entry.update(_variant_mapping_fields(r.get("variant"), combinations))
                 out.append(entry)
             except Exception as exc:
+                self.reviews_failed_mapping += 1
                 _log.warning("event=review_map_failed product=%s error=%s", self.product_id, exc)
         for entry, lang in zip(out, detect_languages([e["review_text"] or e["title"] for e in out])):
             entry["language"] = lang
@@ -402,6 +397,7 @@ class _ProductContext:
         summary["reviews_collected"] = kept_reviews
         summary["reviews_outside_date_range"] = self.reviews_outside_window
         summary["reviews_before_date_filter"] = self.reviews_before_filter
+        summary["reviews_failed_mapping"] = self.reviews_failed_mapping
         summary["reviews_in_output"] = kept_reviews
         summary["date_window"] = request.scraping_options.date_range.type.value
         return summary

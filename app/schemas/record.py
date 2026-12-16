@@ -165,7 +165,8 @@ STANDARD_SOCIAL_RECORD: dict[str, Any] = {
         "rating_breakdown": None, "aspect_ratings": None, "total_photo_count": None,
         "total_video_count": None, "recommended_count": None, "helpful_vote_count": None,
         "reviews_collected": None, "reviews_outside_date_range": None,
-        "reviews_before_date_filter": None, "reviews_in_output": None, "date_window": None,
+        "reviews_before_date_filter": None, "reviews_failed_mapping": None,
+        "reviews_in_output": None, "date_window": None,
         "top_level_reviews": None, "replies": None, "comments_disabled": None,
     },
     "reviews": [{

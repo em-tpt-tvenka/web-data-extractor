@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from typing import Awaitable, Callable
 
 from app.core.logging import get_logger
@@ -32,7 +30,6 @@ class IncrementalStore:
         records_repo,
         collections_repo,
         assign_identity: Callable[[list[SocialMentionRecord], ScrapeJobRequest], Awaitable[None]],
-        export_dir: Path | None = None,
         batch_size: int = 500,
         resume_hours: float = 24.0,
         queue_maxsize: int = 50,
@@ -43,10 +40,6 @@ class IncrementalStore:
         self.assign_identity = assign_identity
         self.batch_size = max(1, batch_size)
         self.resume_hours = resume_hours
-        self.jsonl: Path | None = None
-        if export_dir is not None:
-            export_dir.mkdir(parents=True, exist_ok=True)
-            self.jsonl = export_dir / f"{request.platform.value}_{run_id}.partial.jsonl"
         self.flushed: set[str] = set()  # source_item_ids already written by this run
         # Keyed by the model's own product_id, not id(model) -- a memory
         # address CPython can reuse once the original dict is garbage-collected.
@@ -75,18 +68,19 @@ class IncrementalStore:
                 "unique_reviews_stored": sum(self.unique_stored.values()),
                 "write_errors": self.write_errors[:20]}
 
-    def discard_partial_file(self) -> None:
-        """The final export replaces the crash-safe partial file on success."""
-        if self.jsonl is not None:
-            try:
-                self.jsonl.unlink(missing_ok=True)
-            except Exception:
-                pass
-
     # ── engine hook: resume ─────────────────────────────────────────────
 
-    async def product_completed(self, platform: str, product_id: str) -> bool:
-        doc = await self.db["products"].find_one({"_id": f"{platform}:{product_id}"}, {"last_seen_at": 1})
+    async def product_completed(self, platform: str, product_id: str, signature: str | None = None) -> bool:
+        """True when ``product_id`` was finished recently (within
+        resume_hours). With ``signature`` (a hash of the job's collection
+        settings, see FlipkartEngine.resume_signature), only a run with the
+        SAME settings counts: the products collection alone cannot tell
+        whether a different review sort/window/price filter was used."""
+        if signature is not None:
+            doc = await self.db["resume_state"].find_one(
+                {"_id": f"{platform}:{product_id}:{signature}"}, {"last_seen_at": 1})
+        else:
+            doc = await self.db["products"].find_one({"_id": f"{platform}:{product_id}"}, {"last_seen_at": 1})
         if not doc or not doc.get("last_seen_at"):
             return False
         try:
@@ -96,6 +90,15 @@ class IncrementalStore:
         if seen.tzinfo is None:
             seen = seen.replace(tzinfo=timezone.utc)
         return _now() - seen <= timedelta(hours=self.resume_hours)
+
+    async def mark_completed(self, platform: str, product_id: str, signature: str) -> None:
+        """Record that ``product_id`` was finished under these settings
+        (called by _flush once the product's data is written)."""
+        await self.db["resume_state"].update_one(
+            {"_id": f"{platform}:{product_id}:{signature}"},
+            {"$set": {"platform": platform, "product_id": product_id, "signature": signature,
+                      "last_seen_at": _now().isoformat()}},
+            upsert=True)
 
     # ── engine hook: incremental storage ────────────────────────────────
 
@@ -153,8 +156,7 @@ class IncrementalStore:
         try:
             await self.assign_identity(records, self.request)
             normalizer.finalize(records)
-            # Dump .to_mongo() once and reuse it for the DB writes and the
-            # crash-safe jsonl append, instead of re-dumping the same records.
+            # Dump .to_mongo() once and reuse it for both DB writes.
             record_dicts = [r.to_mongo() for r in records]
             await self.records_repo.upsert_many(record_dicts)
             await self.collections_repo.save_scraped_data(record_dicts)
@@ -169,16 +171,10 @@ class IncrementalStore:
             self.flushed.update(r.source.source_item_id for r in recs)
             self.unique_stored[pid] = await self.db["reviews"].count_documents(
                 {"platform": platform, "product_id": pid})
-        self._append_jsonl(record_dicts)
+            if model.get("resume_signature"):
+                try:
+                    await self.mark_completed(platform, pid, model["resume_signature"])
+                except Exception as exc:
+                    _log.warning("event=resume_mark_failed product_id=%s error=%s", pid, exc)
         _log.info("event=incremental_flush products=%d reviews=%d batch=%d",
                   len(batch), sum(len(r.reviews or []) for r in records), self.batches_written)
-
-    def _append_jsonl(self, record_dicts: list[dict]) -> None:
-        if self.jsonl is None:
-            return
-        try:
-            with self.jsonl.open("a", encoding="utf-8") as fh:
-                for d in record_dicts:
-                    fh.write(json.dumps(d, ensure_ascii=False, default=str) + "\n")
-        except Exception as exc:
-            _log.warning("event=partial_jsonl_failed error=%s", exc)

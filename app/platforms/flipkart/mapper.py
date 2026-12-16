@@ -87,20 +87,15 @@ def _parse_review_date(value) -> date | None:
         return None
 
 
-# The variant chip text scraped from Flipkart often trails the real descriptor
-# with the discount arrow and prices (e.g. "128 GB + 4 GB  ↓22% 22,999
-# ₹17,999"). Keep only the descriptor by cutting at the first discount
-# arrow (↓) or the first price token (\d...₹ or ₹...\d).
-_VARIANT_OPTION_CUT = re.compile(r"↓|\d[\d,]*\s*₹|₹\s*\d")
+# Variant chip text trails the descriptor with the discount arrow and prices
+# ("128 GB + 4 GB  ↓22% 22,999 ₹17,999"); parsing.clean_variant_option cuts it.
+# One shared implementation (F-L3) instead of a copy of its regex here.
+_clean_variant_option = parsing.clean_variant_option
 
-
-def _clean_variant_option(text):
-    if not isinstance(text, str) or not text:
-        return text
-    m = _VARIANT_OPTION_CUT.search(text)
-    if m:
-        text = text[:m.start()]
-    return re.sub(r"\s+", " ", text).strip()
+# best_variant_match returns matched/given attributes rounded to 2 decimals,
+# so 1.0 means every attribute the review names matched exactly one variant.
+# Compared with a hair of tolerance rather than == 1.0 for float safety (F-L4).
+VERIFIED_MATCH_CONFIDENCE = 0.999
 
 
 def _clean_variants(variants):
@@ -153,7 +148,7 @@ def _variant_mapping_fields(variant_text: str | None, combinations: list[dict]) 
         "variant_name": match.get("variant_name"),
         "variant_attributes": match.get("attributes"),
         "variant_mapping": {
-            "status": "verified" if confidence >= 0.999 else "inferred",
+            "status": "verified" if confidence >= VERIFIED_MATCH_CONFIDENCE else "inferred",
             "method": "source_metadata",
             "confidence": confidence,
         },

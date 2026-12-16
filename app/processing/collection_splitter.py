@@ -217,7 +217,9 @@ def _retailer_doc(d: dict) -> dict:
 # ── reviews ─────────────────────────────────────────────────────────────────
 
 def _review_doc_from_record(d: dict, product_id: str) -> dict:
-    """A review that is its own record (Alibaba, Samsung, Walmart, Best Buy)."""
+    """A review that is its own record (Alibaba, Walmart, Best Buy). Samsung
+    is not one of these: its mapper always embeds reviews in the listing
+    record, so they go through ``_review_doc_from_embedded``."""
     src, content, author = d.get("source") or {}, d.get("content") or {}, d.get("author") or {}
     metrics, loc = d.get("metrics") or {}, d.get("location") or {}
     review_id = str(src.get("source_item_id"))
@@ -260,7 +262,7 @@ def _review_doc_from_record(d: dict, product_id: str) -> dict:
 
 def _review_doc_from_embedded(d: dict, product_id: str, r: dict) -> dict:
     """A review embedded in a listing's ``reviews`` list (Flipkart, Amazon,
-    Alibaba). ``review_type`` / ``reviewer_type`` default to a customer review;
+    Samsung, Alibaba). ``review_type`` / ``reviewer_type`` default to a customer review;
     Alibaba sets them to tell supplier (store) feedback apart."""
     src, platform = d.get("source") or {}, (d.get("source") or {}).get("platform")
     # More entropy than just (reviewer, date, rating, title, text) to shrink

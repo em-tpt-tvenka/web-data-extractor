@@ -60,6 +60,11 @@ class SamsungAdapter(PlatformAdapter):
 
         opts = request.scraping_options
         window_start, _window_end = resolve_window(opts.date_range)
+        tuning: dict = {}
+        if options.variant_detail_concurrency is not None:
+            tuning["variant_detail_concurrency"] = options.variant_detail_concurrency
+        if options.max_sibling_variant_pages is not None:
+            tuning["max_sibling_variant_pages"] = options.max_sibling_variant_pages
         return EngineConfig(
             job_id=run_id,
             search_text=search_text,
@@ -78,7 +83,10 @@ class SamsungAdapter(PlatformAdapter):
             bv_passkey=settings.samsung_bv_passkey,
             debug_dir=settings.debug_dir,
             product_concurrency=settings.samsung_product_concurrency,
-            block_heavy_resources=settings.samsung_block_heavy_resources,
+            block_heavy_resources=(options.block_heavy_resources
+                                   if options.block_heavy_resources is not None
+                                   else settings.samsung_block_heavy_resources),
+            **tuning,
         )
 
     def _passes_filters(self, model: dict, request: ScrapeJobRequest) -> bool:
@@ -115,6 +123,9 @@ class SamsungAdapter(PlatformAdapter):
                 "max_price": float(filters.max_price) if filters.max_price is not None else None,
                 "exclude_keywords": filters.exclude_keywords,
                 "category": options.category,
+                "variant_detail_concurrency": options.variant_detail_concurrency,
+                "max_sibling_variant_pages": options.max_sibling_variant_pages,
+                "block_heavy_resources": options.block_heavy_resources,
             },
             "actual": {
                 "products_discovered": len(models),

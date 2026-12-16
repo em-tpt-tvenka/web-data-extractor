@@ -1,10 +1,27 @@
+"""Amazon scraping engine (browser-driven).
+
+Accepted risk -- scraping the website instead of Amazon's official API:
+Amazon's Product Advertising API (PA-API 5) has no customer reviews and only
+a subset of the listing data this connector collects (offers, bank/EMI
+offers, specification tables, variant pages), and it needs an Associates
+account. So this engine drives a real browser and parses Amazon's HTML
+(app.platforms.amazon.parsing). That is a deliberate, accepted trade-off,
+and the single biggest source of fragility here: when Amazon changes a page
+template, selectors and decode helpers stop matching without an error. Known
+mitigations: parsing failures save the page to debug_dir, review completeness
+is measured (review_summary.coverage_percent / incomplete_reason), and
+CAPTCHA, throttling and sign-in walls are detected and reported instead of
+being parsed as empty results.
+"""
 
 from __future__ import annotations
 
 import asyncio
 import contextvars
+import functools
 import json
 import math
+import os
 import random
 import re
 import urllib.parse
@@ -90,6 +107,12 @@ class BrowserClosedError(Exception):
     """The browser/context went away (closed window, crash). Not retryable."""
 
 
+# Matches the orchestrator's non-retryable marker ("browser window was
+# closed"): closing the window is how a user deliberately stops a run (e.g. to
+# escape a CAPTCHA), so the job must not be auto-retried.
+BROWSER_CLOSED_MESSAGE = "browser window was closed"
+
+
 def _is_closed_error(exc: Exception) -> bool:
     return "has been closed" in str(exc) or exc.__class__.__name__ == "TargetClosedError"
 
@@ -123,6 +146,15 @@ class AmazonEngineConfig:
     throttle_retries: int = 3
     max_requests_per_minute: float = 20.0  # all requests combined; 0 = no overall cap
     cooldown_minutes: float = 60.0
+    # Hard per-product review budget, on top of the keyword stall heuristic:
+    # one product with thousands of reviews must not hold the shared rate
+    # limiters indefinitely. 0 = no cap.
+    review_max_listings_per_product: int = 250
+    review_max_seconds_per_product: float = 1800.0
+    # Extra search pages fetched (beyond max_pages) to backfill max_products
+    # when cards are skipped as sponsored/duplicate/excluded. 0 = never fetch
+    # more than max_pages.
+    search_backfill_pages: int = _SEARCH_BACKFILL_CAP
 
     detail_concurrency: int = 1   # concurrent PRODUCTS
     variant_concurrency: int = 1  # concurrent OTHER-VARIANT pages within one product's crawl
@@ -167,6 +199,11 @@ _STARS = (("five_star", 5), ("four_star", 4), ("three_star", 3), ("two_star", 2)
 # Amazon shows at most this many reviews per review listing (verified live:
 # "Show 10 more reviews" disappears after 100 even when thousands exist).
 LISTING_CAP = 100
+
+
+@functools.lru_cache(maxsize=512)
+def _keyword_regex(kw: str) -> re.Pattern:
+    return re.compile(rf"\b{re.escape(kw)}\b", re.I)
 
 
 def base_review_filters(cfg: AmazonEngineConfig) -> dict[str, str]:
@@ -216,6 +253,12 @@ class AmazonEngine:
         self.review_block_events = 0
         self.review_pages_blocked = False  # confirmed: later products probe once, no back-off
         self.products_reviews_blocked = 0
+        # Set when an earlier run recorded a review-page block that is still
+        # cooling down: review pages are skipped, search/product pages are not.
+        self.review_cooldown_until: datetime | None = None
+        self.products_reviews_skipped_cooldown = 0
+        self.products_review_budget_reached = 0
+        self.search_page_limit: int | None = None
         # Optional orchestrator hooks (incremental storage / resume); see app.storage.incremental.
         self.hooks = None
         self.emit_filter = None  # adapter post-filter: products it would drop are not stored
@@ -226,33 +269,60 @@ class AmazonEngine:
 
     # ── cool-down between runs after Amazon rate-limits this session ─────
 
-    def _cooldown_file(self) -> Path | None:
-        return Path(self.cfg.profile_dir) / ".amazon_cooldown.json" if self.cfg.profile_dir else None
+    def _cooldown_file(self, scope: str = "session") -> Path | None:
+        """One cooldown file per marketplace (amazon.in, amazon.com, ... are
+        independent sessions: a block on one must not stop the others) and
+        per scope: "session" (search/product throttling, stops the whole next
+        run) or "reviews" (review pages refused, skips only review pages)."""
+        if not self.cfg.profile_dir:
+            return None
+        domain = re.sub(r"[^a-z0-9.]+", "_", self.cfg.marketplace.domain.lower())
+        suffix = "" if scope == "session" else f"_{scope}"
+        return Path(self.cfg.profile_dir) / f".amazon_cooldown_{domain}{suffix}.json"
 
-    def cooldown_remaining(self) -> tuple[datetime, datetime] | None:
+    def cooldown_remaining(self, scope: str = "session") -> tuple[datetime, datetime] | None:
         """``(limited_at, allowed_after)`` while a recorded rate limit is still
         cooling down, else None."""
-        f = self._cooldown_file()
-        if f is None or self.cfg.cooldown_minutes <= 0 or not f.exists():
+        f = self._cooldown_file(scope)
+        if f is None or self.cfg.cooldown_minutes <= 0:
             return None
         try:
             data = json.loads(f.read_text(encoding="utf-8"))
             limited_at = datetime.fromisoformat(data["limited_at"])
-        except Exception:
+        except FileNotFoundError:
             return None
+        except Exception as exc:
+            # Writes are atomic, so this is a damaged file, not a half-written
+            # one. Not ignored: the file's own write time is used as the time
+            # of the block, so the cooldown still applies (and still expires).
+            try:
+                limited_at = datetime.fromtimestamp(f.stat().st_mtime, tz=timezone.utc)
+            except OSError:
+                return None
+            _log.warning("event=cooldown_file_unreadable file=%s error=%s using_file_time=%s",
+                         f, exc, limited_at.isoformat())
         allowed = limited_at + timedelta(minutes=self.cfg.cooldown_minutes)
         return (limited_at, allowed) if datetime.now(timezone.utc) < allowed else None
 
-    def _record_rate_limit(self, reason: str) -> None:
-        f = self._cooldown_file()
+    def _record_rate_limit(self, reason: str, scope: str = "session") -> None:
+        f = self._cooldown_file(scope)
         if f is None:
             return
+        tmp = f.with_name(f"{f.name}.{os.getpid()}.tmp")
         try:
             f.parent.mkdir(parents=True, exist_ok=True)
-            f.write_text(json.dumps({"limited_at": datetime.now(timezone.utc).isoformat(), "reason": reason[:300]}),
-                         encoding="utf-8")
+            # Write-then-rename: a reader never sees a half-written file.
+            tmp.write_text(json.dumps({"limited_at": datetime.now(timezone.utc).isoformat(),
+                                       "marketplace": self.cfg.marketplace.domain,
+                                       "scope": scope, "reason": reason[:300]}),
+                           encoding="utf-8")
+            os.replace(tmp, f)
         except Exception as exc:
-            _log.warning("event=cooldown_record_failed error=%s", exc)
+            _log.warning("event=cooldown_record_failed file=%s error=%s", f, exc)
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     # ── Browser helpers ──────────────────────────────────────────────────
 
@@ -399,7 +469,7 @@ class AmazonEngine:
         attempt, throttled = 0, 0
         while attempt < self.cfg.max_retries:
             if self._closed or page.is_closed():
-                raise BrowserClosedError("browser was closed")
+                raise BrowserClosedError(BROWSER_CLOSED_MESSAGE)
             await self._throttle()
             try:
                 resp = await page.goto(url, wait_until="domcontentloaded", timeout=self.cfg.nav_timeout_ms)
@@ -431,7 +501,7 @@ class AmazonEngine:
                 raise
             except Exception as exc:
                 if _is_closed_error(exc) or page.is_closed():
-                    raise BrowserClosedError("browser was closed") from exc
+                    raise BrowserClosedError(BROWSER_CLOSED_MESSAGE) from exc
                 attempt += 1
                 last_err = exc
                 backoff = 5 * attempt + random.uniform(0, 3)
@@ -544,7 +614,7 @@ class AmazonEngine:
                     raise
                 except Exception as exc:
                     if _is_closed_error(exc) or page.is_closed() or self._closed:
-                        raise BrowserClosedError("browser was closed") from exc
+                        raise BrowserClosedError(BROWSER_CLOSED_MESSAGE) from exc
                     await self._resolve_captcha(page)  # raises BlockedError if it can't be cleared
                     _log.warning("event=review_batch_retry asin=%s listing=%s batch=%d attempt=%d/%d error=%s",
                                  asin, label, batches + 1, attempt, cfg.max_retries, exc.__class__.__name__)
@@ -595,7 +665,9 @@ class AmazonEngine:
                        f"{self._last_status.get(asin)}) {refused} time(s); review pages are refused to this "
                        "session (rate-limited) - wait before running again")
                 if not self.review_pages_blocked:
-                    self._record_rate_limit(msg)
+                    # Narrow scope: only review pages were refused, so later
+                    # runs skip review pages but still scrape search/products.
+                    self._record_rate_limit(msg, scope="reviews")
                 self.review_pages_blocked = True
                 raise ReviewPagesBlocked(msg)
             base = self.cfg.throttle_backoff_seconds * 2 ** (refused - 1)
@@ -650,16 +722,48 @@ class AmazonEngine:
         found: dict = {}
         tried: set = set()
         base = base_review_filters(cfg)
+        # Running per-star counters and per-star key lists (AZ-M3): no full
+        # rescan of ``found`` for every keyword listing.
+        star_counts: dict = {}
+        keys_by_star: dict = {}
+        content_merges = 0
+        listings_loaded = 0
+        started = asyncio.get_running_loop().time()
 
         class _LoginRequired(Exception):
             pass
 
+        class _BudgetReached(Exception):
+            pass
+
+        def check_budget() -> None:
+            if cfg.review_max_listings_per_product > 0 and \
+                    listings_loaded >= cfg.review_max_listings_per_product:
+                raise _BudgetReached(f"{listings_loaded} review listings "
+                                     f"(review_max_listings_per_product={cfg.review_max_listings_per_product})")
+            elapsed = asyncio.get_running_loop().time() - started
+            if cfg.review_max_seconds_per_product > 0 and elapsed >= cfg.review_max_seconds_per_product:
+                raise _BudgetReached(f"{elapsed:.0f}s of review collection "
+                                     f"(review_max_seconds_per_product={cfg.review_max_seconds_per_product:g})")
+
+        def count(review: dict, delta: int, k) -> None:
+            rating = review.get("rating")
+            star_counts[rating] = star_counts.get(rating, 0) + delta
+            bucket = keys_by_star.setdefault(rating, [])
+            if delta > 0:
+                bucket.append(k)
+            elif k in bucket:
+                bucket.remove(k)
+
         async def window(extra: dict[str, str], label: str, have=None) -> dict | None:
+            nonlocal listings_loaded, content_merges
             filters = {**base, **extra}
             key = tuple(sorted(filters.items()))
             if key in tried:
                 return None
             tried.add(key)
+            check_budget()
+            listings_loaded += 1
             try:
                 res = await self._load_listing(page, asin, filters, label, have)
             except (BrowserClosedError, BlockedError):
@@ -679,9 +783,17 @@ class AmazonEngine:
             for r in res["reviews"]:
                 k = parsing.review_key(r)
                 if k in found:
-                    found[k] = parsing.merge_reviews([found[k]], [r])[0]
+                    old = found[k]
+                    merged = parsing.merge_reviews([old], [r])[0]
+                    if merged.get("rating") != old.get("rating"):
+                        count(old, -1, k)
+                        count(merged, 1, k)
+                    found[k] = merged
+                    if parsing.is_content_key(k):
+                        content_merges += 1
                 else:
                     found[k] = r
+                    count(r, 1, k)
                     new += 1
             res["new"] = new
             out["pages_checked"] += res["batches"]
@@ -701,12 +813,12 @@ class AmazonEngine:
             return bool(res) and (len(res["reviews"]) >= LISTING_CAP or res["error"] is not None)
 
         def star_count(value: int) -> int:
-            return sum(1 for r in found.values() if r.get("rating") == value)
+            return star_counts.get(value, 0)
 
         def keyword_count(value: int, kw: str) -> int:
-            rx = re.compile(rf"\b{re.escape(kw)}\b", re.I)
-            return sum(1 for r in found.values() if r.get("rating") == value
-                       and rx.search(f"{r.get('title') or ''} {r.get('review_text') or ''}"))
+            rx = _keyword_regex(kw)
+            return sum(1 for k in keys_by_star.get(value, ())
+                       if rx.search(f"{found[k].get('title') or ''} {found[k].get('review_text') or ''}"))
 
         try:
             first = await window({}, "all")
@@ -770,6 +882,11 @@ class AmazonEngine:
                 out["stop_reason"] = (first or {}).get("stop_reason") or "listing failed"
         except _LoginRequired as exc:
             out["stop_reason"] = f"sign-in required ({exc})"
+        except _BudgetReached as exc:
+            out["review_budget_reached"] = True
+            out["stop_reason"] = f"per-product review budget reached: {exc}"
+            self.products_review_budget_reached += 1
+            _log.warning("event=review_budget_reached asin=%s collected=%d reason=%s", asin, len(found), exc)
         except ReviewPagesBlocked as exc:
             out["review_pages_blocked"] = True
             out["stop_reason"] = f"review pages refused by Amazon: {exc}"
@@ -777,6 +894,7 @@ class AmazonEngine:
             _log.error("event=review_pages_blocked asin=%s collected=%d reason=%s", asin, len(found), exc)
 
         out["reviews"] = list(found.values())
+        out["reviews_merged_by_content"] = content_merges
         _log.info("event=review_collection_done asin=%s available=%s extracted=%d listings=%d pages=%d "
                   "failed_listings=%d", asin, out["total_reviews"], len(found), len(out["listings"]),
                   out["pages_checked"], len(out["failed_listings"]))
@@ -796,6 +914,12 @@ class AmazonEngine:
         login_known_required = self.review_login_required > 0 and not self.signed_in
         if not has_reviews:
             info["stop_reason"] = "product has no ratings"
+        elif self.review_cooldown_until is not None:
+            # An earlier run was refused review pages (AZ-L1 narrow cooldown):
+            # don't request them again yet; product data is still scraped.
+            self.products_reviews_skipped_cooldown += 1
+            info["stop_reason"] = (f"review pages skipped: Amazon refused them recently; allowed again "
+                                   f"after {self.review_cooldown_until:%Y-%m-%d %H:%M} UTC")
         elif login_known_required:
             self.review_login_required += 1
             info.update(login_required=True, stop_reason="sign-in required (known from earlier product)")
@@ -811,7 +935,7 @@ class AmazonEngine:
             if info["login_required"]:
                 self.review_login_required += 1
 
-        reviews = parsing.merge_reviews(info["reviews"], data["reviews"])
+        reviews, page_merges = parsing.merge_reviews_counted(info["reviews"], data["reviews"])
         if cfg.verified_reviews_only:
             reviews = [r for r in reviews if r["verified_purchase"]]
         for r in reviews:
@@ -852,6 +976,10 @@ class AmazonEngine:
             "star_coverage": info.get("star_coverage") or {},
             "failed_listings": info.get("failed_listings") or [],
             "review_pages_blocked": bool(info.get("review_pages_blocked")),
+            "review_budget_reached": bool(info.get("review_budget_reached")),
+            # Reviews without an Amazon review id that were merged because
+            # every visible field matched (AZ-H2): surfaced, never silent.
+            "reviews_merged_by_content": (info.get("reviews_merged_by_content") or 0) + page_merges,
             "listings": info.get("listings") or [],
         }
         if info.get("error"):
@@ -870,7 +998,11 @@ class AmazonEngine:
         out["complete"] = extracted >= total
         if out["complete"]:
             return out
-        if info.get("review_pages_blocked"):
+        if info.get("review_budget_reached"):
+            reason = (f"review collection stopped at the per-product budget ({info.get('stop_reason')}); "
+                      "raise amazon_review_max_listings_per_product / amazon_review_max_seconds_per_product "
+                      "to collect more")
+        elif info.get("review_pages_blocked"):
             reason = ("Amazon stopped serving review pages to this session ('Page Not Found' on valid "
                       "review URLs = rate limit); reviews collected before that are kept")
         elif info.get("login_required"):
@@ -1113,9 +1245,11 @@ class AmazonEngine:
         cfg = self.cfg
         models: list[dict] = []
         page_limit = cfg.max_pages if cfg.max_pages > 0 else 50
-        # Backfill extra pages (bounded) to reach max_products; the loop still
-        # stops as soon as len(models) >= max_products.
-        page_limit = max(page_limit, _SEARCH_BACKFILL_CAP)
+        # Backfill extra pages (bounded, configurable; 0 = off) to reach
+        # max_products; the loop still stops as soon as len(models) >=
+        # max_products. The effective limit is reported in run_meta.
+        page_limit = max(page_limit, cfg.search_backfill_pages)
+        self.search_page_limit = page_limit
         cooling = self.cooldown_remaining()
         if cooling:
             limited_at, allowed = cooling
@@ -1123,6 +1257,11 @@ class AmazonEngine:
                 f"Amazon rate-limited this session at {limited_at:%Y-%m-%d %H:%M} UTC; to avoid extending the "
                 f"block, the next run is allowed after {allowed:%Y-%m-%d %H:%M} UTC "
                 f"(amazon_cooldown_minutes={cfg.cooldown_minutes:g}; set 0 to disable)")
+        review_cooling = self.cooldown_remaining("reviews")
+        if review_cooling:
+            self.review_cooldown_until = review_cooling[1]
+            _log.warning("event=review_pages_cooldown marketplace=%s allowed_after=%s",
+                         cfg.marketplace.domain, self.review_cooldown_until.isoformat())
         _log.info("event=engine_start marketplace=%s search=%r sort=%s max_pages=%s max_products=%s",
                   cfg.marketplace.domain, cfg.search_text, cfg.sort_by, cfg.max_pages, cfg.max_products)
 

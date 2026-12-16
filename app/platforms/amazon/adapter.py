@@ -65,6 +65,17 @@ class AmazonAdapter(PlatformAdapter):
                 f"{engine.products_reviews_blocked} product(s) - this session is rate-limited for reviews. "
                 "Product details and reviews collected before the block are kept; wait before the next run."
             )
+        if engine.products_reviews_skipped_cooldown:
+            warnings.append(
+                f"review pages were skipped for {engine.products_reviews_skipped_cooldown} product(s): "
+                "Amazon refused review pages in a recent run; they are allowed again after "
+                f"{engine.review_cooldown_until:%Y-%m-%d %H:%M} UTC. Product data was still collected."
+            )
+        if engine.products_review_budget_reached:
+            warnings.append(
+                f"review collection hit the per-product budget for {engine.products_review_budget_reached} "
+                "product(s) (amazon_review_max_listings_per_product / amazon_review_max_seconds_per_product)"
+            )
         if engine.reviews_incomplete:
             warnings.append(
                 f"{engine.reviews_incomplete} product(s) have fewer extracted reviews than Amazon reports; "
@@ -128,6 +139,9 @@ class AmazonAdapter(PlatformAdapter):
             throttle_retries=settings.amazon_throttle_retries,
             max_requests_per_minute=settings.amazon_max_requests_per_minute,
             cooldown_minutes=settings.amazon_cooldown_minutes,
+            review_max_listings_per_product=settings.amazon_review_max_listings_per_product,
+            review_max_seconds_per_product=settings.amazon_review_max_seconds_per_product,
+            search_backfill_pages=settings.amazon_search_backfill_pages,
             detail_concurrency=settings.amazon_detail_concurrency,
             variant_concurrency=settings.amazon_variant_concurrency,
             max_retries=settings.amazon_max_retries,
@@ -191,6 +205,10 @@ class AmazonAdapter(PlatformAdapter):
                 "products_discovered": len(models),
                 "products_kept": len(kept),
                 "search_pages_processed": engine.pages_processed,
+                # max_pages may be exceeded to backfill max_products (search_backfill_pages).
+                "search_pages_limit_effective": engine.search_page_limit,
+                "search_pages_beyond_max_pages": max(0, engine.pages_processed - opts.max_pages)
+                if opts.max_pages > 0 else 0,
                 "product_failures": engine.failures,
                 "search_cards_skipped": engine.skipped,
                 "signed_in": engine.signed_in,
@@ -204,6 +222,8 @@ class AmazonAdapter(PlatformAdapter):
                 "throttle_events": engine.throttle_events,
                 "review_page_refusals": engine.review_block_events,
                 "products_reviews_blocked": engine.products_reviews_blocked,
+                "products_reviews_skipped_cooldown": engine.products_reviews_skipped_cooldown,
+                "products_review_budget_reached": engine.products_review_budget_reached,
             },
             "performance": {
                 **engine.stats.summary(engine.requests_sent),

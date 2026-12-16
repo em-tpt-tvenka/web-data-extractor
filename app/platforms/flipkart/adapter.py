@@ -38,8 +38,20 @@ class FlipkartAdapter(PlatformAdapter):
                 "see review_summary.coverage_percent / incomplete_reason"
             )
         if engine.review_listings_failed:
-            warnings.append(f"{engine.review_listings_failed} review listing(s) kept redirecting to login "
-                            "and were skipped; see review_summary.failed_listings")
+            warnings.append(f"{engine.review_listings_failed} review listing(s) failed to load (login "
+                            "redirect or page error) and were skipped; see review_summary.listings[].stop")
+        if engine.duplicate_listings_skipped:
+            warnings.append(f"{engine.duplicate_listings_skipped} listing(s) skipped as another colour of a "
+                            "phone already scraped (same reviews on Flipkart)")
+        if engine.products_too_old:
+            warnings.append(f"{engine.products_too_old} product(s) skipped as launched before the date "
+                            "range (they have reviews older than the range start)")
+        if engine.search_empty_unclassified:
+            warnings.append("search page 1 returned no products and was not a recognised block or "
+                            "'no results' page; the page was saved to the debug folder")
+        if engine.variant_crawls_skipped:
+            warnings.append(f"variant crawl time budget used up: other variants of "
+                            f"{engine.variant_crawls_skipped} product(s) were not visited")
         run_meta = self._run_meta(request, options, models, kept, engine.pages_processed)
         summaries = [m.get("review_summary") or {} for m in kept]
         run_meta["actual"].update({
@@ -47,6 +59,11 @@ class FlipkartAdapter(PlatformAdapter):
             "reviews_extracted": sum(s.get("reviews_extracted") or 0 for s in summaries),
             "products_reviews_incomplete": engine.reviews_incomplete,
             "review_listings_failed": engine.review_listings_failed,
+            "search_empty_unclassified": engine.search_empty_unclassified,
+            "products_skipped_launched_before_range": engine.products_too_old,
+            "listings_skipped_same_review_pool": engine.duplicate_listings_skipped,
+            "variant_crawl_seconds": round(engine.variant_crawl_seconds, 1),
+            "variant_crawls_skipped": engine.variant_crawls_skipped,
         })
         return ScrapeResult(raw_products=kept, warnings=warnings, run_meta=run_meta)
 
@@ -93,12 +110,15 @@ class FlipkartAdapter(PlatformAdapter):
             review_sort=options.review_sort.value,
             verified_purchase_only=options.verified_purchase_only,
             review_window_start=window_start,
+            # date_range also selects the PRODUCTS: only ones launched in it.
+            launched_after=window_start,
             headless=settings.browser_headless,
             browser_channel=settings.browser_channel,
             chrome_profile_dir=settings.profile_for("flipkart"),
             nav_timeout_ms=settings.nav_timeout_ms,
             debug_dir=settings.debug_dir,
             search_page_retries=settings.flipkart_search_page_retries,
+            variant_crawl_budget_seconds=settings.flipkart_variant_crawl_budget_seconds,
         )
 
     def _passes_filters(self, model: dict, request: ScrapeJobRequest, options: FlipkartOptions) -> bool:
@@ -116,12 +136,7 @@ class FlipkartAdapter(PlatformAdapter):
             if any(k.lower() in name for k in filters.exclude_keywords if k):
                 return False
 
-        product_name = model.get("product_name")
-        if not common.matches_requested_model(product_name, request.search):
-            return False  # a different model/generation than the one requested
-        if common.is_accessory_listing(product_name, request.search):
-            return False  # case/charger/screen-guard listing, not the product itself
-        return True
+        return common.is_requested_product(model.get("product_name"), request.search)
 
     def _run_meta(self, request, options, models, kept, pages_processed) -> dict:
         opts = request.scraping_options
@@ -153,10 +168,13 @@ class FlipkartAdapter(PlatformAdapter):
                 "exclude_keywords": "applied" if filters.exclude_keywords else "not_requested",
                 "include_sponsored": "sponsored_excluded" if not options.include_sponsored else "included",
                 "verified_purchase_only": "applied" if options.verified_purchase_only else "not_requested",
-                "date_range": "applied_on_review_published_date",
+                "date_range": "applied_on_product_launch_and_review_published_date",
             },
             "notes": {
                 "currency": "prices preserved in source/display currency (INR); no conversion performed",
-                "date_range": "reviews use Flipkart's relative dates (approximate for 'x months ago'); undated reviews are kept",
+                "date_range": ("only products launched in the range are kept: Flipkart shows no launch "
+                               "date, so a product with any review older than the range start is "
+                               "skipped; reviews use Flipkart's relative dates (approximate for "
+                               "'x months ago'); undated reviews are kept"),
             },
         }
