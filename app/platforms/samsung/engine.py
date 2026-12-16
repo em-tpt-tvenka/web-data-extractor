@@ -73,6 +73,11 @@ class EngineConfig:
     # pages (new tab per variant, same browser context) when a real URL for
     # that SKU is known - see SamsungEngine._build_variant_details.
     variant_detail_concurrency: int = 3
+    # Hard ceiling on sibling-variant pages visited per product (the variant
+    # equivalent of Bazaarvoice pagination's 60-page ceiling): an unusually
+    # large colour/storage matrix must not multiply page loads per product
+    # without bound. Siblings past the cap are reported as not_visited.
+    max_sibling_variant_pages: int = 24
     # Bounded concurrency for Bazaarvoice review pages once the total review
     # count is known from page 0; unused when date-window early-stop applies
     # (see _bazaarvoice), which must stay sequential (newest-first order).
@@ -180,11 +185,16 @@ class SamsungEngine:
                 _log.info("event=discovery_done urls=%d", len(urls))
                 target_urls = urls[:cfg.max_products] if cfg.max_products > 0 else urls
                 sem = asyncio.Semaphore(max(1, cfg.product_concurrency))
+                blocked: list[BlockedError] = []
 
                 async def _scrape_one(url: str) -> dict | None:
+                    if blocked:
+                        return None
                     if await self._already_completed(parsing.likely_product_id(url)):
                         return None
                     async with sem:
+                        if blocked:
+                            return None
                         page = await ctx.new_page()
                         try:
                             model = await self._scrape_product(ctx, page, url)
@@ -193,6 +203,9 @@ class SamsungEngine:
                                           model.get("product_id"), len(model.get("reviews", [])))
                                 await self._emit(model)
                                 return model
+                        except BlockedError as exc:
+                            _log.error("event=product_blocked url=%s error=%s", url[:90], exc)
+                            blocked.append(exc)
                         except Exception as exc:
                             _log.error("event=product_failed url=%s error=%s", url[:90], exc)
                         finally:
@@ -205,6 +218,10 @@ class SamsungEngine:
 
                 results = await asyncio.gather(*(_scrape_one(u) for u in target_urls))
                 models.extend(m for m in results if m is not None)
+                if blocked:
+                    _log.error("event=engine_blocked products_done=%d targets=%d",
+                               len(models), len(target_urls))
+                    raise blocked[0]
             finally:
                 try:
                     await ctx.close()
@@ -338,12 +355,12 @@ class SamsungEngine:
         Returns the (possibly re-fetched, post-clearance) HTML to use.
         Raises BlockedError if resolution does not succeed, so a block can
         never be silently reported as "0 results found"."""
-        detection = access_challenge.classify_text(html)
+        detection = await self._detect_challenge(page)
         if not detection.blocked:
             return html
 
         async def _clear_check() -> bool:
-            return not access_challenge.classify_text(await self._html(page)).blocked
+            return not (await self._detect_challenge(page)).blocked
 
         result = await challenge_resolution.resolve(
             detection, attempt=1, max_retries=0, headless=self.cfg.headless,
@@ -355,6 +372,36 @@ class SamsungEngine:
         if self.cfg.headless:
             raise BlockedError(f"samsung blocked at {where} (headless, no manual solve possible): {detection.reason}")
         raise BlockedError(f"samsung blocked at {where}, not cleared in time: {detection.reason}")
+
+    async def _detect_challenge(self, page: Page) -> access_challenge.DetectionResult:
+        """Classify what the user actually SEES, never the raw HTML: ordinary
+        Samsung PDPs (confirmed live: Galaxy A06 /buy/) embed an invisible
+        reCAPTCHA widget for an on-page form (``con_recaptcha`` /
+        ``grecaptcha.render``), so the raw-HTML substring "captcha" matched
+        on every such page and reported a challenge no one could see. A real
+        reCAPTCHA image challenge renders in an iframe whose text is not part
+        of the page body, so a visible challenge iframe is checked too."""
+        try:
+            text = await page.inner_text("body", timeout=5000)
+        except Exception:
+            text = ""
+        try:
+            title = await page.title()
+        except Exception:
+            title = ""
+        detection = access_challenge.classify_text(f"{title}\n{text}")
+        if detection.blocked:
+            return detection
+        try:
+            frames = page.locator(
+                "iframe[src*='recaptcha'][src*='bframe'], iframe[src*='hcaptcha'][src*='challenge']")
+            for i in range(await frames.count()):
+                if await frames.nth(i).is_visible():
+                    return access_challenge.DetectionResult(
+                        access_challenge.AccessStatus.CAPTCHA, "visible captcha challenge frame")
+        except Exception:
+            pass
+        return detection
 
     def _looks_failed(self, model: dict | None, status: int | None) -> bool:
         """True when a /buy/ navigation did not land on a real product page:
@@ -725,8 +772,25 @@ class SamsungEngine:
         sem = asyncio.Semaphore(max(1, self.cfg.variant_detail_concurrency))
 
         parent_url = model.get("url")
+        cap = max(0, self.cfg.max_sibling_variant_pages)
+        budget_left = cap
+        over_cap: set[int] = set()
+        for i, o in enumerate(others):
+            if parsing.sibling_variant_url(o.get("url"), o.get("product_id"), parent_url, self.cfg.base_url):
+                if budget_left > 0:
+                    budget_left -= 1
+                else:
+                    over_cap.add(i)
+        if over_cap:
+            _log.warning("event=sibling_variant_cap_reached parent=%s cap=%d skipped=%d",
+                         parent_id, cap, len(over_cap))
 
-        async def _one(option: dict) -> dict:
+        async def _one(i: int, option: dict) -> dict:
+            if i in over_cap:
+                return self._sibling_not_visited(
+                    parent_id, option,
+                    f"per-product sibling-variant page cap ({cap}) reached; not visited to bound "
+                    "page loads -- its price and availability are therefore not reported")
             async with sem:
                 page = await ctx.new_page()
                 try:
@@ -737,9 +801,26 @@ class SamsungEngine:
                     except Exception:
                         pass
 
-        results = await asyncio.gather(*[_one(o) for o in others])
+        results = await asyncio.gather(*[_one(i, o) for i, o in enumerate(others)])
         details.extend(results)
         return details
+
+    def _sibling_base(self, parent_id: str | None, option: dict) -> dict:
+        sku = option.get("product_id")
+        attrs = self._variant_attrs(option)
+        return {
+            "variant_id": common.variant_id(parent_id, sku),
+            "parent_product_id": parent_id,
+            "platform_variant_id": sku,
+            "variant_name": option.get("option") or ", ".join(f"{k}: {v}" for k, v in attrs.items()) or sku,
+            "attributes": attrs,
+            "product_url": option.get("url"),
+        }
+
+    def _sibling_not_visited(self, parent_id: str | None, option: dict, reason: str) -> dict:
+        base = self._sibling_base(parent_id, option)
+        base["variant_extraction"] = {"status": "not_visited", "source": "platform", "reason": reason}
+        return base
 
     async def _scrape_sibling_variant(self, page: Page, parent_id: str | None, parent_url: str | None,
                                       option: dict) -> dict:
@@ -749,25 +830,15 @@ class SamsungEngine:
         ``not_visited`` -- never a guessed/fabricated price."""
         cfg = self.cfg
         sku = option.get("product_id")
-        attrs = self._variant_attrs(option)
-        base = {
-            "variant_id": common.variant_id(parent_id, sku),
-            "parent_product_id": parent_id,
-            "platform_variant_id": sku,
-            "variant_name": option.get("option") or ", ".join(f"{k}: {v}" for k, v in attrs.items()) or sku,
-            "attributes": attrs,
-            "product_url": option.get("url"),
-        }
         url = parsing.sibling_variant_url(option.get("url"), sku, parent_url, cfg.base_url)
         if not url:
-            base["variant_extraction"] = {
-                "status": "not_visited", "source": "platform",
-                "reason": ("no independently-visitable URL could be confirmed for this SKU from the "
-                           "source data (BV-buyingOptionData carries colour/storage/SKU but no page URL, "
-                           "and guessing a marketing-slug URL from the SKU alone is unreliable); its "
-                           "price and availability are therefore not reported rather than guessed"),
-            }
-            return base
+            return self._sibling_not_visited(
+                parent_id, option,
+                "no independently-visitable URL could be confirmed for this SKU from the "
+                "source data (BV-buyingOptionData carries colour/storage/SKU but no page URL, "
+                "and guessing a marketing-slug URL from the SKU alone is unreliable); its "
+                "price and availability are therefore not reported rather than guessed")
+        base = self._sibling_base(parent_id, option)
         base["product_url"] = url
         try:
             resp = await page.goto(url, wait_until="domcontentloaded", timeout=cfg.nav_timeout_ms)
