@@ -8,7 +8,10 @@ from urllib.parse import urljoin, urlparse
 
 from bs4 import BeautifulSoup
 
+from app.core.logging import get_logger
 from app.platforms import common
+
+_log = get_logger("samsung.parsing")
 
 # Colour vocabulary used to recover a colour from a product title or URL slug
 # when the specification table does not expose one. Base colours only; marketing
@@ -554,7 +557,17 @@ def _product_id(html: str, url: str, products: list[dict]) -> str:
             if v and str(v).strip():
                 return str(v).strip().upper()
     parts = [p for p in urlparse(url).path.strip("/").split("/") if p]
-    return parts[-1].upper() if parts else "UNKNOWN"
+    if parts:
+        return parts[-1].upper()
+    names = sorted(str(p.get("name")) for p in products if p.get("name"))
+    if not names:
+        title = re.search(r"<title[^>]*>(.*?)</title>", html or "", re.I | re.S)
+        names = [title.group(1).strip()] if title else []
+    if not names and not url:
+        names = [html or ""]
+    fallback = "GEN-" + common.sha_hash(url or "", *names)[:16].upper()
+    _log.warning("event=product_id_fallback url=%s product_id=%s", (url or "")[:100], fallback)
+    return fallback
 
 
 def _product_name(html: str, soup: BeautifulSoup, products: list[dict]) -> str | None:

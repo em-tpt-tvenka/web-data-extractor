@@ -245,7 +245,11 @@ class Orchestrator:
             if not exports:
                 raise ScrapingError("MongoDB is off for this job and no local file was written "
                                     "(enable storage.json / storage.csv or export_excel)")
-        if store is not None and exports.get("reviews"):
+        # The crash-safe .partial.jsonl is only a backup for a run that dies
+        # mid-way; once the final export is written it is redundant. (This
+        # used to check exports["reviews"], a key export_records no longer
+        # produces, so the partial file was never removed.)
+        if store is not None and exports:
             store.discard_partial_file()
 
         await self.jobs.mark_status(
