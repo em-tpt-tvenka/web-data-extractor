@@ -133,6 +133,12 @@ class Settings(BaseSettings):
     amazon_max_requests_per_minute: float = 20.0
 
     amazon_cooldown_minutes: float = 60.0
+    # Hard per-product review budget (AmazonEngineConfig); 0 = no cap.
+    amazon_review_max_listings_per_product: int = 250
+    amazon_review_max_seconds_per_product: float = 1800.0
+    # Extra search pages beyond max_pages fetched to reach max_products when
+    # cards are skipped (sponsored/duplicate/excluded); 0 = respect max_pages.
+    amazon_search_backfill_pages: int = 15
 
     storage_batch_size: int = 500
     # Bounds the incremental writer's in-memory queue so a slow/down MongoDB
