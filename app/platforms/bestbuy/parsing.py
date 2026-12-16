@@ -223,26 +223,38 @@ def product_from_blocks(blocks: list) -> dict:
 def review_key(r: dict):
     """Duplicate key for a review: an explicit identifier (JSON-LD's
     identifier/@id) when present, else a reviewer+rating+title+text+date
-    composite - same approach as Amazon's review_key - used both to drop an
-    exact duplicate within one source (e.g. the same JSON-LD review node
-    appearing in two <script> blocks) and to merge Best Buy's two review
-    sources (the initial JSON-LD batch and the full DOM render after
-    exhausting "Show More Reviews")."""
+    composite - same approach as Amazon's review_key - used to drop an exact
+    duplicate within one source (e.g. the same JSON-LD review node appearing
+    in two <script> blocks, or the same DOM card matched twice by overlapping
+    selectors). Not used to merge across sources - see _review_merge_key."""
     return r.get("review_id") or (r.get("reviewer_name"), r.get("rating"), r.get("title"),
                                   (r.get("review_text") or "")[:80], r.get("posted_date"))
+
+
+def _review_merge_key(r: dict):
+    """Composite-only key, deliberately ignoring review_id, used only to match
+    the same review across merge_reviews' two sources below. JSON-LD reviews
+    carry a real identifier (identifier/@id); DOM-scraped reviews always set
+    review_id=None (see reviews_from_blocks's DOM counterpart in engine.py).
+    Keying on review_id here (as review_key does) would mean the JSON-LD copy
+    and the DOM copy of the exact same review never collide, so merge_reviews
+    would keep both as distinct entries -- inflating total_reviews/rating
+    aggregates and double-counting downstream."""
+    return (r.get("reviewer_name"), r.get("rating"), r.get("title"),
+            (r.get("review_text") or "")[:80], r.get("posted_date"))
 
 
 def merge_reviews(*lists: list[dict]) -> list[dict]:
     """Best Buy's initial JSON-LD review batch and the full DOM render (after
     clicking "Show More Reviews" to exhaustion) overlap on the first batch;
-    keep one copy per review (keyed by review_key), filling empty fields from
-    whichever copy has them and preferring the longer text - the same merge
-    Amazon uses for its page-vs-review-tab overlap."""
+    keep one copy per review (keyed by _review_merge_key), filling empty
+    fields from whichever copy has them and preferring the longer text - the
+    same merge Amazon uses for its page-vs-review-tab overlap."""
     merged: dict = {}
     order: list = []
     for lst in lists:
         for r in lst:
-            key = review_key(r)
+            key = _review_merge_key(r)
             if key not in merged:
                 merged[key] = dict(r)
                 order.append(key)
@@ -291,8 +303,6 @@ def reviews_from_blocks(blocks: list) -> list[dict]:
 
     for b in blocks:
         node(b)
-    # The same review node can appear in more than one JSON-LD <script> block
-    # on one page; drop exact duplicates by review_key before returning.
     seen: set = set()
     deduped: list[dict] = []
     for r in reviews:

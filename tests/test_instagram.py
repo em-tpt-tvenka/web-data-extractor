@@ -241,7 +241,13 @@ def test_mapper_full_record_passes_pipeline():
     normalizer.finalize([rec])
     assert rec.quality.status == "accepted"
     split = split_records([rec])
-    assert len(split["reviews"]) == 1 and split["retailers"][0]["_id"] == "instagram:RETAILER_INSTAGRAM"
+    # Instagram (a social platform) routes to its own per-platform post/
+    # comment collections, not the e-commerce products/retailers/reviews
+    # ones -- see collection_splitter.split_records.
+    assert len(split["instagram_posts"]) == 1
+    assert split["instagram_posts"][0]["post_id"] == "C1abcDEF234"
+    assert len(split["instagram_comments"]) == 3
+    assert split["social_users"][0]["display_name"] == "Tech Reviewer"
 
 
 def test_flags_switch_fields_off():
@@ -346,8 +352,13 @@ def test_all_comments_paged_through_api(monkeypatch):
     assert ids[:5] == ["1", "2", "3", "4", "5"] and set(ids[5:]) == {"2a", "2b", "2c"}
     assert all(x["parent_comment_id"] == "2" for x in got[5:])
 
+    # limit caps top-level comments only -- a kept comment (here "2") always
+    # brings all of its own replies along (see _fetch_all_comments'/
+    # parsing.limit_comments's docstrings: "max_comments_per_post counts
+    # comments, not replies").
     limited = _asyncio.run(eng._fetch_all_comments(None, "999", 3))
-    assert [x["comment_id"] for x in limited] == ["1", "2", "3"]
+    limited_ids = [x["comment_id"] for x in limited]
+    assert limited_ids[:3] == ["1", "2", "3"] and set(limited_ids[3:]) == {"2a", "2b", "2c"}
 
     async def failing(self, page, url):
         return None

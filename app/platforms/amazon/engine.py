@@ -14,6 +14,7 @@ from pathlib import Path
 
 from playwright.async_api import BrowserContext, Page, async_playwright
 
+from app.captcha.manager import CaptchaUnresolvedError, captcha_manager
 from app.core.logging import get_logger
 from app.platforms import access_challenge, challenge_resolution, common, session_manager
 from app.platforms.amazon import parsing
@@ -134,6 +135,10 @@ class AmazonEngineConfig:
     profile_dir: str | None = None
     nav_timeout_ms: int = 90_000
     captcha_wait_seconds: int = 300
+    # The orchestrator's job_id, so a CAPTCHA pause is attributable to a job
+    # in app/captcha/'s operator-facing challenge list. "" (unset) only when
+    # the engine is driven outside the orchestrator (e.g. ad-hoc scripts).
+    job_id: str = ""
     debug_dir: str | None = None
     # Off by default: verified by code inspection that no extraction logic
     # depends on images/fonts/media actually loading (see _launch), but not
@@ -340,17 +345,17 @@ class AmazonEngine:
         async def _clear_check() -> bool:
             return not await self._is_blocked(page)
 
-        result = await challenge_resolution.resolve(
-            detection, attempt=1, max_retries=0, headless=self.cfg.headless,
-            wait_for_clear=_clear_check, max_wait_seconds=self.cfg.captcha_wait_seconds,
-            platform="amazon",
-        )
-        if result.resolved:
-            _log.info("event=captcha_cleared")
-            return
-        if self.cfg.headless:
-            raise BlockedError("CAPTCHA shown; run with a visible browser to solve it manually")
-        raise BlockedError("CAPTCHA not solved in time")
+        try:
+            await captcha_manager.handle_challenge(
+                platform="amazon", job_id=self.cfg.job_id, page_text=await page.content(),
+                url=page.url, headless=self.cfg.headless, wait_for_clear=_clear_check,
+                wait_seconds=self.cfg.captcha_wait_seconds,
+            )
+        except CaptchaUnresolvedError as exc:
+            # Thin wrapper so downstream `except BlockedError` clauses elsewhere
+            # in this engine don't need to change.
+            raise BlockedError(str(exc)) from exc
+        _log.info("event=captcha_cleared")
 
     async def _scroll(self, page: Page, steps: int) -> None:
         """Scroll like a reader so lazy sections (specs, reviews) render."""
@@ -529,7 +534,7 @@ class AmazonEngine:
                                                     timeout=20_000) as resp_info:
                         await btn.click(timeout=10_000)
                     status = (await resp_info.value).status
-                    if status in (429, 503):  # throttled: back off, then click again
+                    if status in (429, 503):
                         throttled += 1
                         await self._back_off_throttled(page.url, throttled, status)
                         continue

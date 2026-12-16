@@ -28,7 +28,7 @@ class WalmartAdapter(PlatformAdapter):
     async def scrape(
         self, request: ScrapeJobRequest, options: WalmartOptions, run_id: str, hooks=None
     ) -> ScrapeResult:
-        engine = WalmartEngine(self._engine_config(request, options))
+        engine = WalmartEngine(self._engine_config(request, options, run_id))
         engine.hooks = hooks
         engine.emit_filter = lambda m: self._passes_filters(m, request)
         models = await engine.run()
@@ -48,7 +48,9 @@ class WalmartAdapter(PlatformAdapter):
             records.extend(mapper.build_records(model, request, run_id))
         return records
 
-    def _engine_config(self, request: ScrapeJobRequest, options: WalmartOptions) -> EngineConfig:
+    def _engine_config(
+        self, request: ScrapeJobRequest, options: WalmartOptions, run_id: str = "",
+    ) -> EngineConfig:
         search = request.search
         terms = [search.product]
         if search.brand:
@@ -57,6 +59,7 @@ class WalmartAdapter(PlatformAdapter):
         opts = request.scraping_options
         window_start, _window_end = resolve_window(opts.date_range)
         return EngineConfig(
+            job_id=run_id,
             search_text=" ".join(t for t in terms if t).strip(),
             marketplace=search.marketplace,
             exclude_keywords=request.filters.exclude_keywords,
@@ -71,6 +74,11 @@ class WalmartAdapter(PlatformAdapter):
             nav_timeout_ms=settings.nav_timeout_ms,
             debug_dir=settings.debug_dir,
             product_concurrency=settings.walmart_product_concurrency,
+            captcha_wait_seconds=settings.captcha_wait_seconds,
+            product_delay_range=(settings.walmart_product_delay_min_seconds,
+                                 settings.walmart_product_delay_max_seconds),
+            review_page_delay_range=(settings.walmart_review_page_delay_min_seconds,
+                                     settings.walmart_review_page_delay_max_seconds),
         )
 
     def _passes_filters(self, model: dict, request: ScrapeJobRequest) -> bool:

@@ -51,3 +51,7 @@ class NoDataError(AppError):
 class ReportGenerationError(AppError):
     status_code = 500
     code = "report_generation_failed"
+
+class ChallengeNotFoundError(AppError):
+    status_code = 404
+    code = "captcha_challenge_not_found"

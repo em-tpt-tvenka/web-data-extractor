@@ -106,7 +106,6 @@ SENTIMENT_COLORS = {
     Sentiment.mixed.value: PALETTE["purple"],
 }
 
-# Brand-series colour rotation for multi-brand charts.
 BRAND_SERIES_COLORS = [
     PALETTE["coral"], PALETTE["blue"], PALETTE["green"],
     PALETTE["purple"], PALETTE["orange"], PALETTE["ink"], PALETTE["yellow"],

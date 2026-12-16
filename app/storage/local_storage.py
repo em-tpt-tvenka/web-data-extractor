@@ -176,10 +176,6 @@ class LocalStorage:
         """Write the job's records to local files: one JSON and one Excel
         workbook (plus CSV when asked for).
 
-        Format choice, highest priority first: ``output_options["formats"]``
-        (Twitter requests), then the per-job ``json_file`` / ``excel`` /
-        ``csv_file`` flags, then settings (export_json / export_excel; CSV off).
-        Twitter always gets JSON + Excel.
         Formats: ``output_options["formats"]`` wins when given; otherwise the
         per-job ``json_file`` / ``excel`` / ``csv_file`` flags (social request
         ``storage``), each falling back to settings (export_json /
@@ -271,6 +267,10 @@ class LocalStorage:
     @staticmethod
     def _write_excel(path: Path, dicts: list[dict], columns: list[str] | None = None) -> str:
         columns = columns or _RECORD_COLUMNS
+        # "reviews" is a list of embedded comment/review dicts, not a scalar
+        # schema leaf - as a single column it would be one unreadable JSON
+        # blob per row. Given its own normalized sheet below instead.
+        columns = [c for c in columns if c != "reviews"]
         wb = Workbook(write_only=True)
         ws = wb.create_sheet(title="records")
         ws.freeze_panes = "A2"  # keep the header row visible while scrolling
@@ -281,6 +281,19 @@ class LocalStorage:
                 _excel_cell(_product_name(data)),
                 *(_excel_cell(_get_by_path(data, col)) for col in columns),
             ])
+        if any(d.get("reviews") for d in dicts):
+            rs = wb.create_sheet(title="reviews")
+            rs.append(["record_id", "source_item_id", "source_url", "reviewer_name",
+                      "rating", "review_text", "posted_date", "like_count"])
+            for data in dicts:
+                src = data.get("source") or {}
+                for r in data.get("reviews") or []:
+                    rs.append([
+                        _excel_cell(data.get("_id")), _excel_cell(src.get("source_item_id")),
+                        _excel_cell(src.get("source_url")), _excel_cell(r.get("reviewer_name")),
+                        _excel_cell(r.get("rating")), _excel_cell(r.get("review_text")),
+                        _excel_cell(r.get("posted_date")), _excel_cell(r.get("like_count")),
+                    ])
         wb.save(path)
         return str(path)
 

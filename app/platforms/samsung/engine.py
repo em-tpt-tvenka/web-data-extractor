@@ -9,8 +9,9 @@ from urllib.parse import quote_plus
 
 from playwright.async_api import Page, async_playwright
 
+from app.captcha.manager import CaptchaUnresolvedError, captcha_manager
 from app.core.logging import get_logger
-from app.platforms import access_challenge, challenge_resolution, common
+from app.platforms import access_challenge, common
 from app.platforms.browser import proxy_settings, random_user_agent
 from app.platforms.browser_launch import with_chrome_fallback
 from app.platforms.samsung import parsing
@@ -83,6 +84,9 @@ class EngineConfig:
     search_retries: int = 3            # retries of a failed/timed-out aisearch navigation
     search_retry_backoff: float = 3.0  # seconds, doubled per retry
     captcha_wait_seconds: int = 300    # headed-mode manual-solve wait ceiling
+    # The orchestrator's job_id, so a CAPTCHA pause is attributable to a job
+    # in app/captcha/'s operator-facing challenge list.
+    job_id: str = ""
     # Opt-in, off-by-default resource blocking (image/font/media), same as
     # Amazon's. Should be safe since parsing._media() reads image URLs from
     # raw HTML/JSON rather than rendered pixels, but not yet live-validated
@@ -345,16 +349,15 @@ class SamsungEngine:
         async def _clear_check() -> bool:
             return not access_challenge.classify_text(await self._html(page)).blocked
 
-        result = await challenge_resolution.resolve(
-            detection, attempt=1, max_retries=0, headless=self.cfg.headless,
-            wait_for_clear=_clear_check, max_wait_seconds=self.cfg.captcha_wait_seconds,
-            platform="samsung",
-        )
-        if result.resolved:
-            return await self._html(page)
-        if self.cfg.headless:
-            raise BlockedError(f"samsung blocked at {where} (headless, no manual solve possible): {detection.reason}")
-        raise BlockedError(f"samsung blocked at {where}, not cleared in time: {detection.reason}")
+        try:
+            await captcha_manager.handle_challenge(
+                platform="samsung", job_id=self.cfg.job_id, page_text=html,
+                headless=self.cfg.headless, wait_for_clear=_clear_check,
+                wait_seconds=self.cfg.captcha_wait_seconds,
+            )
+        except CaptchaUnresolvedError as exc:
+            raise BlockedError(f"samsung blocked at {where}: {exc}") from exc
+        return await self._html(page)
 
     def _looks_failed(self, model: dict | None, status: int | None) -> bool:
         """True when a /buy/ navigation did not land on a real product page:

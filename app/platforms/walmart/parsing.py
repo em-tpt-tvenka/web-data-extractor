@@ -5,12 +5,28 @@ import re
 from datetime import date, datetime, timezone
 from urllib.parse import urlencode, urlparse
 
+from app.core.logging import get_logger
+
+_log = get_logger("walmart.parsing")
+
 
 def first_value(*values):
     for v in values:
         if v not in (None, "", [], {}):
             return v
     return None
+
+
+def _log_path_miss(fn_name: str, data) -> None:
+    """Fires when one of the field-path guesses documented above (never
+    confirmed against a live Walmart payload -- proxy access was down during
+    development) finds nothing on what otherwise looks like a real, non-empty
+    payload. Distinguishes "the path is probably wrong" from "this field is
+    genuinely absent on this product" (the latter is the common case and
+    stays silent); grep ``event=walmart_field_path_miss`` once live access is
+    available to see which guessed paths need re-checking."""
+    if isinstance(data, dict) and data:
+        _log.debug("event=walmart_field_path_miss fn=%s", fn_name)
 
 
 def unique(values):
@@ -287,6 +303,7 @@ def extract_variants(product_data: dict) -> dict:
     out: dict = {}
     criteria = product_data.get("variantCriteria")
     if not isinstance(criteria, list):
+        _log_path_miss("extract_variants", product_data)
         return out
     for criterion in criteria:
         if not isinstance(criterion, dict):
@@ -348,6 +365,7 @@ def manufacturer_info(product_data: dict, specs: dict, brand) -> dict | None:
     )
     country = find_spec(specs, "Country of Origin", "Country Of Origin")
     if not name and not country:
+        _log_path_miss("manufacturer_info", product_data)
         return None
     out = {}
     if name:
@@ -389,6 +407,8 @@ def seller_info(product_data: dict) -> dict:
         out["seller_name"] = str(name).strip()
     if sid:
         out["seller_id"] = str(sid).strip()
+    if not out:
+        _log_path_miss("seller_info", product_data)
     return out
 
 
@@ -432,6 +452,8 @@ def delivery_info(product_data: dict) -> dict:
         out["free_delivery"] = bool(re.search(r"\bfree\b", text, re.I))
     if date_raw:
         out["estimated_delivery_date"] = parse_date(date_raw) or str(date_raw).strip()
+    if not out:
+        _log_path_miss("delivery_info", product_data)
     return out
 
 
@@ -460,6 +482,8 @@ def warranty_info(product_data: dict, specs: dict) -> dict:
         if re.search(r"manufactur", raw, re.I):
             out["warranty_type"] = "manufacturer"
         out["warranty_text"] = raw.strip()
+    elif not out:
+        _log_path_miss("warranty_info", product_data)
     return out
 
 

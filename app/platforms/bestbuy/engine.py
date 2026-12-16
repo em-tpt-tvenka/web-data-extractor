@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 
 from playwright.async_api import Page, async_playwright
 
-from app.core.config import settings
+from app.captcha.manager import CaptchaUnresolvedError, captcha_manager
 from app.core.logging import get_logger
 from app.platforms import access_challenge, net_routing
 from app.platforms.bestbuy import parsing
@@ -49,8 +49,15 @@ _JS_LINKS = r"""
     m = href.match(/\b(\d{5,})\b/);
     return m ? m[1] : null;
   };
+  // a[href*="/site/"] also matches header/footer nav chrome (help center,
+  // account, store locator, etc.) -- previously excluded only as a side
+  // effect of extractSku's regex not happening to match those paths' ids.
+  // Made explicit here so a future URL-scheme change can't silently let
+  // nav-chrome noise back in.
+  const NAV_CHROME_RE = /\/site\/(help-center|customer-service|account|my-best-buy|store-locator|gift-cards|order-status|promotions|financing|about-us|careers|investors)(?:[/?#]|$)/i;
   for (const a of anchors) {
     const href = a.href || "";
+    if (NAV_CHROME_RE.test(href)) continue;
     const sku = extractSku(href);
     if (sku && !seen.has(sku)) { seen.add(sku); out.push(href); if (out.length >= maxProducts) break; }
   }
@@ -221,6 +228,10 @@ class EngineConfig:
     max_pages: int = 1
     max_products: int = 20
     fetch_reviews: bool = True
+    # Ceiling on "Show More Reviews" clicks per product (see
+    # _load_all_reviews); previously a hardcoded local SAFETY_CAP with no
+    # request-level override.
+    review_click_cap: int = 150
     headless: bool = False
     browser_channel: str = "chrome"
     chrome_profile_dir: str | None = None
@@ -229,6 +240,13 @@ class EngineConfig:
     # Concurrent products (new tab per product, same browser context).
     # Defaults to sequential; not yet validated for anti-bot impact at >1.
     product_concurrency: int = 1
+    # Previously read settings.captcha_wait_seconds directly instead of its
+    # own field, unlike Alibaba/Amazon/Instagram/Samsung -- brought in line
+    # with them as part of migrating onto app.captcha's CaptchaManager.
+    captcha_wait_seconds: int = 300
+    # The orchestrator's job_id, so a CAPTCHA pause is attributable to a job
+    # in app/captcha/'s operator-facing challenge list.
+    job_id: str = ""
 
 
 class BestBuyEngine:
@@ -307,8 +325,12 @@ class BestBuyEngine:
                     if await self._already_completed(pid):
                         return None
                     ps = self.stats.product(pid or url[:60])
-                    requests_before = self.requests_sent
                     async with sem:
+                        # Captured only after acquiring the semaphore: under
+                        # product_concurrency > 1 a sibling product can mutate
+                        # this shared counter while this one waits on the gate,
+                        # so snapshotting earlier made ps.requests unreliable.
+                        requests_before = self.requests_sent
                         page = await ctx.new_page()
                         try:
                             model = await self._scrape_product(page, url)
@@ -325,6 +347,11 @@ class BestBuyEngine:
                         except Exception as exc:
                             ps.finish("failed")
                             _log.error("event=product_failed url=%s error=%s", url[:90], exc)
+                            # Stack trace at debug only -- keeps the warning/error-
+                            # level summary line unchanged, but lets triage tell a
+                            # genuine parsing bug apart from a network/Akamai-style
+                            # failure when debug logging is enabled.
+                            _log.debug("event=product_failed_trace url=%s", url[:90], exc_info=True)
                         finally:
                             try:
                                 await page.close()
@@ -406,13 +433,11 @@ class BestBuyEngine:
                     self.requests_sent += 1
                 await page.wait_for_timeout(2500 + attempt * 1000)
                 try:
-                    # Wait specifically for real product-tile links (current
-                    # alphanumeric-SKU "/product/" URLs, or legacy numeric
-                    # ".p" URLs) rather than any "/site/" link: "/site/" also
-                    # matches header/footer nav chrome (e.g. "/site/deals",
-                    # "/site/trade-in/..."), which is already present before
-                    # the result grid hydrates, so waiting on it resolves
-                    # instantly and lets us scrape too early.
+                    # Wait for real product-tile links (alphanumeric-SKU
+                    # "/product/" or legacy numeric ".p" URLs) rather than any
+                    # "/site/" link: "/site/" also matches nav chrome (e.g.
+                    # "/site/deals") already present before the grid hydrates,
+                    # so waiting on it resolves instantly and we'd scrape too early.
                     await page.wait_for_selector("a[href*='/product/'], a[href*='.p']", timeout=12000)
                 except Exception:
                     pass
@@ -429,7 +454,10 @@ class BestBuyEngine:
                 await asyncio.sleep(random.uniform(1.5, 2.5))
                 continue
             if access_challenge.classify_text(await self._text(page), extra_captcha=_EXTRA_CAPTCHA_TEXT).blocked:
-                return [], True
+                # Previously gave up immediately; now attempts the same
+                # bounded recovery/human hand-off as a blocked product page.
+                if not await self._wait_manual_solve(page):
+                    return [], True
             links = await self._eval(page, _JS_LINKS, [], cfg.max_products * 3 if cfg.max_products else 60) or []
             if links:
                 return links, False
@@ -445,11 +473,29 @@ class BestBuyEngine:
             text = (await self._text(page)).lower()
         except Exception:
             text = ""
-        is_splash = (
-            "choose a country" in text
-            or "select your country" in text
-            or ("united states" in text and "canada" in text and "bestbuy" in text and len(text) < 4000)
-        )
+        is_splash = "choose a country" in text or "select your country" in text
+        if not is_splash:
+            # Previously matched raw "united states"+"canada" co-occurrence
+            # anywhere in the first 4000 chars of page text -- ordinary
+            # footers with a country-switcher link satisfy that too, costing
+            # a false-positive extra navigation. Narrowed to require the
+            # co-occurrence live inside a dialog/modal-role element or a
+            # country-switcher-specific class, not just anywhere on the page.
+            for sel in (
+                "[role='dialog']", "[role='alertdialog']",
+                ".country-selector", ".region-select", ".geo-splash",
+                "[class*='country-select']", "[class*='region-modal']",
+            ):
+                try:
+                    loc = page.locator(sel).first
+                    if not await loc.count():
+                        continue
+                    region_text = (await loc.inner_text()).lower()
+                except Exception:
+                    continue
+                if "united states" in region_text and "canada" in region_text:
+                    is_splash = True
+                    break
         if not is_splash:
             return False
         for sel in (
@@ -585,6 +631,7 @@ class BestBuyEngine:
             await self._ensure_us_region(page)
         except Exception as exc:
             _log.warning("event=region_prime_failed error=%s", exc)
+            _log.debug("event=region_prime_failed_trace", exc_info=True)
         finally:
             try:
                 await page.close()
@@ -617,7 +664,7 @@ class BestBuyEngine:
         completeness-first review pagination elsewhere, e.g. Alibaba's
         next-button loop and Flipkart's page-by-page review listing).
         Returns the number of successful clicks, for logging."""
-        SAFETY_CAP = 150
+        SAFETY_CAP = self.cfg.review_click_cap
         clicks = 0
         prev_count = -1
         stagnant = 0
@@ -689,26 +736,33 @@ class BestBuyEngine:
                 self.requests_sent += 1
                 return True
             except Exception as exc:
-                _log.warning("event=goto_retry attempt=%d/%d url=%s error=%s", i, attempts, url[:70], exc)
+                # No fix for the Akamai block itself (out of scope) -- just a
+                # log tag so a navigation timeout can be told apart from other
+                # errors (DNS/connection-reset, often how an Akamai-style
+                # block shows up) during triage.
+                kind = "timeout" if "Timeout" in type(exc).__name__ else "network"
+                _log.warning("event=goto_retry attempt=%d/%d url=%s kind=%s error=%s",
+                             i, attempts, url[:70], kind, exc)
                 await page.wait_for_timeout(1500)
         return False
 
     async def _wait_manual_solve(self, page: Page) -> bool:
-        if self.cfg.headless:
+        """True once cleared; False if headless (nobody to hand off to) or not
+        cleared in time -- never raises, so both call sites keep their
+        existing "if not cleared, treat this page as blocked" handling."""
+        async def _clear_check() -> bool:
+            return not access_challenge.classify_text(
+                await self._text(page), extra_captcha=_EXTRA_CAPTCHA_TEXT).blocked
+
+        try:
+            await captcha_manager.handle_challenge(
+                platform="bestbuy", job_id=self.cfg.job_id, page_text=await self._text(page),
+                headless=self.cfg.headless, wait_for_clear=_clear_check,
+                wait_seconds=self.cfg.captcha_wait_seconds,
+            )
+        except CaptchaUnresolvedError:
             return False
-        deadline = settings.captcha_wait_seconds
-        _log.warning("event=captcha_wait seconds=%d msg=solve the challenge in the browser window", deadline)
-        waited = 0
-        while waited < deadline:
-            await page.wait_for_timeout(5000)
-            waited += 5
-            try:
-                if not access_challenge.classify_text(await self._text(page), extra_captcha=_EXTRA_CAPTCHA_TEXT).blocked:
-                    _log.info("event=captcha_cleared waited=%ds", waited)
-                    return True
-            except Exception:
-                pass
-        return False
+        return True
 
     async def _text(self, page: Page) -> str:
         try:

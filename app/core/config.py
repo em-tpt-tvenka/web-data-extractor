@@ -59,6 +59,11 @@ class Settings(BaseSettings):
     disk_warn_percent: float = 80.0
 
     job_executor: str = "celery"
+    # Windows inline dispatch only (app.orchestrator.job_manager): each job
+    # used to spawn its own unbounded, untracked daemon thread + ProactorEventLoop.
+    # Bounds how many such jobs run at once (excess dispatches queue instead of
+    # spawning more threads).
+    inline_windows_max_concurrent_jobs: int = 8
 
     celery_broker_url: str = "redis://localhost:6380/0"
     celery_result_backend: str = "redis://localhost:6380/1"
@@ -84,11 +89,25 @@ class Settings(BaseSettings):
     us_ip_check_url: str = "https://ipinfo.io/json"
 
     us_ip_validation_max_retries: int = 2
+    # Independent cap on open_routed_context()'s total time across every
+    # nested layer (route count x per-route launch retries x IP-validation
+    # retries) -- those aren't coordinated with each other today, so a
+    # persistently-failing proxy could otherwise run for many minutes before
+    # finally giving up, with nothing bounding the combined total.
+    us_route_overall_timeout_seconds: float = 300.0
 
     rotate_user_agents: bool = True
     # Default 1 (sequential) -- not yet live-validated under concurrency.
     walmart_product_concurrency: int = 1
     bestbuy_product_concurrency: int = 1
+    # Previously hardcoded inline in walmart/engine.py's random.uniform()
+    # calls; exposed here so ops can tune/back off further if anti-bot
+    # pressure increases, without a code change. Values match the prior
+    # hardcoded ranges exactly, so default behaviour is unchanged.
+    walmart_product_delay_min_seconds: float = 1.0
+    walmart_product_delay_max_seconds: float = 2.0
+    walmart_review_page_delay_min_seconds: float = 0.8
+    walmart_review_page_delay_max_seconds: float = 1.5
     # Previously only a dataclass default, never wired from settings, so it
     # could never actually be tuned at runtime like other platforms' retries.
     flipkart_search_page_retries: int = 3
@@ -100,6 +119,30 @@ class Settings(BaseSettings):
     feedback_concurrency: int = 2
     feedback_max_pages: int = 80
     captcha_wait_seconds: int = 300
+
+    # ── Centralized CAPTCHA resolution system (app/captcha/) ──
+    captcha_system_enabled: bool = True
+    # Unifies the inconsistent 2s/4s/5s polling intervals the four
+    # now-consolidated per-platform wait loops used before.
+    captcha_poll_interval_seconds: float = 3.0
+    captcha_lock_release_during_wait: bool = True
+    captcha_verification_recheck_attempts: int = 2
+
+    # ── Silent-block & anomaly monitoring (Layers 2 & 3, app/captcha/anomaly_monitor.py) ──
+    anomaly_monitoring_enabled: bool = True
+    # Consecutive zero-product completed jobs for one platform before the
+    # empty result is flagged HIGH instead of just WARNING.
+    anomaly_max_consecutive_empty_results: int = 3
+    # A completed job's product count below (1 - ratio) * this platform's
+    # rolling average is flagged as a possible soft block / incomplete content.
+    anomaly_empty_result_drop_ratio: float = 0.5
+    # Rolling average/consecutive-failure baselines are only trusted once a
+    # platform has at least this many prior successful samples.
+    anomaly_baseline_min_samples: int = 3
+    anomaly_baseline_window: int = 20
+    anomaly_response_time_spike_multiplier: float = 3.0
+    anomaly_response_time_min_samples: int = 3
+    anomaly_consecutive_failure_threshold: int = 3
 
     samsung_base_url: str = "https://www.samsung.com/in"
     samsung_bv_api_url: str | None = None
@@ -183,7 +226,6 @@ class Settings(BaseSettings):
     elevenlabs_timeout_seconds: float = 300.0
     # Videos larger than this are not downloaded / sent (reels are a few MB).
     elevenlabs_max_video_mb: int = 200
-    # Videos transcribed at the same time.
     elevenlabs_concurrency: int = 2
 
     # Twitter / X engine (social media scraping via dedicated dummy account

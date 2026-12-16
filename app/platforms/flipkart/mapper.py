@@ -272,7 +272,6 @@ class _ProductContext:
             else:
                 specs.pop("Warranty", None)
 
-        # Include variants in specification if present (as requested).
         # variants may be a dict {label: [options]} or an empty list; only the
         # dict form carries named variant groups.
         if isinstance(self.variants, dict) and self.variants:

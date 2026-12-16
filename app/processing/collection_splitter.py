@@ -171,7 +171,6 @@ def _product_doc(d: dict, product_id: str) -> dict:
         "total_reviews": _first(metrics.get("total_reviews"), metrics.get("review_count")) if is_listing else None,
         "rating_distribution": (metrics.get("rating_distribution") or None) if is_listing else None,
         "review_summary": d.get("review_summary"),
-        # Per-product commercial data (price, availability, shipping, offers).
         **_commercial_fields(d),
         "source_record_ids": [d.get("_id")],
     }
@@ -492,6 +491,150 @@ def _youtube_comment_doc(d: dict) -> dict:
     }
 
 
+# ── social posts / comments (Instagram, Twitter — everything except YouTube,
+# which keeps its own richer, video-specific collections above) ─────────────
+
+def _social_post_doc(d: dict, platform: str) -> dict:
+    """``<platform>_posts`` row for a top-level social post/mention record
+    (Instagram post, Twitter/X tweet) -- the post-level counterpart of
+    ``_youtube_video_doc`` for every social platform that previously routed
+    straight to ``continue`` after only a ``social_users`` row, with no
+    per-item collection at all for the post/comment content itself."""
+    src, content, author = d.get("source") or {}, d.get("content") or {}, d.get("author") or {}
+    metrics = d.get("metrics") or {}
+    eng = metrics.get("engagement") or {}
+    prov, tenant = d.get("provenance") or {}, d.get("tenant") or {}
+    pe = _product_entity(d)
+    rs = d.get("review_summary") or {}
+    brands = [b.get("brand_name") for b in (d.get("entities") or {}).get("brands") or [] if b.get("brand_name")]
+    post_id = str(src.get("source_item_id"))
+    linked_pid = pe.get("product_id")
+    return {
+        "_id": doc_id(platform, post_id),
+        "platform": platform,
+        "post_id": post_id,
+        "post_type": src.get("source_type"),
+        "url": src.get("source_url"),
+        "title": content.get("title"),
+        "text": content.get("text"),
+        "language": content.get("language"),
+        "hashtags": content.get("hashtags") or [],
+        "mentions": content.get("mentions") or [],
+        "images": _media(content, "image"),
+        "videos": _media(content, "video"),
+        "published_at": src.get("published_at"),
+        "author_name": author.get("display_name"),
+        "author_username": author.get("username"),
+        "author_profile_url": author.get("profile_url"),
+        "author_id_hash": author.get("source_author_id_hash"),
+        "author_follower_count": author.get("follower_count"),
+        "author_verified": author.get("verified"),
+        "like_count": eng.get("likes"),
+        "comment_count": eng.get("comments"),
+        "share_count": eng.get("shares"),
+        "view_count": eng.get("views"),
+        "comments_collected": rs.get("reviews_collected"),
+        "comments_available": rs.get("top_level_reviews"),
+        "replies_collected": rs.get("replies"),
+        # Set by Instagram's mapper today (Twitter's not yet, see
+        # app/schemas/record.py's STANDARD_SOCIAL_RECORD -- the key is kept
+        # here so it is no longer dropped once Twitter starts setting it).
+        "sentiment": content.get("sentiment"),
+        "linked_product_id": linked_pid,
+        "linked_product_name": pe.get("product_name"),
+        "linked_product_ids": [linked_pid] if linked_pid else [],
+        "brand": brands[0] if brands else None,
+        "tenant_id": tenant.get("tenant_id"),
+        "project_id": tenant.get("project_id"),
+        "marketplace": src.get("marketplace"),
+        "last_collection_run_id": prov.get("collection_run_id"),
+        "last_scraped_at": src.get("collected_at"),
+        "source_record_ids": [d.get("_id")],
+    }
+
+
+def _sentiment_label(c: dict) -> Any:
+    s = c.get("sentiment")
+    return s.get("label") if isinstance(s, dict) else s
+
+
+def _social_comment_doc(
+    platform: str, post_id: str, common: dict, c: dict, *, is_reply: bool, parent_id: str | None,
+) -> dict | None:
+    """One ``<platform>_comments`` row. Reads both the full comment shape
+    (``review_id``/``reviewer_name``/``review_text``, used for every
+    top-level comment, and by Instagram for nested replies too) and Twitter's
+    slim ``replies[]`` shape (``reply_id``/``reply_author_name``/
+    ``reply_text``) via fallback, so one function covers both platforms'
+    embedded-reply conventions without assuming either one."""
+    comment_id = _first(c.get("review_id"), c.get("reply_id"))
+    if not comment_id:
+        return None
+    comment_id = str(comment_id)
+    return {
+        "_id": doc_id(platform, post_id, comment_id),
+        **common,
+        "comment_id": comment_id,
+        "parent_comment_id": parent_id,
+        "is_reply": is_reply,
+        "author_name": _first(c.get("reviewer_name"), c.get("reply_author_name")),
+        "author_username": c.get("reply_author_username"),
+        "author_id_hash": c.get("reviewer_id_hash"),
+        "author_location": c.get("reviewer_location"),
+        "text": _first(c.get("review_text"), c.get("reply_text")),
+        "language": c.get("language"),
+        "posted_date": c.get("posted_date"),
+        "like_count": c.get("like_count"),
+        "comment_count": c.get("comment_count"),
+        "repost_count": c.get("repost_count"),
+        "view_count": c.get("view_count"),
+        "images": c.get("images") or [],
+        "videos": c.get("videos") or [],
+        "sentiment": c.get("sentiment"),
+        "sentiment_label": _sentiment_label(c),
+    }
+
+
+def _social_comment_docs(d: dict, platform: str, post_id: str) -> list[dict]:
+    """``<platform>_comments`` rows for every comment/reply embedded in a
+    post's ``reviews[]`` -- the comment-level counterpart of
+    ``_youtube_embedded_comment_docs`` for every social platform besides
+    YouTube. Handles both one level of nested replies (Instagram's own
+    ``replies[]`` shape, identical to its top-level comments) and Twitter's
+    slim nested-reply shape."""
+    src = d.get("source") or {}
+    prov, tenant = d.get("provenance") or {}, d.get("tenant") or {}
+    common = {
+        "platform": platform,
+        "post_id": post_id,
+        "post_url": src.get("source_url"),
+        "tenant_id": tenant.get("tenant_id"),
+        "project_id": tenant.get("project_id"),
+        "marketplace": src.get("marketplace"),
+        "last_collection_run_id": prov.get("collection_run_id"),
+        "last_scraped_at": src.get("collected_at"),
+        "source_record_id": d.get("_id"),
+    }
+    out: list[dict] = []
+    for top in d.get("reviews") or []:
+        if not isinstance(top, dict):
+            continue
+        parent_id = str(top.get("parent_comment_id")) if top.get("parent_comment_id") else None
+        top_doc = _social_comment_doc(
+            platform, post_id, common, top, is_reply=bool(parent_id), parent_id=parent_id,
+        )
+        if top_doc is not None:
+            out.append(top_doc)
+        root_id = str(_first(top.get("review_id"), "") or "") or None
+        for rep in top.get("replies") or []:
+            if not isinstance(rep, dict):
+                continue
+            rep_doc = _social_comment_doc(platform, post_id, common, rep, is_reply=True, parent_id=root_id)
+            if rep_doc is not None:
+                out.append(rep_doc)
+    return out
+
+
 def _social_user_doc(d: dict) -> dict | None:
     """Social-media poster/commenter identity — one row per ``(platform, user_id)``
     stored in ``social_users`` instead of ``retailers``."""
@@ -553,6 +696,8 @@ def split_records(records: list[SocialMentionRecord | dict]) -> dict[str, list[d
     youtube_videos: dict[str, dict] = {}
     youtube_comments: dict[str, dict] = {}
     social_users: dict[str, dict] = {}
+    social_posts: dict[str, dict[str, dict]] = {}
+    social_comments: dict[str, dict[str, dict]] = {}
 
     # Listings/posts first, so product/retailer/user docs prefer richer primary
     # records and are only gap-filled from comments/reviews.
@@ -585,6 +730,19 @@ def split_records(records: list[SocialMentionRecord | dict]) -> dict[str, list[d
                 elif src.get("source_type") == "youtube_comment":
                     yc = _youtube_comment_doc(d)
                     youtube_comments.setdefault(yc["_id"], yc)
+            else:
+                # Instagram/Twitter (and future Facebook): a top-level
+                # post/mention record, with its comments embedded in
+                # reviews[] the same way YouTube embeds comments under a
+                # video record. Previously these never reached a per-item
+                # collection at all -- only the social_users row above.
+                post_id = str(src.get("source_item_id"))
+                sp = _social_post_doc(d, platform)
+                posts = social_posts.setdefault(platform, {})
+                posts.setdefault(sp["_id"], sp)
+                comments = social_comments.setdefault(platform, {})
+                for sc in _social_comment_docs(d, platform, post_id):
+                    comments.setdefault(sc["_id"], sc)
             continue
 
         pid = _product_id(d)
@@ -604,7 +762,7 @@ def split_records(records: list[SocialMentionRecord | dict]) -> dict[str, list[d
             rv = _review_doc_from_record(d, pid)
             reviews.setdefault(rv["_id"], rv)
 
-    return {
+    result = {
         "products": list(products.values()),
         "retailers": list(retailers.values()),
         "reviews": list(reviews.values()),
@@ -612,3 +770,12 @@ def split_records(records: list[SocialMentionRecord | dict]) -> dict[str, list[d
         "youtube_comments": list(youtube_comments.values()),
         "social_users": list(social_users.values()),
     }
+    # Per-platform post/comment collections (instagram_posts, twitter_posts,
+    # ...), named after the YouTube pair above -- only emitted for a platform
+    # that actually produced any, so an untouched Mongo deployment gains no
+    # empty collections.
+    for platform, posts in social_posts.items():
+        result[f"{platform}_posts"] = list(posts.values())
+    for platform, comments in social_comments.items():
+        result[f"{platform}_comments"] = list(comments.values())
+    return result

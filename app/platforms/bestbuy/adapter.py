@@ -27,7 +27,7 @@ class BestBuyAdapter(PlatformAdapter):
     async def scrape(
         self, request: ScrapeJobRequest, options: BestBuyOptions, run_id: str, hooks=None
     ) -> ScrapeResult:
-        engine = BestBuyEngine(self._engine_config(request))
+        engine = BestBuyEngine(self._engine_config(request, options, run_id))
         engine.hooks = hooks
         engine.emit_filter = lambda m: self._passes_filters(m, request)
         models = await engine.run()
@@ -47,7 +47,9 @@ class BestBuyAdapter(PlatformAdapter):
             records.extend(mapper.build_records(model, request, run_id))
         return records
 
-    def _engine_config(self, request: ScrapeJobRequest) -> EngineConfig:
+    def _engine_config(
+        self, request: ScrapeJobRequest, options: BestBuyOptions, run_id: str = ""
+    ) -> EngineConfig:
         search = request.search
         terms = [search.product]
         if search.brand:
@@ -55,18 +57,21 @@ class BestBuyAdapter(PlatformAdapter):
         terms.extend(search.keywords)
         opts = request.scraping_options
         return EngineConfig(
+            job_id=run_id,
             search_text=" ".join(t for t in terms if t).strip(),
             marketplace=search.marketplace,
             exclude_keywords=request.filters.exclude_keywords,
             max_pages=opts.max_pages,
             max_products=opts.max_products,
-            fetch_reviews=True,
+            fetch_reviews=options.fetch_reviews,
+            review_click_cap=options.review_click_cap,
             headless=settings.browser_headless,
             browser_channel=settings.browser_channel,
             chrome_profile_dir=settings.profile_for("bestbuy"),
             nav_timeout_ms=settings.nav_timeout_ms,
             debug_dir=settings.debug_dir,
             product_concurrency=settings.bestbuy_product_concurrency,
+            captcha_wait_seconds=settings.captcha_wait_seconds,
         )
 
     def _passes_filters(self, model: dict, request: ScrapeJobRequest) -> bool:
@@ -83,9 +88,9 @@ class BestBuyAdapter(PlatformAdapter):
 
         product_name = model.get("product_name")
         if not common.matches_requested_model(product_name, request.search):
-            return False  # a different model/generation than the one requested
+            return False
         if common.is_accessory_listing(product_name, request.search):
-            return False  # case/charger/screen-guard listing, not the product itself
+            return False
         return True
 
     def _run_meta(self, request, models, kept, pages_processed) -> dict:

@@ -688,10 +688,10 @@ EXTRACT_JS = """
 # <button data-testid="coupon-floor"> near the price, text e.g. "₹9,464.85 off
 # ₹1,89,297"), auto-applied at checkout: Alibaba does not print a redeemable
 # code for a buyer to enter, so `code` stays null unless the page itself ever
-# shows one. `data-testid="coupon-floor"` is the live-confirmed attribute;
-# broader class/id/testid matches are kept as a fallback since Alibaba has
-# changed this markup before. SVG icon sprites (<symbol id="icon-coupon">,
-# used elsewhere on the page) are excluded -- they carry no visible text.
+# shows one. Broader class/id/testid matches are kept as a fallback since
+# Alibaba has changed this markup before. SVG icon sprites (<symbol
+# id="icon-coupon">, used elsewhere on the page) are excluded -- they carry
+# no visible text.
 COUPON_JS = r"""
 () => {
     const clean = s => String(s || '').replace(/\s+/g, ' ').trim();

@@ -155,6 +155,7 @@ class TwitterAdapter(PlatformAdapter):
         )
         engine = TwitterEngine(
             TwitterEngineConfig(
+                job_id=run_id,
                 search_text=search_text,
                 search_product=search.product,
                 search_brand=normalize_brand(search.brand),
@@ -191,6 +192,9 @@ class TwitterAdapter(PlatformAdapter):
                 profile_dir=settings.twitter_profile_dir or settings.profile_for("twitter"),
                 nav_timeout_ms=settings.nav_timeout_ms,
                 captcha_wait_seconds=settings.captcha_wait_seconds,
+                max_retries=settings.twitter_max_retries,
+                min_delay_seconds=settings.twitter_min_delay_seconds,
+                max_delay_seconds=settings.twitter_max_delay_seconds,
                 include_product_specs=options.include_product_specs,
                 min_price=float(request.filters.min_price) if request.filters.min_price is not None else None,
                 max_price=float(request.filters.max_price) if request.filters.max_price is not None else None,

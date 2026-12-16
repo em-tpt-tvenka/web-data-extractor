@@ -593,7 +593,6 @@ def extract_manufacturer(text: str, flat: dict, brand: str | None = None) -> dic
                         out[key] = val
                         break
 
-    # Clean any invalid values that might have slipped through
     for k in list(out.keys()):
         if _is_invalid_mfg_val(out[k]):
             out.pop(k, None)

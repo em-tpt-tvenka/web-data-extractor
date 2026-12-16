@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import random
 from dataclasses import dataclass, field
@@ -8,7 +9,7 @@ from datetime import date
 
 from playwright.async_api import Page, async_playwright
 
-from app.core.config import settings
+from app.captcha.manager import CaptchaUnresolvedError, captcha_manager
 from app.core.logging import get_logger
 from app.platforms import access_challenge, net_routing
 from app.platforms.browser import random_user_agent
@@ -42,6 +43,24 @@ _JS_CARDS = r"""
   return out;
 }
 """
+# Walmart's product JSON almost certainly carries its own currency field, but
+# its exact path was never confirmed live (proxy access was down during
+# development -- see parsing.py's field-path notes), so this intentionally
+# keys off the one signal already known for certain -- the configured
+# marketplace domain -- rather than guessing at an unverified JSON path.
+# Only "walmart.com" (USD) is actually supported/reachable today; this map
+# exists so a future non-US domain can't silently inherit the wrong currency
+# with nothing to catch it, the way a bare hardcode would.
+_CURRENCY_BY_MARKETPLACE_DOMAIN = {
+    "walmart.com": "USD",
+}
+
+
+def _currency_for_marketplace(marketplace: str) -> str:
+    domain = (marketplace or "").strip().lower()
+    return _CURRENCY_BY_MARKETPLACE_DOMAIN.get(domain, "USD")
+
+
 _JS_MEDIA = r"""
 () => {
   const img = [...document.querySelectorAll("img")].map(x => x.currentSrc || x.src).filter(x => x && x.startsWith("http"));
@@ -57,6 +76,11 @@ class EngineConfig:
     marketplace: str = "walmart.com"
     exclude_keywords: list[str] = field(default_factory=list)
     max_pages: int = 1
+    # 0 (or any value <= 0) means "unlimited" -- see run()'s
+    # `products[:cfg.max_products] if cfg.max_products > 0 else products`,
+    # the one site that actually implements this convention. Not enforced
+    # anywhere else, so an unlimited run is still only indirectly bounded by
+    # max_pages/the search listing's own size.
     max_products: int = 20
     fetch_reviews: bool = True
     review_sort: str = "submission-desc"
@@ -75,6 +99,20 @@ class EngineConfig:
     # raise it deliberately once that's checked, same reasoning as Samsung's
     # equivalent setting.
     product_concurrency: int = 1
+    # Previously read settings.captcha_wait_seconds directly instead of its
+    # own field, unlike Alibaba/Amazon/Instagram/Samsung -- brought in line
+    # with them as part of migrating onto app.captcha's CaptchaManager.
+    captcha_wait_seconds: int = 300
+    # The orchestrator's job_id, so a CAPTCHA pause is attributable to a job
+    # in app/captcha/'s operator-facing challenge list.
+    job_id: str = ""
+    # Previously hardcoded random.uniform() ranges inline (unlike
+    # review_sort/product_concurrency, which are already configurable) --
+    # exposed here so ops can tune/back off further if anti-bot pressure
+    # increases, without a code change. Defaults match the prior hardcoded
+    # values exactly, so behaviour is unchanged unless explicitly overridden.
+    product_delay_range: tuple[float, float] = (1.0, 2.0)
+    review_page_delay_range: tuple[float, float] = (0.8, 1.5)
 
 
 class WalmartEngine:
@@ -162,12 +200,16 @@ class WalmartEngine:
                         except Exception as exc:
                             ps.finish("failed")
                             _log.error("event=product_failed id=%s error=%s", base.get("product_id"), exc)
+                            # Stack trace at debug only -- keeps the error-level
+                            # summary line unchanged, but lets triage tell a
+                            # genuine parsing bug apart from a network failure.
+                            _log.debug("event=product_failed_trace id=%s", base.get("product_id"), exc_info=True)
                         finally:
                             try:
                                 await page.close()
                             except Exception:
                                 pass
-                            await asyncio.sleep(random.uniform(1.0, 2.0))
+                            await asyncio.sleep(random.uniform(*cfg.product_delay_range))
                         return None
 
                 results = await asyncio.gather(*(_scrape_one(b) for b in target))
@@ -220,6 +262,8 @@ class WalmartEngine:
                     bases = [{"product_id": str(c.get("id")), "product_name": c.get("name") or None,
                               "product_url": c.get("href"), "images": [], "search_query": cfg.search_text}
                              for c in cards if c.get("id")]
+                page_pids = {b.get("product_id") for b in bases if b.get("product_id")}
+                already_seen_pids = page_pids & found.keys()
                 added = 0
                 for b in bases:
                     pid = b.get("product_id")
@@ -236,6 +280,16 @@ class WalmartEngine:
                 if cfg.max_products > 0 and len(found) >= cfg.max_products:
                     break
                 if not bases:
+                    break
+                if page_pids and page_pids <= already_seen_pids:
+                    # Every product id on this page was already in `found`
+                    # before this page was even processed -- a stuck/duplicate
+                    # pagination cursor, not merely a page where every item
+                    # happened to match exclude_keywords (that case still
+                    # continues, since later pages may differ). Previously
+                    # this re-parsed the same already-seen items for the rest
+                    # of the max_pages budget.
+                    _log.info("event=search_pagination_stuck page=%d - stopping early", page_no)
                     break
                 await page.wait_for_timeout(1500)
         finally:
@@ -285,7 +339,7 @@ class WalmartEngine:
             "delivery": detail.get("delivery", {}),
             "warranty": detail.get("warranty", {}),
             "price": {
-                "currency": "USD",
+                "currency": _currency_for_marketplace(cfg.marketplace),
                 "selling_price": parsing.first_value(detail.get("price_amount"), base.get("price_amount")),
                 "original_price": detail.get("original_price"),
             },
@@ -317,13 +371,28 @@ class WalmartEngine:
                 break
             body = await self._text(page)
             if access_challenge.classify_text(body, extra_captcha=_EXTRA_CAPTCHA_TEXT).blocked:
-                break
+                # Previously gave up immediately; now attempts the same
+                # bounded recovery/human hand-off as a blocked product page.
+                if not await self._wait_manual_solve(page):
+                    # Distinct from the "new == 0" exhaustion break below --
+                    # without this, a block mid-pagination was indistinguishable
+                    # in logs from having reached the last page of reviews.
+                    _log.warning("event=reviews_blocked product_id=%s page=%d", product_id, page_no)
+                    break
             props = await self._next_data(page)
             raws = parsing.find_review_array(props) if props else []
             parsed = [parsing.parse_review(r) for r in raws]
             new = 0
             for rev in parsed:
-                key = rev.get("review_id") or (rev.get("reviewer_name"), rev.get("posted_date"), (rev.get("review_text") or "")[:60])
+                # Previously truncated review_text to 60 chars before keying --
+                # two distinct reviews sharing a short, common opening line
+                # (e.g. "Great product!") collided and one was silently
+                # dropped. Hash the FULL text instead (keeps the key small and
+                # hashable) and fold in rating too, for a wider fallback key.
+                key = rev.get("review_id") or (
+                    rev.get("reviewer_name"), rev.get("posted_date"), rev.get("rating"),
+                    hashlib.sha256((rev.get("review_text") or "").encode()).hexdigest(),
+                )
                 if key in seen:
                     continue
                 seen.add(key)
@@ -339,34 +408,43 @@ class WalmartEngine:
                              if (d := r.get("posted_date"))]
                 if page_dates and all(d < cfg.review_window_start for d in page_dates):
                     break
-            await asyncio.sleep(random.uniform(0.8, 1.5))
+            await asyncio.sleep(random.uniform(*cfg.review_page_delay_range))
         return collected
 
     async def _next_data(self, page: Page) -> dict:
         try:
             loc = page.locator("script#__NEXT_DATA__")
-            if await loc.count():
-                return parsing.page_props(await loc.first.inner_text())
+            if not await loc.count():
+                # Distinct from a present-but-empty/unparseable tag (logged
+                # below): the script tag itself is missing, which previously
+                # returned {} silently, indistinguishable in logs from "the
+                # page genuinely had nothing" -- worth flagging separately
+                # since it usually means the page structure/selector itself
+                # is wrong, not that this particular page has no data.
+                _log.warning("event=next_data_tag_missing url=%s", page.url[:110])
+                return {}
+            return parsing.page_props(await loc.first.inner_text())
         except Exception as exc:
             _log.warning("event=next_data_failed error=%s", exc)
         return {}
 
     async def _wait_manual_solve(self, page: Page) -> bool:
-        if self.cfg.headless:
+        """True once cleared; False if headless (nobody to hand off to) or not
+        cleared in time -- never raises, so every call site keeps its existing
+        "if not cleared, treat this page as blocked" handling."""
+        async def _clear_check() -> bool:
+            return not access_challenge.classify_text(
+                await self._text(page), extra_captcha=_EXTRA_CAPTCHA_TEXT).blocked
+
+        try:
+            await captcha_manager.handle_challenge(
+                platform="walmart", job_id=self.cfg.job_id, page_text=await self._text(page),
+                headless=self.cfg.headless, wait_for_clear=_clear_check,
+                wait_seconds=self.cfg.captcha_wait_seconds,
+            )
+        except CaptchaUnresolvedError:
             return False
-        deadline = settings.captcha_wait_seconds
-        _log.warning("event=captcha_wait seconds=%d msg=solve the challenge in the browser window", deadline)
-        waited = 0
-        while waited < deadline:
-            await page.wait_for_timeout(5000)
-            waited += 5
-            try:
-                if not access_challenge.classify_text(await self._text(page), extra_captcha=_EXTRA_CAPTCHA_TEXT).blocked:
-                    _log.info("event=captcha_cleared waited=%ds", waited)
-                    return True
-            except Exception:
-                pass
-        return False
+        return True
 
     async def _text(self, page: Page) -> str:
         try:

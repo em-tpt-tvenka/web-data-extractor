@@ -54,6 +54,12 @@ def insight_id() -> str:
 def artifact_id() -> str:
     return f"art_{_uuid7()}"
 
+def challenge_id() -> str:
+    return f"cap_{_uuid7()}"
+
+def anomaly_event_id() -> str:
+    return f"anm_{_uuid7()}"
+
 def content_hash(*parts: str) -> str:
     digest = hashlib.sha256("|".join(p or "" for p in parts).encode()).hexdigest()
     return f"sha256:{digest}"

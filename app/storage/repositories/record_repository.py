@@ -11,6 +11,12 @@ from app.storage.database import get_db
 
 _log = get_logger("record_repository")
 
+# A multi-post job can reach tens of thousands of embedded comments in one
+# upsert_many call; one unbounded bulk_write over all of them at once risks a
+# stalled/oversized write and builds the whole ops list in memory at once.
+# Chunked the same way ReviewSentimentRepository.upsert_many already batches.
+_BULK_CHUNK_SIZE = 500
+
 
 def _cap_youtube_comments(doc: dict[str, Any]) -> dict[str, Any]:
     """Keep a YouTube video document under MongoDB's 16 MB limit: embed at
@@ -122,8 +128,10 @@ class RecordRepository:
             )
         if not ops:
             return 0
-        result = await self._col.bulk_write(ops, ordered=False)
-        written = (result.upserted_count or 0) + (result.modified_count or 0)
+        written = 0
+        for i in range(0, len(ops), _BULK_CHUNK_SIZE):
+            result = await self._col.bulk_write(ops[i : i + _BULK_CHUNK_SIZE], ordered=False)
+            written += (result.upserted_count or 0) + (result.modified_count or 0)
         if skipped:
             _log.warning("event=upsert_partial_success written=%d skipped=%d total=%d",
                         written, skipped, len(records))

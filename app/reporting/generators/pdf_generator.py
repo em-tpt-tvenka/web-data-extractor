@@ -111,7 +111,6 @@ class PdfReportGenerator:
                     story.append(self._callout(f"<b>So what:</b> {_esc(p['business_implication'])}"))
                 story.append(Spacer(1, 6))
 
-        # Cover
         cov = summary.data_coverage
         cov_ss = summary.sentiment_summary
         para(title, "title")

@@ -80,6 +80,103 @@ def job_update(job_id: str, fields: dict) -> None:
         write_json(path, doc)
 
 
+def _captcha_dir() -> Path:
+    d = Path(settings.jobs_dir).parent / "captcha_challenges"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _captcha_path(challenge_id: str) -> Path:
+    return _captcha_dir() / f"{re.sub(r'[^A-Za-z0-9._-]', '_', challenge_id)}.json"
+
+
+def captcha_get(challenge_id: str) -> dict | None:
+    return read_json(_captcha_path(challenge_id))
+
+
+def captcha_put(doc: dict) -> None:
+    with _lock:
+        write_json(_captcha_path(doc["challenge_id"]), doc)
+
+
+def captcha_update(challenge_id: str, fields: dict) -> None:
+    with _lock:
+        path = _captcha_path(challenge_id)
+        doc = read_json(path)
+        if doc is None:
+            return
+        doc.update(fields)
+        write_json(path, doc)
+
+
+def captcha_list(*, job_id: str | None = None, states: set[str] | None = None) -> list[dict]:
+    out = []
+    for path in _captcha_dir().glob("*.json"):
+        doc = read_json(path)
+        if doc is None:
+            continue
+        if job_id is not None and doc.get("job_id") != job_id:
+            continue
+        if states is not None and doc.get("state") not in states:
+            continue
+        out.append(doc)
+    return out
+
+
+def _anomaly_dir() -> Path:
+    d = Path(settings.jobs_dir).parent / "anomaly_events"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _anomaly_path(event_id: str) -> Path:
+    return _anomaly_dir() / f"{re.sub(r'[^A-Za-z0-9._-]', '_', event_id)}.json"
+
+
+def anomaly_put(doc: dict) -> None:
+    with _lock:
+        write_json(_anomaly_path(doc["event_id"]), doc)
+
+
+def anomaly_update(event_id: str, fields: dict) -> None:
+    with _lock:
+        path = _anomaly_path(event_id)
+        doc = read_json(path)
+        if doc is None:
+            return
+        doc.update(fields)
+        write_json(path, doc)
+
+
+def anomaly_list(*, platform: str | None = None, status: str | None = None) -> list[dict]:
+    out = []
+    for path in _anomaly_dir().glob("*.json"):
+        doc = read_json(path)
+        if doc is None:
+            continue
+        if platform is not None and doc.get("platform") != platform:
+            continue
+        if status is not None and doc.get("status") != status:
+            continue
+        out.append(doc)
+    return out
+
+
+def _baseline_path(platform: str) -> Path:
+    d = Path(settings.jobs_dir).parent / "platform_baselines"
+    d.mkdir(parents=True, exist_ok=True)
+    return d / f"{re.sub(r'[^A-Za-z0-9._-]', '_', platform)}.json"
+
+
+def baseline_get(platform: str) -> dict | None:
+    return read_json(_baseline_path(platform))
+
+
+def baseline_put(platform: str, doc: dict) -> None:
+    with _lock:
+        write_json(_baseline_path(platform), doc)
+
+
 def provisioning_context(factory) -> dict:
     """The default tenant/project ids, created once and reused."""
     path = _jobs_dir().parent / "provisioning.json"

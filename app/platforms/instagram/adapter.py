@@ -45,7 +45,7 @@ class InstagramAdapter(PlatformAdapter):
         self, request: ScrapeJobRequest, options: InstagramOptions, run_id: str
     ) -> ScrapeResult:
         window = resolve_window(request.scraping_options.date_range)
-        engine = InstagramEngine(self._engine_config(request, options, window))
+        engine = InstagramEngine(self._engine_config(request, options, window, run_id))
         posts = await engine.run()
 
         duplicates_removed = 0
@@ -99,9 +99,12 @@ class InstagramAdapter(PlatformAdapter):
 
     # ── config / filters ────────────────────────────────────────────────
 
-    def _engine_config(self, request: ScrapeJobRequest, options: InstagramOptions, window) -> EngineConfig:
+    def _engine_config(
+        self, request: ScrapeJobRequest, options: InstagramOptions, window, run_id: str = "",
+    ) -> EngineConfig:
         opts = request.scraping_options
         return EngineConfig(
+            job_id=run_id,
             hashtags=parsing.derive_hashtags(request.search, options.hashtags,
                                              limit=max(6, len(options.hashtags))),
             profiles=options.profiles,

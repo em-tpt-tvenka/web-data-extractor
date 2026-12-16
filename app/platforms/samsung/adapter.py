@@ -28,7 +28,7 @@ class SamsungAdapter(PlatformAdapter):
     async def scrape(
         self, request: ScrapeJobRequest, options: SamsungOptions, run_id: str, hooks=None
     ) -> ScrapeResult:
-        engine = SamsungEngine(self._engine_config(request, options))
+        engine = SamsungEngine(self._engine_config(request, options, run_id))
         engine.hooks = hooks
         engine.emit_filter = lambda m: self._passes_filters(m, request)
         models = await engine.run()
@@ -48,7 +48,9 @@ class SamsungAdapter(PlatformAdapter):
             records.extend(mapper.build_records(model, request, run_id))
         return records
 
-    def _engine_config(self, request: ScrapeJobRequest, options: SamsungOptions) -> EngineConfig:
+    def _engine_config(
+        self, request: ScrapeJobRequest, options: SamsungOptions, run_id: str = "",
+    ) -> EngineConfig:
         search = request.search
         terms = [search.product]
         if search.brand:
@@ -59,6 +61,7 @@ class SamsungAdapter(PlatformAdapter):
         opts = request.scraping_options
         window_start, _window_end = resolve_window(opts.date_range)
         return EngineConfig(
+            job_id=run_id,
             search_text=search_text,
             base_url=settings.samsung_base_url,
             category=options.category,
@@ -94,9 +97,9 @@ class SamsungAdapter(PlatformAdapter):
 
         product_name = model.get("product_name")
         if not common.matches_requested_model(product_name, request.search):
-            return False  # a different model/generation than the one requested
+            return False
         if common.is_accessory_listing(product_name, request.search):
-            return False  # case/charger/screen-guard listing, not the product itself
+            return False
         return True
 
     def _run_meta(self, request, options, models, kept, pages_processed) -> dict:

@@ -37,7 +37,7 @@ class AmazonAdapter(PlatformAdapter):
     async def scrape(
         self, request: ScrapeJobRequest, options: AmazonOptions, run_id: str, hooks=None
     ) -> ScrapeResult:
-        engine = AmazonEngine(self._engine_config(request, options))
+        engine = AmazonEngine(self._engine_config(request, options, run_id))
         engine.hooks = hooks
         # Only products this adapter keeps are stored incrementally.
         engine.emit_filter = lambda m: self._passes_filters(m, request, options)
@@ -100,10 +100,13 @@ class AmazonAdapter(PlatformAdapter):
                     words.append(w)
         return " ".join(words)
 
-    def _engine_config(self, request: ScrapeJobRequest, options: AmazonOptions) -> AmazonEngineConfig:
+    def _engine_config(
+        self, request: ScrapeJobRequest, options: AmazonOptions, run_id: str = "",
+    ) -> AmazonEngineConfig:
         filters, opts = request.filters, request.scraping_options
         window_start, _window_end = resolve_window(opts.date_range)
         return AmazonEngineConfig(
+            job_id=run_id,
             marketplace=resolve_marketplace(request.search.marketplace),
             search_text=self._search_text(request),
             sort_by=opts.sort_by.value,

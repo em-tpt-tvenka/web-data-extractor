@@ -269,10 +269,8 @@ _MODEL_JUNK = {
     "n/a", "na", "-", "null", "none", "",
 }
 _MODEL_LABELS = ("model number", "model no.", "model no", "model")
-# A label is a model-number label when it contains the word "model" (optionally
-# followed by "no"/"number"/"#"). Matched by regex/substring rather than an exact
-# equality to _MODEL_LABELS so "Model No.", "Model Number", "Phone Model", etc.
-# all qualify.
+# Matched by regex/substring (word "model", optionally + "no"/"number"/"#"),
+# not exact equality to _MODEL_LABELS, so "Model No.", "Phone Model", etc. qualify.
 _MODEL_LABEL_RE = re.compile(r"\bmodel(\s*(no\.?|number|#))?\b", re.I)
 _CPU_LIKE_RE = re.compile(
     r"^(i[3579][\s-]?\d{2,5}[a-z]*|celeron|pentium|atom|ryzen|athlon|"
@@ -1073,7 +1071,6 @@ _DETAIL_STOP_REASONS = {
     "failed": "detail page failed to load",
     "skipped_run_stopped": "detail page not visited (run stopped early)",
 }
-# Pagination ended because the source had no further page / nothing new.
 _NATURAL_END = ("last review page", "no new reviews", "collected all reported", "next_disabled",
                 "no_new_reviews", "listing exhausted")
 

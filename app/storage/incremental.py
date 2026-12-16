@@ -101,7 +101,21 @@ class IncrementalStore:
 
     @staticmethod
     def _model_key(model: dict) -> str:
-        return str(model.get("product_id") or (model.get("product_details") or {}).get("product_id"))
+        pid = (
+            model.get("product_id") or (model.get("product_details") or {}).get("product_id")
+            or model.get("post_id") or model.get("video_id") or model.get("item_id")
+        )
+        if pid:
+            return str(pid)
+        # No social adapter opts into supports_incremental today (only
+        # alibaba/amazon/bestbuy/samsung/walmart set it True; every other
+        # adapter, including instagram/twitter/youtube, inherits
+        # PlatformAdapter's False default), so this path isn't hit in
+        # practice yet. Guarded anyway: id(model) keeps every model's key
+        # unique within this one job run (self.mapped is never persisted
+        # past it) instead of every product-id-less model silently
+        # colliding under the literal string "None" if one ever does opt in.
+        return f"anon:{id(model)}"
 
     async def product_scraped(self, platform: str, model: dict) -> None:
         records = await asyncio.to_thread(

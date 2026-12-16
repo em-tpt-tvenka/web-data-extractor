@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import sys
-import threading
 from datetime import datetime, timezone
 
 from pydantic import ValidationError
@@ -18,6 +18,7 @@ from app.core.exceptions import (
 from app.core.logging import get_logger
 from app.platforms import registry
 from app.schemas.scraping import (
+    TERMINAL_JOB_STATUSES,
     JobCreatedResponse,
     JobStatus,
     JobStatusResponse,
@@ -28,6 +29,22 @@ from app.storage.repositories.job_repository import JobRepository
 _log = get_logger("job_manager")
 
 _INLINE_TASKS: set[asyncio.Task] = set()
+
+# Windows inline dispatch only: a bounded pool instead of one unbounded
+# daemon=True OS thread per job (a burst of job creations previously had no
+# cap on simultaneously-running browser automations/memory). Lazily created
+# so importing this module never touches threads.
+_inline_windows_executor: concurrent.futures.ThreadPoolExecutor | None = None
+
+
+def _get_inline_windows_executor() -> concurrent.futures.ThreadPoolExecutor:
+    global _inline_windows_executor
+    if _inline_windows_executor is None:
+        _inline_windows_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=max(1, settings.inline_windows_max_concurrent_jobs),
+            thread_name_prefix="inline-job",
+        )
+    return _inline_windows_executor
 
 # Cooperative cancellation flags live in app.orchestrator.cancellation (shared
 # with the worker process through Redis); re-exported here for old imports.
@@ -109,7 +126,7 @@ class JobManager:
         if doc is None:
             raise JobNotFoundError(f"job '{job_id}' not found")
         status = JobStatus(doc["status"])
-        if status in (JobStatus.completed, JobStatus.failed, JobStatus.cancelled):
+        if status in TERMINAL_JOB_STATUSES:
             return await self.get_job(job_id)
         if status in (JobStatus.pending, JobStatus.queued):
             await self.jobs.mark_status(
@@ -138,12 +155,24 @@ class JobManager:
             # which cannot start subprocesses, so Playwright fails to launch Chrome
             # (NotImplementedError, empty message). Run the job on its own
             # Proactor loop in a worker thread; this also keeps the API responsive.
-            threading.Thread(target=JobManager._run_in_proactor_thread, args=(job_id,),
-                             name=f"job-{job_id}", daemon=True).start()
+            # The thread comes from a bounded pool (not one unbounded daemon
+            # thread per job) -- a burst of job creations queues past the pool's
+            # size instead of spawning more OS threads -- and the resulting task
+            # is tracked in the same _INLINE_TASKS set the non-Windows asyncio.Task
+            # path uses below, so main.py's graceful shutdown drain covers both.
+            task = asyncio.create_task(JobManager._run_inline_via_executor(job_id), name=job_id)
+            _INLINE_TASKS.add(task)
+            task.add_done_callback(_INLINE_TASKS.discard)
             return
         task = asyncio.create_task(JobManager._run_inline(job_id), name=job_id)
         _INLINE_TASKS.add(task)
         task.add_done_callback(_INLINE_TASKS.discard)
+
+    @staticmethod
+    async def _run_inline_via_executor(job_id: str) -> None:
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(
+            _get_inline_windows_executor(), JobManager._run_in_proactor_thread, job_id)
 
     @staticmethod
     def _run_in_proactor_thread(job_id: str) -> None:

@@ -4,6 +4,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.core.logging import get_logger
 from app.platforms.categories import is_social_platform
 from app.schemas.history import LifecycleBlock
 from app.schemas.offer import (
@@ -38,6 +39,7 @@ from app.schemas.review import (
 )
 
 SCHEMA_VERSION = "1.0"
+_log = get_logger("record")
 
 # Standard social-mention output shape (the reference record agreed for social
 # platforms). A record is projected onto it key-for-key: every key below is
@@ -67,6 +69,10 @@ STANDARD_SOCIAL_RECORD: dict[str, Any] = {
             "duration_seconds": None, "error": None,
         }],
         "hashtags": None, "mentions": None, "keywords": None,
+        # Set the same way Instagram's mapper already sets ContentBlock.sentiment
+        # (both models allow extra fields); kept here so it's never silently
+        # dropped if Twitter's mapper starts setting it too.
+        "sentiment": None,
     },
     "entities": {
         "brands": [{"brand_id": None, "brand_name": None, "brand_role": None}],
@@ -75,6 +81,15 @@ STANDARD_SOCIAL_RECORD: dict[str, Any] = {
             "product_url": None, "canonical_product_id": None, "variant_key": None,
         }],
         "retailer": {"retailer_id": None, "retailer_name": None},
+        # EntitiesBlock.user (SocialUserEntity) is the cross-platform field
+        # collection_splitter._social_user_doc reads to populate social_users;
+        # missing here, it was silently dropped for Twitter specifically (every
+        # other social platform skips this fixed-template path entirely).
+        "user": {
+            "user_id": None, "username": None, "display_name": None, "user_type": None,
+            "profile_url": None, "avatar_url": None, "follower_count": None,
+            "verified": None, "bio": None, "location": None, "source_author_id_hash": None,
+        },
     },
     "taxonomy": {
         "industry": None, "category": None, "subcategory": None, "product_type": None,
@@ -164,10 +179,15 @@ STANDARD_SOCIAL_RECORD: dict[str, Any] = {
         "variant_mapping": {"status": None, "method": None, "confidence": None},
         "like_count": None, "comment_count": None, "repost_count": None,
         "view_count": None,
+        # Per-comment sentiment/language (YouTube's embedded comment docs
+        # already read these two keys off each review/reply dict -- present
+        # here so a Twitter comment carrying them is never silently dropped).
+        "sentiment": None, "language": None,
         "replies": [{
             "reply_id": None, "reply_author_name": None, "reply_author_username": None,
             "reply_text": None, "posted_date": None, "like_count": None,
             "comment_count": None, "repost_count": None, "view_count": None,
+            "sentiment": None, "language": None,
         }],
     }],
 }
@@ -179,13 +199,21 @@ _LIST_LEAVES = {
 }
 
 
-def _project(template: Any, value: Any, key: str | None = None) -> Any:
+def _project(
+    template: Any, value: Any, key: str | None = None, path: str = "", dropped: list[str] | None = None,
+) -> Any:
     if isinstance(template, dict):
         source = value if isinstance(value, dict) else {}
-        return {k: _project(t, source.get(k), k) for k, t in template.items()}
+        if dropped is not None and isinstance(value, dict):
+            for extra_key in value.keys() - template.keys():
+                dropped.append(f"{path}.{extra_key}" if path else extra_key)
+        return {
+            k: _project(t, source.get(k), k, f"{path}.{k}" if path else k, dropped)
+            for k, t in template.items()
+        }
     if isinstance(template, list):
         items = value if isinstance(value, list) else []
-        return [_project(template[0], item) for item in items]
+        return [_project(template[0], item, None, f"{path}[]", dropped) for item in items]
     if value is None and key in _LIST_LEAVES:
         return []
     if value is None and key == "specifications":
@@ -194,26 +222,21 @@ def _project(template: Any, value: Any, key: str | None = None) -> Any:
 
 
 def project_standard_social_record(data: dict[str, Any]) -> dict[str, Any]:
-    """Return ``data`` reshaped to exactly ``STANDARD_SOCIAL_RECORD``."""
-    return _project(STANDARD_SOCIAL_RECORD, data)
-
-
-# Social-media platforms. Records from every other (e-commerce) platform leave
-# out the social-only fields below - they are always empty there (no likes,
-# shares, reposts, views, followers, hashtags or @mentions on a product page).
-SOCIAL_PLATFORMS = frozenset({"instagram", "facebook", "youtube", "x", "twitter", "tiktok",
-                              "linkedin", "reddit"})
-SOCIAL_ONLY_FIELDS: tuple[tuple[str, str], ...] = (
-    ("metrics", "engagement"),
-    ("metrics", "author_followers"),
-    ("metrics", "reach"),
-    ("content", "hashtags"),
-    ("content", "mentions"),
-)
-
-
-def is_social_platform(platform: str | None) -> bool:
-    return (platform or "").lower() in SOCIAL_PLATFORMS
+    """Return ``data`` reshaped to exactly ``STANDARD_SOCIAL_RECORD``. Any key
+    present in ``data`` but absent from the template is dropped by design
+    (the template is a fixed, agreed output shape) -- but silently, with no
+    trace, which is exactly how sentiment/language data would disappear if a
+    mapper started setting a field the template doesn't yet list. Logged here
+    instead, so that's caught immediately rather than discovered later as
+    "missing data" with no indication of where it went."""
+    dropped: list[str] = []
+    result = _project(STANDARD_SOCIAL_RECORD, data, dropped=dropped)
+    if dropped:
+        _log.warning(
+            "event=standard_record_fields_dropped record_id=%s platform=%s fields=%s",
+            data.get("_id"), (data.get("source") or {}).get("platform"), sorted(set(dropped)),
+        )
+    return result
 
 
 # Social-media platforms. Records from every other (e-commerce) platform leave
@@ -323,10 +346,6 @@ class SocialMentionRecord(BaseModel):
         if (d.get("source") or {}).get("platform") == "twitter":
             # Twitter exports the agreed standard social shape key-for-key.
             return project_standard_social_record(d)
-        if (d.get("source") or {}).get("platform") == "twitter":
-            # Twitter output follows the agreed standard record exactly:
-            # every key present, in order, null when X doesn't have the data.
-            return project_standard_social_record(d)
         if not is_social_platform(self.source.platform):
             for block, field in SOCIAL_ONLY_FIELDS:
                 if isinstance(d.get(block), dict):
@@ -345,27 +364,15 @@ class SocialMentionRecord(BaseModel):
             if entities.get("products"):
                 entities["products"] = [{k: v for k, v in p.items() if v is not None} for p in entities["products"]]
 
-            # Drop e-commerce-only blocks from social-media payloads.
-            for ecommerce_key in ("product_attributes", "commercial", "campaign", "review_summary"):
-                # Instagram keeps its comment coverage summary (collected vs.
-                # Instagram's count, comments Instagram did not serve).
-                if ecommerce_key == "review_summary" and platform == "instagram" and d.get(ecommerce_key):
-                    continue
-                d.pop(ecommerce_key, None)
-            if not d.get("reviews"):
-                d.pop("reviews", None)
-
-            # Strip null fields inside nested blocks to keep social JSON compact.
-            for blk in ("source", "content", "taxonomy", "author", "deduplication", "provenance"):
-                if isinstance(d.get(blk), dict):
-                    d[blk] = {k: v for k, v in d[blk].items() if v is not None}
-            if isinstance(d.get("metrics"), dict):
-                metrics = {k: v for k, v in d["metrics"].items() if v is not None}
-                if isinstance(metrics.get("engagement"), dict):
-                    metrics["engagement"] = {
-                        k: v for k, v in metrics["engagement"].items() if v is not None
-                    }
-                d["metrics"] = metrics
+            # "campaign" is unused by every current social mapper (always an
+            # empty CampaignBlock) -- dropped to keep social JSON compact.
+            # product_attributes/commercial/review_summary/reviews are kept
+            # (previously always popped except for Instagram's review_summary):
+            # Instagram/YouTube mappers populate these inside an otherwise
+            # "social" record, and callers expect them -- like every field in
+            # source/content/taxonomy/author/metrics/deduplication/provenance --
+            # to always be present rather than silently disappear.
+            d.pop("campaign", None)
         else:
             if entities.get("user") is None:
                 entities.pop("user", None)
@@ -379,8 +386,6 @@ __all__ = [
     "SOCIAL_PLATFORMS",
     "SOCIAL_ONLY_FIELDS",
     "is_social_platform",
-    "STANDARD_SOCIAL_RECORD",
-    "project_standard_social_record",
     "MoneyAmount",
     "PriceBlock",
     "PriceRangeBlock",

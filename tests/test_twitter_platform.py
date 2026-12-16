@@ -188,6 +188,9 @@ async def test_twitter_collects_replies_even_when_reported_count_is_zero():
         async def wait_for(self, **_kwargs):
             return None
 
+        async def count(self):
+            return 1
+
         async def all(self):
             self.calls += 1
             return [object()] if self.calls == 1 else []
@@ -264,6 +267,9 @@ async def test_twitter_collects_graphql_replies_missing_from_visible_articles(mo
 
         async def wait_for(self, **_kwargs):
             return None
+
+        async def count(self):
+            return 1
 
         async def all(self):
             self.calls += 1
@@ -850,7 +856,7 @@ def test_twitter_json_export_uses_exact_record_shape_and_replies(tmp_path):
         "run-1",
         records,
         label="iQOO Z10x",
-        output_options={"formats": ["json", "csv"]},
+        output_options={"formats": ["json", "csv", "excel"]},
     )
 
     assert set(paths) == {"json", "excel", "csv"}
@@ -960,9 +966,16 @@ async def test_twitter_article_locator_falls_back_when_test_id_is_missing():
             if not self.visible:
                 raise PlaywrightTimeoutError("not visible")
 
+        async def count(self):
+            return 1 if self.visible else 0
+
     class FakePage:
         def locator(self, selector: str):
-            return FakeLocator(selector, visible=selector == "article")
+            # Real Playwright evaluates a comma-joined selector as logical OR
+            # against the DOM, so the combined wait_for succeeds whenever any
+            # one of the joined selectors would match -- here, "article".
+            visible = "article" in selector.split(", ")
+            return FakeLocator(selector, visible=visible)
 
     locator = await _first_visible_locator(
         FakePage(), ("article[data-testid='tweet']", "article"), timeout_ms=1
@@ -1306,6 +1319,9 @@ async def test_twitter_reply_collection_keeps_all_accessible_replies_with_engage
     class FakeArticles:
         first = FakeLocator()
 
+        async def count(self):
+            return 1
+
         async def all(self):
             return [*range(205), *range(20)]
 
@@ -1389,40 +1405,24 @@ async def test_twitter_reply_collection_keeps_all_accessible_replies_with_engage
 
 @pytest.mark.asyncio
 async def test_twitter_video_transcripts_are_attached_and_counted(monkeypatch):
-    class FakePage:
-        def set_default_navigation_timeout(self, _timeout):
-            pass
+    """Video transcription is shared with Instagram (app.platforms.transcription,
+    called from TwitterAdapter.scrape after engine.run()), not done inside
+    TwitterEngine itself."""
+    from app.core.config import settings
+    from app.platforms import transcription
 
-        async def close(self):
-            pass
-
-    class FakeContext:
-        async def new_page(self):
-            return FakePage()
-
-    async def fake_transcribe(_url, *, language=None):
+    async def fake_transcribe(_client, _url, language=None, *, platform):
         return {
-            "transcript": "Hello from the video",
-            "language": language or "en",
             "status": "completed",
-            "model": "tiny",
+            "text": "Hello from the video",
+            "language_code": language or "en",
+            "language_probability": 0.99,
+            "duration_seconds": 5.0,
         }
 
-    monkeypatch.setattr(
-        "app.platforms.twitter.engine.transcribe_video", fake_transcribe
-    )
-    engine = TwitterEngine(
-        SimpleNamespace(
-            nav_timeout_ms=1_000,
-            include_comments=False,
-            transcribe_videos=True,
-            transcription_language=None,
-            detect_influencer=False,
-            calculate_engagement_rate=False,
-            search_brand=None,
-            influencer_min_followers=1_000,
-        )
-    )
+    monkeypatch.setattr(transcription, "transcribe_video", fake_transcribe)
+    monkeypatch.setattr(settings, "elevenlabs_api_key", "test-key")
+
     post = {
         "post_id": "123",
         "text": "Video post",
@@ -1430,16 +1430,12 @@ async def test_twitter_video_transcripts_are_attached_and_counted(monkeypatch):
         "engagement": {},
     }
 
-    await engine._enrich_posts(FakeContext(), [post])
+    stats = await transcription.transcribe_posts([post], language=None, platform="twitter")
 
-    assert post["video_transcripts"][0]["transcript"] == "Hello from the video"
-    assert post["video_transcripts"][0]["media_url"] == post["videos"][0]
-    assert engine.video_transcription_stats == {
-        "attempted": 1,
-        "completed": 1,
-        "failed": 0,
-        "no_speech_detected": 0,
-    }
+    assert post["transcripts"][0]["text"] == "Hello from the video"
+    assert post["transcripts"][0]["video_index"] == 0
+    assert stats["videos"] == 1 and stats["completed"] == 1
+    assert stats["failed"] == 0 and stats["skipped"] == 0
 
 
 def test_twitter_graphql_reads_current_user_shape_and_repost_counts():
@@ -1546,16 +1542,21 @@ def test_twitter_excel_export_has_standard_columns_and_reviews_sheet(tmp_path):
             "post_id": "123", "conversation_id": "123", "is_original": True,
             "text": "smartphone post", "author_handle": "user",
             "engagement": {"likes": 5, "comments": 2, "reposts": 1, "views": 90},
+            # review_ids are numerically larger than post_id "123": X ids grow
+            # with time, so _reviews() treats a numerically-smaller "reply"
+            # as predating (and therefore not really replying to) the post
+            # and drops it as an ad artifact -- see mapper._reviews's docstring.
             "comments": [
-                {"review_id": "1", "review_text": "first", "author_handle": "a", "parent_id": "123"},
-                {"review_id": "2", "review_text": "second", "author_handle": "b", "parent_id": "1"},
+                {"review_id": "1001", "review_text": "first", "author_handle": "a", "parent_id": "123"},
+                {"review_id": "1002", "review_text": "second", "author_handle": "b", "parent_id": "123"},
             ],
         }],
         _request(),
         "run-xl",
     )
     paths = LocalStorage(str(tmp_path)).export_records(
-        "twitter", "run-xl", records, label="smartphone", output_options={"formats": ["json"]}
+        "twitter", "run-xl", records, label="smartphone",
+        output_options={"formats": ["json", "excel"]},
     )
 
     assert set(paths) == {"json", "excel"}

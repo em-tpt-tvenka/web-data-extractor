@@ -16,6 +16,39 @@ from app.schemas.scraping import ScrapeJobRequest
 
 _log = get_logger("alibaba.adapter")
 
+# Active ISO-4217 currency codes (alphabetic), so a mistyped-but-3-letter
+# value (e.g. "USR") isn't accepted as valid and silently disables price
+# filtering downstream (an unmatched currency degrades gracefully to "cannot
+# compare, keep product" rather than erroring loudly).
+_ISO_4217_CURRENCIES = frozenset("""
+    AED AFN ALL AMD ANG AOA ARS AUD AWG AZN
+    BAM BBD BDT BGN BHD BIF BMD BND BOB BOV BRL BSD BTN BWP BYN BZD
+    CAD CDF CHE CHF CHW CLF CLP CNY COP COU CRC CUC CUP CVE CZK
+    DJF DKK DOP DZD
+    EGP ERN ETB EUR
+    FJD FKP
+    GBP GEL GHS GIP GMD GNF GTQ GYD
+    HKD HNL HTG HUF
+    IDR ILS INR IQD IRR ISK
+    JMD JOD JPY
+    KES KGS KHR KMF KPW KRW KWD KYD KZT
+    LAK LBP LKR LRD LSL LYD
+    MAD MDL MGA MKD MMK MNT MOP MRU MUR MVR MWK MXN MXV MYR MZN
+    NAD NGN NIO NOK NPR NZD
+    OMR
+    PAB PEN PGK PHP PKR PLN PYG
+    QAR
+    RON RSD RUB RWF
+    SAR SBD SCR SDG SEK SGD SHP SLE SLL SOS SRD SSP STN SVC SYP SZL
+    THB TJS TMT TND TOP TRY TTD TWD TZS
+    UAH UGX USD USN UYI UYU UYW UZS
+    VED VES VND VUV
+    WST
+    XAF XAG XAU XBA XBB XBC XBD XCD XDR XOF XPD XPF XPT XSU XTS XUA XXX
+    YER
+    ZAR ZMW ZWG ZWL
+""".split())
+
 
 class AlibabaAdapter(PlatformAdapter):
     name = "alibaba"
@@ -37,7 +70,7 @@ class AlibabaAdapter(PlatformAdapter):
                 f"unsupported Alibaba marketplace {request.search.marketplace!r}; use 'alibaba.com'"
             )
         currency = request.filters.currency
-        if currency and not re.fullmatch(r"[A-Za-z]{3}", currency.strip()):
+        if currency and currency.strip().upper() not in _ISO_4217_CURRENCIES:
             raise ValueError(f"filters.currency {currency!r} must be an ISO-4217 code such as 'USD'")
 
     async def scrape(
@@ -45,7 +78,7 @@ class AlibabaAdapter(PlatformAdapter):
     ) -> ScrapeResult:
         # Per-run tally -- the adapter is a shared singleton, so run state can't live on self.
         reject_counts: dict[str, int] = {}
-        engine = AlibabaEngine(self._engine_config(request, options, reject_counts))
+        engine = AlibabaEngine(self._engine_config(request, options, reject_counts, run_id))
         engine.hooks = hooks
         models = await engine.run()
         kept = [m for m in models if self._passes_filters(m, request, options)]
@@ -165,7 +198,7 @@ class AlibabaAdapter(PlatformAdapter):
 
     def _engine_config(
         self, request: ScrapeJobRequest, options: AlibabaOptions,
-        reject_counts: dict[str, int] | None = None,
+        reject_counts: dict[str, int] | None = None, run_id: str = "",
     ) -> EngineConfig:
         search = request.search
         terms = [search.product]
@@ -177,6 +210,7 @@ class AlibabaAdapter(PlatformAdapter):
         filters = request.filters
         opts = request.scraping_options
         return EngineConfig(
+            job_id=run_id,
             search_text=search_text,
             sort_by=opts.sort_by.value,
             filter_verified=options.verified_supplier_only,

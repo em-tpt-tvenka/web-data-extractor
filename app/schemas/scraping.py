@@ -354,9 +354,40 @@ class JobStatus(str, Enum):
     pending = "pending"
     queued = "queued"
     running = "running"
+    # A CAPTCHA/challenge is paused waiting on a human operator (see
+    # app/captcha/). Additive and non-terminal: every exhaustive match over
+    # JobStatus elsewhere in the codebase (e.g. JobManager.cancel_job's
+    # terminal-status check) must not treat this as finished.
+    waiting_for_verification = "waiting_for_verification"
     completed = "completed"
+    # Scrape finished (adapter.scrape() returned without raising) but an
+    # unresolved CAPTCHA/access-restriction event occurred during the run, or
+    # the run produced non-fatal warnings. Terminal, but distinct from a clean
+    # `completed` so operators/dashboards can tell "finished degraded" apart
+    # from "finished clean". See app/orchestrator/engine.py's _run_job_once.
+    completed_with_warnings = "completed_with_warnings"
+    # Scrape stopped because access was confirmed restricted (CAPTCHA never
+    # cleared, or an explicit HTTP 403/blocked response) and zero products
+    # were collected. Terminal -- never silently reported as `completed`.
+    access_restricted = "access_restricted"
+    # Scrape stopped due to a genuine network-level failure (DNS/TLS/connect
+    # refused/etc.), not an access restriction. Terminal.
+    network_error = "network_error"
     failed = "failed"
     cancelled = "cancelled"
+
+# Terminal statuses that represent "the job won't run again" for the purposes
+# of cancellation checks and the extra mark_status retry budget. Additive --
+# every exhaustive match over JobStatus elsewhere must use this set (or be
+# audited) rather than hand-rolling its own tuple.
+TERMINAL_JOB_STATUSES = frozenset({
+    JobStatus.completed,
+    JobStatus.completed_with_warnings,
+    JobStatus.access_restricted,
+    JobStatus.network_error,
+    JobStatus.failed,
+    JobStatus.cancelled,
+})
 
 class JobCreatedResponse(BaseModel):
     job_id: str

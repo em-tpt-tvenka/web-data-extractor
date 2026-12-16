@@ -4,7 +4,9 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from app.api.v1 import jobs, platforms, scraping, social
+from app.api.v1 import captcha, jobs, platforms, scraping, social
+from app.captcha.anomaly_repository import anomaly_repository, baseline_repository
+from app.captcha.state_repository import state_repository as captcha_state_repository
 from app.core.config import settings
 from app.core.exceptions import AppError
 from app.core.logging import configure_logging, get_logger
@@ -22,6 +24,9 @@ async def lifespan(app: FastAPI):
         await ensure_indexes()
         if settings.use_mongodb:
             await ensure_reporting_indexes()
+            await captcha_state_repository.ensure_indexes()
+            await anomaly_repository.ensure_indexes()
+            await baseline_repository.ensure_indexes()
         else:
             _log.info("event=mongodb_disabled msg=scraped data is saved to local JSON/Excel only")
     except Exception as exc:
@@ -60,5 +65,5 @@ async def _app_error_handler(request: Request, exc: AppError) -> JSONResponse:
 async def health() -> dict[str, str]:
     return {"status": "ok"}
 
-for module in (scraping, social, jobs, platforms, reporting_routes):
+for module in (scraping, social, jobs, platforms, captcha, reporting_routes):
     app.include_router(module.router, prefix=settings.api_v1_prefix)

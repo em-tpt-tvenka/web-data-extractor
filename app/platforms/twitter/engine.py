@@ -24,8 +24,8 @@ from playwright.async_api import (
 from app.core.config import settings
 from app.core.exceptions import ScrapingError
 from app.core.logging import get_logger
-from app.platforms.browser import proxy_settings, random_user_agent
-from app.platforms.browser_launch import with_chrome_fallback
+from app.platforms import net_routing
+from app.platforms.browser import random_user_agent
 from app.platforms.twitter.auth import ensure_authenticated, has_auth_cookies
 from app.platforms.twitter.analysis import (
     account_post_counts,
@@ -75,8 +75,6 @@ class _BoundedDict(OrderedDict):
         while len(self) > self.max_items:
             self.popitem(last=False)
             self.evicted += 1
-# Reply pages opened per post to collect replies to replies (each ~5-10 s).
-_MAX_SUB_THREAD_VISITS = 20
 
 _TWITTER_HOSTS = {"x.com", "www.x.com", "twitter.com", "www.twitter.com", "t.co", "mobile.twitter.com"}
 
@@ -546,7 +544,13 @@ class TwitterEngineConfig:
     profile_dir: str
     nav_timeout_ms: int
     captcha_wait_seconds: int
+    max_retries: int = 3
+    min_delay_seconds: float = 1.5
+    max_delay_seconds: float = 3.5
     include_product_specs: bool = True
+    # The orchestrator's job_id, so a CAPTCHA/login-challenge pause is
+    # attributable to a job in app/captcha/'s operator-facing challenge list.
+    job_id: str = ""
     min_price: float | None = None
     max_price: float | None = None
     currency: str | None = None
@@ -608,6 +612,17 @@ class TwitterEngine:
         # Set once a 401/403 was checked and the session was still valid.
         self._session_verified = False
 
+    def _max_retries(self) -> int:
+        return max(1, getattr(self.cfg, "max_retries", 3))
+
+    def _pacing_delay(self) -> float:
+        # getattr with a fallback, not direct attribute access: some tests
+        # build self.cfg as a bare SimpleNamespace with only the fields that
+        # one test needs set.
+        lo = getattr(self.cfg, "min_delay_seconds", 1.5)
+        hi = getattr(self.cfg, "max_delay_seconds", 3.5)
+        return random.uniform(lo, hi)
+
     def _cancel_check(self):
         run_id = getattr(self.cfg, "run_id", None)
         if not run_id:
@@ -636,7 +651,8 @@ class TwitterEngine:
 
     async def _goto_with_retry(self, page: Page, url: str, tweet_id: str | None = None) -> Response | None:
         last_error: PlaywrightError | None = None
-        for attempt in range(3):
+        attempts = self._max_retries()
+        for attempt in range(attempts):
             try:
                 response = await page.goto(url, wait_until="domcontentloaded")
                 if response and response.status == 429:
@@ -646,14 +662,14 @@ class TwitterEngine:
                         attempt + 1,
                         url,
                     )
-                    if attempt < 2:
+                    if attempt < attempts - 1:
                         await asyncio.sleep(random.uniform(2, 5))
                         continue
                     raise ScrapingError(
-                        f"X rate-limited tweet {tweet_id or 'search'} after 3 attempts."
+                        f"X rate-limited tweet {tweet_id or 'search'} after {attempts} attempts."
                     )
                 if response and response.status >= 500:
-                    if attempt < 2:
+                    if attempt < attempts - 1:
                         _log.warning(
                             "event=twitter_http_retry tweet_id=%s attempt=%d status=%d",
                             tweet_id or "search",
@@ -663,7 +679,7 @@ class TwitterEngine:
                         await asyncio.sleep(random.uniform(2, 5))
                         continue
                     raise ScrapingError(
-                        f"X returned HTTP {response.status} for tweet {tweet_id or 'search'} after 3 attempts."
+                        f"X returned HTTP {response.status} for tweet {tweet_id or 'search'} after {attempts} attempts."
                     )
                 if response and response.status in {401, 403}:
                     await self._raise_if_session_lost(page, response.status)
@@ -687,7 +703,7 @@ class TwitterEngine:
                     attempt + 1,
                     exc,
                 )
-                if attempt < 2:
+                if attempt < attempts - 1:
                     await asyncio.sleep(random.uniform(2, 5))
         if last_error is not None:
             raise last_error
@@ -1081,33 +1097,22 @@ class TwitterEngine:
 
     async def run(self) -> list[dict]:
         async with async_playwright() as pw:
-            proxy = proxy_settings("twitter")
             args = ["--disable-blink-features=AutomationControlled"]
+            Path(self.cfg.profile_dir).mkdir(parents=True, exist_ok=True)
 
-            async def launch():
-                Path(self.cfg.profile_dir).mkdir(parents=True, exist_ok=True)
-                return await pw.chromium.launch_persistent_context(
-                    self.cfg.profile_dir,
-                    channel=self.cfg.browser_channel,
-                    chromium_sandbox=True,
-                    headless=self.cfg.headless,
-                    proxy=proxy,
-                    viewport={"width": 1440, "height": 900},
-                    args=args,
-                )
+            async def _on_context(c):
+                await c.add_init_script(_STEALTH)
 
-            context = await with_chrome_fallback(
-                launch,
-                platform="twitter",
-                pw=pw,
-                profile_dir=self.cfg.profile_dir,
-                headless=self.cfg.headless,
-                user_agent=random_user_agent(),
-                proxy=proxy,
-                viewport={"width": 1440, "height": 900},
-                extra_args=args,
+            # Routed the same way Instagram already is: bounded retry +
+            # backoff per route and (for a platform in us_proxy_platforms)
+            # US-IP validation, instead of one launch attempt + one CDP
+            # fallback with no retry if the launch itself fails.
+            context, _browser, route = await net_routing.open_routed_context(
+                pw, "twitter", headless=self.cfg.headless, channel=self.cfg.browser_channel,
+                profile_dir=self.cfg.profile_dir, user_agent=random_user_agent(),
+                launch_args=args, viewport={"width": 1440, "height": 900}, on_context=_on_context,
             )
-            await context.add_init_script(_STEALTH)
+            _log.info("event=browser_launched platform=twitter route=%s", route.value)
             started = time.monotonic()
             try:
                 page = context.pages[0] if context.pages else await context.new_page()
@@ -1125,6 +1130,7 @@ class TwitterEngine:
                     headless=self.cfg.headless,
                     captcha_wait_seconds=self.cfg.captcha_wait_seconds,
                     should_stop=self._cancel_check(),
+                    job_id=self.cfg.job_id,
                 )
                 if not authenticated:
                     raise ScrapingError(
@@ -1294,6 +1300,8 @@ class TwitterEngine:
                 self.graphql_stats["tweets_evicted"] = getattr(self._gql_tweets, "evicted", 0)
                 self.graphql_stats["users_evicted"] = getattr(self._gql_users, "evicted", 0)
                 await context.close()
+                if _browser is not None:
+                    await _browser.close()
 
     async def _enrich_posts(self, context: BrowserContext, posts: list[dict]) -> None:
         page = await context.new_page()
@@ -1527,7 +1535,7 @@ class TwitterEngine:
             }
         user_name = None
         try:
-            await asyncio.sleep(random.uniform(1, 2))
+            await asyncio.sleep(self._pacing_delay())
             await self._goto_with_retry(page, profile_url)
             # The profile page's UserByScreenName payload carries everything;
             # return as soon as it arrives instead of waiting on the DOM (X's
@@ -1641,7 +1649,7 @@ class TwitterEngine:
     async def _extract_comments(self, page: Page, post: dict) -> list[dict]:
         post_id = str(post["post_id"])
         try:
-            await asyncio.sleep(random.uniform(1, 2))
+            await asyncio.sleep(self._pacing_delay())
             await self._goto_with_retry(page, post["url"], post_id)
             await page.wait_for_timeout(300)
             await self._flush_graphql_responses()
@@ -1987,7 +1995,7 @@ class TwitterEngine:
         """Replies shown on one reply's own page (below that reply)."""
         url = f"{self.cfg.base_url.rstrip('/')}/i/status/{reply_id}"
         try:
-            await asyncio.sleep(random.uniform(0.5, 1.0))
+            await asyncio.sleep(self._pacing_delay())
             await self._goto_with_retry(page, url, reply_id)
             await page.wait_for_timeout(300)
             await self._flush_graphql_responses()

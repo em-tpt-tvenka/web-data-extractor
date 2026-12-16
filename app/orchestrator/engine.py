@@ -1,8 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from datetime import datetime, timezone
 
+from app.captcha.anomaly_monitor import anomaly_monitor
+from app.captcha.failure_category import classify_anomaly, classify_challenge, classify_exception
+from app.captcha.models import ChallengeState, CaptchaUnresolvedError, UNRESOLVED_TERMINAL_STATES
+from app.captcha.state_repository import state_repository as captcha_state_repository
 from app.core.config import settings
 from app.core.exceptions import JobCancelledError, ScrapingError
 from app.core.logging import get_logger
@@ -11,11 +16,12 @@ from app.orchestrator import platform_locks, result_aggregator
 from app.orchestrator.cancellation import clear_cancel_request, is_cancel_requested
 from app.platforms.base import ScrapeResult
 from app.platforms.categories import RECORD_TYPE_LISTING
+from app.platforms.net_routing import NetworkRouteError
 from app.platforms.registry import get_adapter
 from app.processing import normalizer, quality_checker
 from app.reporting.services.review_sentiment_sync import sync_records as _sync_review_sentiments
 from app.schemas.record import SocialMentionRecord
-from app.schemas.scraping import JobStatus, Platform, ScrapeJobRequest
+from app.schemas.scraping import JobStatus, Platform, ScrapeJobRequest, TERMINAL_JOB_STATUSES
 from app.storage.database import get_db
 from app.storage.incremental import IncrementalStore
 from app.storage.local_storage import LocalStorage
@@ -45,8 +51,44 @@ _NON_RETRYABLE_MARKERS = (
 
 
 def _is_non_retryable(exc: Exception) -> bool:
+    # Any unresolved CAPTCHA/access-restriction (headless with no one to hand
+    # off to, a human wait that timed out, or an operator/user giving up) --
+    # isinstance check is robust regardless of the specific reason string,
+    # unlike substring-matching the message (app.captcha.job_coordinator
+    # raises this with many different reason texts).
+    if isinstance(exc, CaptchaUnresolvedError):
+        return True
     text = str(exc).lower()
     return any(marker in text for marker in _NON_RETRYABLE_MARKERS)
+
+
+async def _failure_category_for(job_id: str, exc: Exception, final_status: JobStatus) -> str | None:
+    """Best-effort, operator-facing sub-classification of a terminal failure
+    (see app.captcha.failure_category's 9-value taxonomy) for execution_meta
+    -- purely a label, never used to decide retry behavior (that stays
+    _is_non_retryable/_status_for_exception, unchanged)."""
+    if final_status is JobStatus.access_restricted:
+        try:
+            challenges = await captcha_state_repository.for_job(job_id)
+        except Exception:
+            challenges = []
+        unresolved = [c for c in challenges if ChallengeState(c.state) in UNRESOLVED_TERMINAL_STATES]
+        return classify_challenge(unresolved[-1]).value if unresolved else None
+    if final_status is JobStatus.network_error:
+        return classify_exception(exc).value
+    return None
+
+
+def _status_for_exception(exc: Exception) -> JobStatus:
+    """Classify a terminal (non-retryable or retries-exhausted) job failure
+    into a distinct outcome instead of a blanket `failed` -- so an access
+    restriction and a genuine network failure are never conflated with each
+    other or with an ordinary bug."""
+    if isinstance(exc, CaptchaUnresolvedError):
+        return JobStatus.access_restricted
+    if isinstance(exc, NetworkRouteError) or "net::err_" in str(exc).lower():
+        return JobStatus.network_error
+    return JobStatus.failed
 
 
 class _JobCancelled(Exception):
@@ -70,11 +112,12 @@ class Orchestrator:
         itself and silently orphan the job at whatever status it last
         reached -- exactly the bug this guards against.
 
-        A terminal write (completed/failed) is nobody else's responsibility
-        to retry -- once run_job's own loop gives up, this is the last chance
-        to record the outcome -- so it gets its own short retry-with-backoff
+        A terminal write (completed/failed/completed_with_warnings/
+        access_restricted/network_error) is nobody else's responsibility to
+        retry -- once run_job's own loop gives up, this is the last chance to
+        record the outcome -- so it gets its own short retry-with-backoff
         before being logged and dropped."""
-        attempts = 5 if status in (JobStatus.completed, JobStatus.failed) else 1
+        attempts = 5 if status in TERMINAL_JOB_STATUSES else 1
         wait = 5.0
         for attempt in range(1, attempts + 1):
             try:
@@ -89,6 +132,20 @@ class Orchestrator:
                             job_id, status.value, attempt, attempts, wait)
                 await asyncio.sleep(wait)
                 wait = min(wait * 2, 60.0)
+
+    @staticmethod
+    async def _safe_anomaly_eval(fn, **kwargs):
+        """Anomaly monitoring is observability, never a precondition for the
+        job itself -- a Mongo hiccup or bug in AnomalyMonitor must not fail
+        or mask the real scrape outcome. Returns the monitor's own verdict
+        (e.g. an AnomalyEvent or None) so a caller can fold it into the job's
+        own reporting; every existing caller already discards the return
+        value, so returning it now is purely additive."""
+        try:
+            return await fn(**kwargs)
+        except Exception:
+            _log.exception("event=anomaly_eval_failed fn=%s", getattr(fn, "__name__", fn))
+            return None
 
     async def run_job(self, job_id: str) -> None:
         try:
@@ -132,13 +189,16 @@ class Orchestrator:
                 retry_history.append({"attempt": attempt, "error": str(exc)[:300]})
                 non_retryable = _is_non_retryable(exc)
                 if non_retryable or attempt >= max_attempts:
+                    final_status = _status_for_exception(exc)
+                    failure_category = await _failure_category_for(job_id, exc, final_status)
                     await self._safe_mark_status(
-                        job_id, JobStatus.failed, finished_at=_now(),
+                        job_id, final_status, finished_at=_now(),
                         # some exceptions (e.g. NotImplementedError) have an empty message
                         error=str(exc) or f"{exc.__class__.__name__} (no message; see server log)",
                         execution_meta={"auto_retry": {"attempts": attempt, "history": retry_history,
                                                         "gave_up_reason": "non_retryable" if non_retryable
-                                                        else "max_attempts_reached"}},
+                                                        else "max_attempts_reached"},
+                                        "failure_category": failure_category},
                     )
                     return
                 wait = settings.job_auto_retry_backoff_seconds * (2 ** (attempt - 1))
@@ -168,6 +228,7 @@ class Orchestrator:
                      else settings.use_mongodb)
 
         store = await self._incremental_store(adapter, request, job_id, use_mongo)
+        started = time.monotonic()
         try:
             # Serialized per platform: two jobs for the same platform must
             # never run a browser against that platform's one persistent
@@ -175,13 +236,28 @@ class Orchestrator:
             # call -- DB writes/export below don't touch the browser profile
             # and shouldn't wait on it.
             async with platform_locks.platform_lock(request.platform.value):
-                if store is not None:
-                    result = await adapter.scrape(request, options, run_id=job_id, hooks=store)
-                else:
-                    result = await adapter.scrape(request, options, run_id=job_id)
+                try:
+                    if store is not None:
+                        result = await adapter.scrape(request, options, run_id=job_id, hooks=store)
+                    else:
+                        result = await adapter.scrape(request, options, run_id=job_id)
+                except Exception as exc:
+                    await self._safe_anomaly_eval(
+                        anomaly_monitor.evaluate_job_exception,
+                        platform=request.platform.value, job_id=job_id, exc=exc,
+                    )
+                    raise
         finally:
             storage = await store.close() if store is not None else None
         result.raw_products = result_aggregator.dedupe_products(result.raw_products)
+        anomaly_event = await self._safe_anomaly_eval(
+            anomaly_monitor.evaluate_scrape_result,
+            platform=request.platform.value, job_id=job_id, products_found=len(result.raw_products),
+        )
+        await self._safe_anomaly_eval(
+            anomaly_monitor.evaluate_response_time,
+            platform=request.platform.value, job_id=job_id, elapsed_seconds=time.monotonic() - started,
+        )
 
         if store is not None:
             records, todo = store.records_for(result.raw_products)
@@ -205,12 +281,6 @@ class Orchestrator:
             try:
                 written = await self.records.upsert_many(pending_dicts, enabled=True) if pending_dicts else 0
                 collections = await self._save_collections(job_id, pending_dicts) if pending_dicts else {}
-                if pending_dicts:
-                    # Lexicon sentiment/aspects/complaints -- the same, non-LLM
-                    # classifier the reporting pipeline uses -- computed now so
-                    # report_review_sentiments has this job's data immediately,
-                    # instead of only after someone later requests a report.
-                    await _sync_review_sentiments(pending_dicts)
             except Exception as exc:
                 if not (storage_opts and storage_opts.mongodb):
                     raise  # service-wide MongoDB mode: same behaviour as before
@@ -218,6 +288,18 @@ class Orchestrator:
                 _log.error("event=mongodb_write_failed job_id=%s error=%s", job_id, exc)
                 written, collections = 0, {"mongodb_error": str(exc)[:300]}
                 result.warnings.append(f"MongoDB write failed, local files kept: {str(exc)[:200]}")
+            if pending_dicts:
+                # Lexicon sentiment/aspects/complaints -- the same, non-LLM
+                # classifier the reporting pipeline uses -- computed now so
+                # report_review_sentiments has this job's data immediately,
+                # instead of only after someone later requests a report.
+                # Deliberately outside the records/collections try/except
+                # above: sync_records already swallows its own exceptions,
+                # but keeping it out of that block means a sentiment-sync-only
+                # failure (if that safety net is ever changed) can never be
+                # mislabeled as a MongoDB write failure and wrongly trigger
+                # the local-only fallback path for this job.
+                await _sync_review_sentiments(pending_dicts)
         else:  # local-only mode: the export below is the storage
             written, collections = 0, {"mongodb": "disabled"}
         if store is not None:
@@ -248,17 +330,57 @@ class Orchestrator:
         if store is not None and exports.get("reviews"):
             store.discard_partial_file()
 
+        # adapter.scrape() returned without raising -- but some platform
+        # engines (Alibaba, Samsung) treat an unresolved CAPTCHA/access
+        # restriction as a soft "stop early, keep partial results" signal
+        # rather than letting it propagate, so a normal return here does NOT
+        # by itself mean access was never restricted. Check the persisted
+        # challenge state for this job (written by app.captcha regardless of
+        # whether the platform engine swallows the exception) to tell a
+        # clean completion apart from one that quietly hit an unresolved
+        # block.
+        try:
+            challenges = await captcha_state_repository.for_job(job_id)
+        except Exception:
+            _log.exception("event=captcha_state_lookup_failed job_id=%s", job_id)
+            challenges = []
+        unresolved = [c for c in challenges if ChallengeState(c.state) in UNRESOLVED_TERMINAL_STATES]
+        products_found = len(result.raw_products)
+        failure_category: str | None = None
+        if unresolved and products_found == 0:
+            final_status = JobStatus.access_restricted
+            failure_category = classify_challenge(unresolved[-1]).value
+        elif unresolved or result.warnings:
+            final_status = JobStatus.completed_with_warnings
+            if unresolved:
+                failure_category = classify_challenge(unresolved[-1]).value
+            elif anomaly_event is not None:
+                # No confirmed challenge, but the independent anomaly layer
+                # flagged this result as suspiciously empty/degraded relative
+                # to the platform's own recent history -- a *possible* soft
+                # block, never conflated with a confirmed one.
+                category = classify_anomaly(anomaly_event)
+                failure_category = category.value if category else None
+        else:
+            final_status = JobStatus.completed
+        if unresolved:
+            _log.warning("event=job_finished_with_unresolved_challenge job_id=%s status=%s "
+                         "challenge_ids=%s", job_id, final_status.value,
+                         [c.challenge_id for c in unresolved])
+
         await self.jobs.mark_status(
-            job_id, JobStatus.completed, finished_at=_now(),
+            job_id, final_status, finished_at=_now(),
             products_scraped=len(result.raw_products),
             records_written=written, quality=summary, exports=exports,
             execution_meta={**(result.run_meta or {}),
                             "warnings": result.warnings or None,
-                            "storage": {"mongodb": use_mongo, "files": sorted(exports)}},
+                            "storage": {"mongodb": use_mongo, "files": sorted(exports)},
+                            "failure_category": failure_category,
+                            "unresolved_challenge_ids": [c.challenge_id for c in unresolved] or None},
             collections=collections,
         )
-        _log.info("event=job_completed job_id=%s products=%d records=%d",
-                  job_id, len(result.raw_products), written)
+        _log.info("event=job_completed job_id=%s status=%s products=%d records=%d",
+                  job_id, final_status.value, len(result.raw_products), written)
 
     async def _incremental_store(self, adapter, request: ScrapeJobRequest, job_id: str,
                                  use_mongo: bool | None = None):

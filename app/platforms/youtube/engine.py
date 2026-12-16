@@ -14,8 +14,8 @@ from playwright.async_api import Page, async_playwright
 
 from app.core.exceptions import ScrapingError
 from app.core.logging import get_logger
-from app.platforms.browser import proxy_settings, random_user_agent
-from app.platforms.browser_launch import with_chrome_fallback
+from app.platforms import net_routing
+from app.platforms.browser import random_user_agent
 from app.platforms.common import now_iso
 from app.platforms.youtube import parsing
 
@@ -430,8 +430,8 @@ async ({ max, includeReplies, order, maxReplyThreads, maxReplyPages, maxRepliesP
 }
 """
 
-# Opens the watch page's "Show transcript" engagement panel. A JS click works
-# even while the button sits inside the collapsed description.
+# A JS click on "Show transcript" works even while the button sits inside the
+# collapsed description.
 _JS_OPEN_TRANSCRIPT = r"""
 () => {
   const btn = document.querySelector(
@@ -1263,43 +1263,19 @@ class YouTubeEngine:
         launch_args = ["--disable-blink-features=AutomationControlled", "--start-maximized"]
         viewport = {"width": 1440, "height": 900}
 
-        async def _do_launch():
-            if cfg.chrome_profile_dir:
-                return await pw.chromium.launch_persistent_context(
-                    cfg.chrome_profile_dir,
-                    channel=cfg.browser_channel,
-                    headless=cfg.headless,
-                    args=launch_args,
-                    user_agent=random_user_agent(UA),
-                    locale="en-IN",
-                    viewport=viewport,
-                    proxy=proxy_settings(),
-                )
-            browser = await pw.chromium.launch(
-                headless=cfg.headless,
-                channel=cfg.browser_channel,
-                args=launch_args,
-                proxy=proxy_settings(),
-            )
-            return await browser.new_context(
-                user_agent=random_user_agent(UA),
-                locale="en-IN",
-                viewport=viewport,
-            )
+        async def _on_context(c):
+            await c.add_init_script(_STEALTH)
 
-        ctx = await with_chrome_fallback(
-            _do_launch,
-            platform="youtube",
-            pw=pw,
-            profile_dir=cfg.chrome_profile_dir,
-            headless=cfg.headless,
-            user_agent=random_user_agent(UA),
-            locale="en-IN",
-            proxy=proxy_settings(),
-            viewport=viewport,
-            extra_args=launch_args,
+        # Routed the same way Instagram already is: bounded retry + backoff
+        # per route and (for a platform in us_proxy_platforms) US-IP
+        # validation, instead of one launch attempt + one CDP fallback with
+        # no retry if the launch itself fails.
+        ctx, _browser, route = await net_routing.open_routed_context(
+            pw, "youtube", headless=cfg.headless, channel=cfg.browser_channel,
+            profile_dir=cfg.chrome_profile_dir, user_agent=random_user_agent(UA),
+            launch_args=launch_args, locale="en-IN", viewport=viewport, on_context=_on_context,
         )
-        await ctx.add_init_script(_STEALTH)
+        _log.info("event=browser_launched platform=youtube route=%s", route.value)
         return ctx
 
     async def _run_playwright(self) -> list[dict[str, Any]]:

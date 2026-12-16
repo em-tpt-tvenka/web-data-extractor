@@ -111,6 +111,13 @@ class _ProductContext:
         # itself fall back to the platform id.
         seller_id, seller_name = self.seller.get("seller_id"), self.seller.get("name") or self.seller.get("seller_name")
         third_party_name = seller_name if seller_name and seller_name != "Walmart" else None
+        # Neither the product JSON's seller_info() nor the DOM-text
+        # seller_from_text() fallback found a seller: this falls back to
+        # Walmart-direct, but a genuine third-party listing could be silently
+        # misattributed this way with nothing in the record to flag it as a
+        # guess rather than a confirmed signal -- so record that explicitly
+        # (RetailerEntity allows extra fields) instead of defaulting silently.
+        low_confidence = not seller_id and not third_party_name
         retailer_id = seller_id or (("wmt-" + _hash(third_party_name.strip().lower())[:16])
                                     if third_party_name else None) or "RETAILER_WALMART"
         return EntitiesBlock(
@@ -125,6 +132,7 @@ class _ProductContext:
                 marketplace_name="Walmart",
                 seller_id=seller_id,
                 seller_name=seller_name,
+                **({"attribution_confidence": "low"} if low_confidence else {}),
             ),
         )
 
@@ -139,17 +147,17 @@ class _ProductContext:
         )
 
     def _aggregate_availability(self) -> str | None:
-        """The parent record's own status when only one configuration is
-        known; "partially_available" when variant_details shows a genuine
-        mix (same fix as Flipkart: don't just copy one variant's status)."""
-        statuses = {
-            s for vd in (self.model.get("variant_details") or [])
-            if (s := (vd.get("availability") or {}).get("status"))
-        }
-        if len(statuses) > 1:
-            return "partially_available"
-        if statuses:
-            return next(iter(statuses))
+        """The parent record's own status.
+
+        Flipkart has this same method compute "partially_available" from a
+        real per-variant variant_details list (its engine visits each
+        sibling variant's own page to build it). Walmart's engine has no
+        equivalent producer -- nothing here ever writes "variant_details" --
+        so that branch was always unreachable dead code copied over without
+        its producer; removed rather than built blind, since the Walmart
+        detail-parsing field paths this would depend on are themselves
+        unverified against a live payload (see parsing.py's extract_variants/
+        manufacturer_info/etc.)."""
         return self.model.get("availability")
 
     def commercial(self) -> CommercialBlock:
@@ -161,18 +169,14 @@ class _ProductContext:
             disc_pct = round(disc_amt / original * 100, 2)
         is_promo = bool(disc_amt)
 
-        # Price range: use the REAL selling prices of every known variant
-        # (same fix as Flipkart) - only when variant_details is actually
-        # populated; otherwise keep the old no-range fallback unchanged.
-        variant_prices = [
-            v for vd in (self.model.get("variant_details") or [])
-            if (v := ((vd.get("commercial") or {}).get("price") or {}).get("selling_price")) is not None
-        ]
-        if variant_prices:
-            price_range_block = PriceRangeBlock(
-                minimum=min(variant_prices), maximum=max(variant_prices), currency=self.currency)
-        else:
-            price_range_block = PriceRangeBlock(currency=self.currency)
+        # Flipkart's commercial() builds a real price_range from each sibling
+        # variant's own scraped price (its engine visits every variant page
+        # to populate variant_details). Walmart's engine has no equivalent
+        # producer -- "variant_details" is never written anywhere here -- so
+        # this was always unreachable dead code; see _aggregate_availability
+        # above for why it's removed rather than built against an unverified
+        # parsing path.
+        price_range_block = PriceRangeBlock(currency=self.currency)
 
         delivery_block = None
         if self.delivery:

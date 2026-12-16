@@ -17,12 +17,26 @@ _log = get_logger("collections_repository")
 PRODUCTS, REVIEWS, RETAILERS = "products", "reviews", "retailers"
 YOUTUBE_VIDEOS, YOUTUBE_COMMENTS = "youtube_videos", "youtube_comments"
 SOCIAL_USERS = "social_users"
+# Instagram/Twitter's post+comment collections, mirroring the YouTube pair
+# above -- app.processing.collection_splitter emits one "<platform>_posts" /
+# "<platform>_comments" key per social platform it saw, saved generically in
+# save_scraped_data below; these two platforms get named constants + real
+# indexes since they're already live, same as YOUTUBE_VIDEOS/YOUTUBE_COMMENTS.
+INSTAGRAM_POSTS, INSTAGRAM_COMMENTS = "instagram_posts", "instagram_comments"
+TWITTER_POSTS, TWITTER_COMMENTS = "twitter_posts", "twitter_comments"
 
 # A product/retailer scraped repeatedly over a long operational lifetime
 # would otherwise grow this array forever; it's provenance/audit-trail only
 # (reporting reads the `reviews` collection's own `source_record_id`
 # instead), so capping it is safe.
 _SOURCE_RECORD_IDS_CAP = 1000
+
+# A multi-post Twitter job (up to 5000 comments/post) can reach tens of
+# thousands of ops in one save_scraped_data call; one unbounded bulk_write
+# over all of them risks a stalled/oversized write and builds the whole ops
+# list in memory at once. Chunked the same way
+# ReviewSentimentRepository.upsert_many already batches.
+_BULK_CHUNK_SIZE = 500
 
 _INDEXES = {
     PRODUCTS: [
@@ -63,6 +77,28 @@ _INDEXES = {
         ([("user_type", ASCENDING)], {"name": "user_type"}),
         ([("tenant_id", ASCENDING)], {"name": "tenant"}),
     ],
+    INSTAGRAM_POSTS: [
+        ([("platform", ASCENDING), ("post_id", ASCENDING)], {"unique": True, "name": "uq_instagram_post"}),
+        ([("linked_product_id", ASCENDING)], {"name": "linked_product"}),
+        ([("published_at", ASCENDING)], {"name": "published_at"}),
+        ([("tenant_id", ASCENDING)], {"name": "tenant"}),
+    ],
+    INSTAGRAM_COMMENTS: [
+        ([("post_id", ASCENDING), ("comment_id", ASCENDING)], {"unique": True, "name": "uq_instagram_comment"}),
+        ([("post_id", ASCENDING), ("posted_date", ASCENDING)], {"name": "post_comment_date"}),
+        ([("tenant_id", ASCENDING)], {"name": "tenant"}),
+    ],
+    TWITTER_POSTS: [
+        ([("platform", ASCENDING), ("post_id", ASCENDING)], {"unique": True, "name": "uq_twitter_post"}),
+        ([("linked_product_id", ASCENDING)], {"name": "linked_product"}),
+        ([("published_at", ASCENDING)], {"name": "published_at"}),
+        ([("tenant_id", ASCENDING)], {"name": "tenant"}),
+    ],
+    TWITTER_COMMENTS: [
+        ([("post_id", ASCENDING), ("comment_id", ASCENDING)], {"unique": True, "name": "uq_twitter_comment"}),
+        ([("post_id", ASCENDING), ("posted_date", ASCENDING)], {"name": "post_comment_date"}),
+        ([("tenant_id", ASCENDING)], {"name": "tenant"}),
+    ],
 }
 
 
@@ -92,8 +128,6 @@ def _upsert_op(doc: dict, now: str) -> UpdateOne:
     update = {"$set": set_fields, "$setOnInsert": on_insert}
     if record_ids:
         # $push + $slice keeps only the most recent N instead of growing unbounded.
-        # (Not also $addToSet on the same field: MongoDB rejects one update that
-        # touches a path twice - "would create a conflict" - so the whole write failed.)
         update["$push"] = {
             "source_record_ids": {"$each": record_ids, "$slice": -_SOURCE_RECORD_IDS_CAP}
         }
@@ -145,17 +179,33 @@ class CollectionsRepository:
         if not docs:
             return {"upserted": 0, "matched": 0, "modified": 0, "errors": 0}
         now = _now()
-        try:
-            res = await self._db[collection].bulk_write([_upsert_op(d, now) for d in docs], ordered=False)
-            return {"upserted": res.upserted_count or 0, "matched": res.matched_count or 0,
-                    "modified": res.modified_count or 0, "errors": 0}
-        except BulkWriteError as exc:
-            details = exc.details or {}
-            errors = details.get("writeErrors") or []
-            _log.error("event=collection_bulk_partial collection=%s errors=%d first=%s",
-                       collection, len(errors), (errors[0].get("errmsg") if errors else None))
-            return {"upserted": details.get("nUpserted", 0), "matched": details.get("nMatched", 0),
-                    "modified": details.get("nModified", 0), "errors": len(errors)}
+        totals = {"upserted": 0, "matched": 0, "modified": 0, "errors": 0}
+        for i in range(0, len(docs), _BULK_CHUNK_SIZE):
+            chunk = docs[i : i + _BULK_CHUNK_SIZE]
+            try:
+                res = await self._db[collection].bulk_write([_upsert_op(d, now) for d in chunk], ordered=False)
+                totals["upserted"] += res.upserted_count or 0
+                totals["matched"] += res.matched_count or 0
+                totals["modified"] += res.modified_count or 0
+            except BulkWriteError as exc:
+                details = exc.details or {}
+                errors = details.get("writeErrors") or []
+                # writeErrors[i]["index"] is this bulk_write call's own ops-list
+                # position, i.e. an index into `chunk` -- mapped back to the
+                # submitted doc's _id so a partial failure is diagnosable (which
+                # review_ids failed), not just how many failed.
+                failed = []
+                for e in errors[:20]:
+                    idx = e.get("index")
+                    doc = chunk[idx] if isinstance(idx, int) and 0 <= idx < len(chunk) else None
+                    failed.append((idx, doc.get("_id") if doc else None, e.get("errmsg")))
+                _log.error("event=collection_bulk_partial collection=%s errors=%d failed=%s",
+                           collection, len(errors), failed)
+                totals["upserted"] += details.get("nUpserted", 0)
+                totals["matched"] += details.get("nMatched", 0)
+                totals["modified"] += details.get("nModified", 0)
+                totals["errors"] += len(errors)
+        return totals
 
     async def save_product(self, products: dict | list[dict]) -> dict:
         return await self._bulk_upsert(PRODUCTS, products if isinstance(products, list) else [products])
@@ -175,6 +225,12 @@ class CollectionsRepository:
     async def save_social_users(self, users: list[dict]) -> dict:
         return await self._bulk_upsert(SOCIAL_USERS, users)
 
+    # Collections already saved by name above; any other non-empty key
+    # split_records returns (instagram_posts, twitter_comments, a future
+    # platform's own "<platform>_posts"/"<platform>_comments", ...) is saved
+    # generically below instead of needing its own save_* method here.
+    _NAMED_COLLECTIONS = frozenset({PRODUCTS, RETAILERS, REVIEWS, YOUTUBE_VIDEOS, YOUTUBE_COMMENTS, SOCIAL_USERS})
+
     async def save_scraped_data(self, records: list[SocialMentionRecord | dict]) -> dict:
         """Split normalized records and upsert all collections.
         Returns per-collection counts; raises only on connection-level errors."""
@@ -190,6 +246,10 @@ class CollectionsRepository:
             result[YOUTUBE_COMMENTS] = await self.save_youtube_comments(split["youtube_comments"])
         if split["social_users"]:
             result[SOCIAL_USERS] = await self.save_social_users(split["social_users"])
+        for name, docs in split.items():
+            if name in self._NAMED_COLLECTIONS or not docs:
+                continue
+            result[name] = await self._bulk_upsert(name, docs)
         _log.info("event=collections_saved summary=%s", result)
         return result
 
@@ -202,5 +262,9 @@ __all__ = [
     "YOUTUBE_VIDEOS",
     "YOUTUBE_COMMENTS",
     "SOCIAL_USERS",
+    "INSTAGRAM_POSTS",
+    "INSTAGRAM_COMMENTS",
+    "TWITTER_POSTS",
+    "TWITTER_COMMENTS",
     "PyMongoError",
 ]

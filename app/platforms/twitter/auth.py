@@ -23,9 +23,11 @@ from collections.abc import Awaitable, Callable
 
 from playwright.async_api import BrowserContext, Page, async_playwright
 
+from app.captcha.manager import CaptchaUnresolvedError, captcha_manager
 from app.core.config import settings
 from app.core.exceptions import JobCancelledError, ScrapingError
 from app.core.logging import get_logger
+from app.platforms import access_challenge
 from app.platforms.browser_launch import with_chrome_fallback
 
 _log = get_logger("twitter.auth")
@@ -81,6 +83,100 @@ async def inject_session_cookies(
     await ctx.add_cookies(cookies)
     _log.info("event=twitter_cookies_injected count=%d", len(cookies))
     return True
+
+
+async def _goto_classifying_blocks(
+    page: Page,
+    url: str,
+    *,
+    job_id: str,
+    headless: bool,
+    wait_until: str = "domcontentloaded",
+    timeout_ms: int = 20_000,
+    _retried: bool = False,
+) -> int | None:
+    """Navigate, capturing the HTTP response status even when ``page.goto()``
+    raises -- Chromium surfaces a blocked response as
+    ``net::ERR_HTTP_RESPONSE_CODE_FAILURE`` rather than returning it
+    normally, so the status has to be read off the 'response' event instead
+    of the (never-returned) Response object.
+
+    On a raised exception, classifies the captured status via the same
+    ``access_challenge.classify_response`` every other platform uses:
+    - Not a recognized access-restriction signature (or no response was ever
+      received at all, so ``status`` stayed None) -- a genuine network-level
+      failure (DNS/TLS/connection-refused/timeout/etc), never assumed to be
+      an access block. Re-raised unchanged so it is classified as
+      ``network_error`` upstream, per "do not immediately conclude the IP is
+      blocked."
+    - A recognized restriction (HTTP 403/429/503) -- routed through
+      ``captcha_manager.handle_challenge`` to reuse the existing detection/
+      persistence/notification system, with exactly one bounded backoff
+      retry of this same navigation. A second consecutive block after that
+      retry raises ``CaptchaUnresolvedError`` immediately (``max_retries=0``)
+      instead of retrying again, per "do not repeatedly retry the same
+      failed login request."
+    """
+    status: int | None = None
+
+    def _capture(resp) -> None:
+        nonlocal status
+        if resp.url.split("?", 1)[0].rstrip("/") == url.split("?", 1)[0].rstrip("/"):
+            status = resp.status
+
+    async def _recover_or_raise(detection, exc: Exception | None) -> int | None:
+        _log.warning(
+            "event=twitter_nav_blocked url=%s status=%s reason=%s retried=%s",
+            url[:80], status, detection.reason, _retried,
+        )
+        try:
+            await captcha_manager.handle_challenge(
+                platform="twitter", job_id=job_id, status_code=status, url=url,
+                headless=headless, wait_for_clear=None, max_retries=0 if _retried else 1,
+            )
+        except CaptchaUnresolvedError as unresolved:
+            if not _retried:
+                raise
+            # On the second consecutive block, handle_challenge(max_retries=0)
+            # always raises here with a generic "exhausted 0 retries" message
+            # -- technically accurate about *that* call, but misleading on its
+            # own since it reads as if no retry ever happened. One bounded
+            # backoff + retry already ran (the first call above, max_retries=1);
+            # say so explicitly so an operator reading the job's error field
+            # isn't left thinking the retry mechanism never fired.
+            raise CaptchaUnresolvedError(
+                f"twitter: {url} still returned HTTP {status} after one bounded "
+                "backoff retry -- confirmed access restriction, not a retry "
+                "configuration problem"
+            ) from unresolved
+        return await _goto_classifying_blocks(
+            page, url, job_id=job_id, headless=headless, wait_until=wait_until,
+            timeout_ms=timeout_ms, _retried=True,
+        )
+
+    page.on("response", _capture)
+    try:
+        resp = await page.goto(url, wait_until=wait_until, timeout=timeout_ms)
+        if resp is not None:
+            status = resp.status
+        # Chromium usually raises for a blocked navigation (the except branch
+        # below), but not every case is guaranteed to -- classify here too so
+        # a goto() that returns normally with e.g. status=403 is never
+        # mistaken for a successful load.
+        detection = access_challenge.classify_response(None, status=status, url=url)
+        if detection.blocked:
+            return await _recover_or_raise(detection, None)
+        return status
+    except Exception as exc:
+        detection = access_challenge.classify_response(None, status=status, url=url)
+        if not detection.blocked:
+            # Not a recognized access-restriction signature (or no response
+            # was ever received at all) -- a genuine network-level failure,
+            # never assumed to be an access block.
+            raise
+        return await _recover_or_raise(detection, exc)
+    finally:
+        page.remove_listener("response", _capture)
 
 
 async def is_logged_in(page: Page, ctx: BrowserContext | None = None) -> bool:
@@ -149,6 +245,39 @@ async def _wait_for_manual_auth(
     return False
 
 
+async def _manual_auth_via_captcha_manager(
+    page: Page, ctx: BrowserContext, *, job_id: str, timeout_seconds: int, reason: str,
+    should_stop: StopCheck = None,
+) -> bool:
+    """Replaces a direct ``_wait_for_manual_auth`` call at every in-job call
+    site (login flow, post-password unresolved state, no active session) so
+    these hand off through the same centralized pause/notify/verify path as
+    every other platform, instead of their own bespoke poll loop. Only ever
+    called from the already-"not headless" branches at those call sites, so
+    headless is always False here. ``_wait_for_manual_auth`` itself is kept
+    for ``_interactive_setup`` (the standalone `python -m
+    app.platforms.twitter.auth` one-time dummy-account setup tool), which
+    runs outside any job/job_id context. ``should_stop`` (the orchestrator's
+    cooperative-cancellation check) is forwarded alongside ``job_id`` rather
+    than replaced by it -- captcha_manager already checks job_id's own
+    cross-process cancellation flag, but an engine-supplied should_stop is
+    still honoured on top of that, since it can legitimately differ (e.g. a
+    narrower or earlier-firing condition)."""
+    async def _clear_check() -> bool:
+        return await is_logged_in(page, ctx)
+
+    try:
+        await captcha_manager.handle_challenge(
+            platform="twitter", job_id=job_id, checkpoint_kind=reason,
+            headless=False, wait_for_clear=_clear_check, wait_seconds=timeout_seconds,
+            cancel_requested=should_stop,
+        )
+    except CaptchaUnresolvedError as exc:
+        _log.warning("event=twitter_manual_auth_failed reason=%s error=%s", reason, exc)
+        return False
+    return True
+
+
 async def login_with_credentials(
     ctx: BrowserContext,
     page: Page,
@@ -160,11 +289,12 @@ async def login_with_credentials(
     headless: bool = True,
     captcha_wait_seconds: int = 300,
     should_stop: StopCheck = None,
+    job_id: str = "",
 ) -> bool:
     """Sign into X using dummy account credentials on `/i/flow/login`."""
     login_url = f"{base_url.rstrip('/')}/i/flow/login"
     _log.info("event=twitter_credential_login_start username=%s", username)
-    await page.goto(login_url, wait_until="domcontentloaded")
+    await _goto_classifying_blocks(page, login_url, job_id=job_id, headless=headless)
     await page.wait_for_timeout(2000)
 
     user_input = page.locator(
@@ -210,8 +340,8 @@ async def login_with_credentials(
                 "`python -m app.platforms.twitter.auth` to complete dummy account sign-in "
                 "once in the persistent profile."
             )
-        return await _wait_for_manual_auth(
-            page, ctx, timeout_seconds=captcha_wait_seconds, reason="login_challenge",
+        return await _manual_auth_via_captcha_manager(
+            page, ctx, job_id=job_id, timeout_seconds=captcha_wait_seconds, reason="login_challenge",
             should_stop=should_stop,
         )
 
@@ -241,8 +371,8 @@ async def login_with_credentials(
                 "Run `python -m app.platforms.twitter.auth` with a visible browser to sign in once."
             )
         return False
-    return await _wait_for_manual_auth(
-        page, ctx, timeout_seconds=captcha_wait_seconds, reason="post_password_unresolved",
+    return await _manual_auth_via_captcha_manager(
+        page, ctx, job_id=job_id, timeout_seconds=captcha_wait_seconds, reason="post_password_unresolved",
         should_stop=should_stop,
     )
 
@@ -260,6 +390,7 @@ async def ensure_authenticated(
     headless: bool = True,
     captcha_wait_seconds: int = 300,
     should_stop: StopCheck = None,
+    job_id: str = "",
 ) -> bool:
     """Ensure the browser context has an authenticated dummy Twitter session."""
     if auth_token and ct0:
@@ -267,11 +398,20 @@ async def ensure_authenticated(
 
     if await has_auth_cookies(ctx, base_url):
         try:
-            await page.goto(f"{base_url.rstrip('/')}/home", wait_until="domcontentloaded")
+            await _goto_classifying_blocks(
+                page, f"{base_url.rstrip('/')}/home", job_id=job_id, headless=headless,
+            )
             await page.wait_for_timeout(2000)
             if await is_logged_in(page, ctx):
                 _log.info("event=twitter_session_reused")
                 return True
+        except CaptchaUnresolvedError:
+            # Confirmed, unrecoverable access restriction on /home itself --
+            # falling through to a credential login would just hit the exact
+            # same restriction on /i/flow/login (both routes 403 identically
+            # against automated navigation); never make that unnecessary
+            # second call.
+            raise
         except Exception as exc:
             _log.warning("event=twitter_session_check_failed error=%s", exc)
 
@@ -291,12 +431,13 @@ async def ensure_authenticated(
             headless=headless,
             captcha_wait_seconds=captcha_wait_seconds,
             should_stop=should_stop,
+            job_id=job_id,
         )
 
     if not headless:
         await page.goto(f"{base_url.rstrip('/')}/i/flow/login", wait_until="domcontentloaded")
-        return await _wait_for_manual_auth(
-            page, ctx, timeout_seconds=captcha_wait_seconds, reason="no_active_session",
+        return await _manual_auth_via_captcha_manager(
+            page, ctx, job_id=job_id, timeout_seconds=captcha_wait_seconds, reason="no_active_session",
             should_stop=should_stop,
         )
 

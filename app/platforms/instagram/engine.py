@@ -26,6 +26,7 @@ from urllib.parse import quote, urlsplit
 
 from playwright.async_api import Page, async_playwright
 
+from app.captcha.manager import CaptchaUnresolvedError, captcha_manager
 from app.core.logging import get_logger
 from app.platforms import net_routing
 from app.platforms.browser import random_user_agent
@@ -67,8 +68,7 @@ _JS_JSON_SCRIPTS = r"""
           .map(s => s.textContent || '').filter(t => t.length > 200 &&
                (t.includes('shortcode') || t.includes('"code"') || t.includes('comment')))
 """
-# Scroll every scrollable panel (the comment list sits in its own scroller) and
-# press "load more comments" style buttons.
+# The comment list sits in its own scroller, so every scrollable panel needs scrolling.
 _JS_MORE_COMMENTS = r"""
 () => {
   let clicked = 0;
@@ -88,11 +88,9 @@ _JS_MORE_COMMENTS = r"""
   return clicked;
 }
 """
-# Scroll the post's comment panel to its end and press "load more" /
-# "View hidden comments" (comments Instagram's filter folds away until the
-# viewer asks for them). Returns what changed so the caller can tell when the
-# list stops growing; the comments themselves arrive through the captured
-# responses.
+# Comments Instagram's filter folds away until the viewer presses "View hidden
+# comments". Returns what changed so the caller can tell when the list stops
+# growing; the comments themselves arrive through the captured responses.
 _JS_HIDDEN_COMMENTS = r"""
 () => {
   let clicked = 0, hidden = 0;
@@ -251,6 +249,9 @@ class EngineConfig:
     password: str | None = None
     session_id: str | None = None
     debug_dir: str | None = None
+    # The orchestrator's job_id, so a CAPTCHA/checkpoint pause is attributable
+    # to a job in app/captcha/'s operator-facing challenge list.
+    job_id: str = ""
 
 
 class InstagramEngine:
@@ -1036,22 +1037,22 @@ class InstagramEngine:
         if severity == "fatal":
             raise LoginRequired(f"{CHECKPOINT_MARKER}: Instagram has {label} this account ({url}); "
                                 "use a different scraping account")
-        if self.cfg.headless:
-            raise LoginRequired(f"{CHECKPOINT_MARKER}: Instagram {label} ({url}); open the account in a "
-                                "normal browser and complete it, or run with BROWSER_HEADLESS=false")
-        _log.warning("event=checkpoint_wait url=%s seconds=%d msg=Instagram %s - complete it in the "
-                     "opened browser window; the run continues by itself afterwards",
-                     url, self.cfg.captcha_wait_seconds, label)
-        waited = 0
-        while waited < self.cfg.captcha_wait_seconds:
-            await page.wait_for_timeout(5000)
-            waited += 5
-            if checkpoint_kind(page.url) is None:
-                _log.info("event=checkpoint_cleared waited=%ds", waited)
-                await page.wait_for_timeout(2000)
-                return
-        raise LoginRequired(f"{CHECKPOINT_MARKER}: Instagram {label} and it was not completed within "
-                            f"{self.cfg.captcha_wait_seconds}s ({page.url})")
+
+        async def _clear_check() -> bool:
+            return checkpoint_kind(page.url) is None
+
+        try:
+            await captcha_manager.handle_challenge(
+                platform="instagram", job_id=self.cfg.job_id, checkpoint_kind=label,
+                headless=self.cfg.headless, wait_for_clear=_clear_check,
+                wait_seconds=self.cfg.captcha_wait_seconds,
+            )
+        except CaptchaUnresolvedError as exc:
+            # CHECKPOINT_MARKER kept in the message: orchestrator.engine's
+            # _NON_RETRYABLE_MARKERS matches on it so a retry doesn't just
+            # land on the same checkpoint again.
+            raise LoginRequired(f"{CHECKPOINT_MARKER}: Instagram {label}: {exc} ({page.url})") from exc
+        await page.wait_for_timeout(2000)
 
     async def _fetch_json(self, page: Page, url: str):
         data = await self._eval(page, _JS_FETCH_JSON, None, [url, _IG_APP_ID])

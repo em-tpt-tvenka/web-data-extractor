@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import hashlib
 import itertools
 import json
 import random
@@ -16,8 +17,9 @@ from typing import Callable
 from playwright.async_api import Page, async_playwright
 from playwright_stealth import Stealth
 
+from app.captcha.manager import CaptchaUnresolvedError, captcha_manager
 from app.core.logging import get_logger
-from app.platforms import access_challenge, challenge_resolution
+from app.platforms import access_challenge
 from app.platforms.alibaba import parsing, scripts
 from app.platforms.browser import proxy_settings
 from app.platforms.browser_launch import with_chrome_fallback
@@ -93,6 +95,13 @@ _FEEDBACK_BLOCK_RE = re.compile(
     r"doubleclick|log\.alibaba|mmstat|/wdm/|hm\.baidu",
     re.I,
 )
+# Independent of feedback_page_cap (an absolute count ceiling, not a rate
+# cap): a bulk API replay of up to feedback_page_cap (200) requests has no
+# human-browsing analogue even when each individual request is paced via
+# _throttle(), so an extra cooldown is inserted every this many pages to cap
+# the *sustained* request rate too.
+_FEEDBACK_COOLDOWN_EVERY = 25
+_FEEDBACK_COOLDOWN_SECONDS = (8.0, 15.0)
 
 @dataclass
 class EngineConfig:
@@ -109,10 +118,8 @@ class EngineConfig:
     max_pages: int = 1
     max_products: int = 20
     fetch_reviews: bool = True
-    # _throttle() serializes every page.goto() through one shared lock with a
-    # randomized delay, as deliberate anti-block pacing -- so concurrency lets
-    # extraction work overlap across products, but doesn't scale navigation
-    # throughput linearly.
+    # Raises concurrency for parsing/extraction only -- _throttle() still
+    # serializes all navigation through one shared lock (see _throttle()).
     review_concurrency: int = 3
     feedback_concurrency: int = 2
     verified_reviews_only: bool = False
@@ -130,6 +137,9 @@ class EngineConfig:
     chrome_profile_dir: str | None = None
     nav_timeout_ms: int = 90_000
     captcha_wait_seconds: int = 300
+    # The orchestrator's job_id, so a CAPTCHA pause is attributable to a job
+    # in app/captcha/'s operator-facing challenge list.
+    job_id: str = ""
     debug_dir: str | None = None
     # Request-level filter (price overlap, verified/country/type of supplier,
     # MOQ, ...). Alibaba ignores the search URL refinements, so without this
@@ -262,7 +272,28 @@ def _item_key(it: dict) -> str:
         v = it.get(k)
         if v:
             return f"{k}:{v}"
-    return json.dumps(it, sort_keys=True)[:200]
+    # No native id: key on a stable content subset (reviewer+date+text,
+    # mirroring parsing.py's own field-name fallbacks for the same raw shape)
+    # hashed in full, rather than a 200-char prefix of sorted JSON -- a prefix
+    # can collide across distinct reviews whose first ~200 serialized chars
+    # happen to coincide, or miss the same review re-served with a different
+    # set of present fields shifting what lands in that prefix.
+    def _pick(*keys: str):
+        for key in keys:
+            v = it.get(key)
+            if v not in (None, "", []):
+                return v
+        return None
+
+    stable = (
+        _pick("buyerName", "memberName", "displayName", "nickName", "buyerNickName", "reviewerName"),
+        _pick("gmtCreate", "postDate", "feedbackDate", "createTime", "date", "orderCompleteTime"),
+        _pick("content", "feedback", "feedbackContent", "reviewContent", "comment", "translatedContent"),
+    )
+    if any(v is not None for v in stable):
+        digest = hashlib.sha256("|".join(str(v) for v in stable).encode()).hexdigest()
+        return f"stable:{digest}"
+    return "raw:" + hashlib.sha256(json.dumps(it, sort_keys=True).encode()).hexdigest()
 
 def _page_size_from(mapping: dict) -> int | None:
     """Positive page size declared in a query/form mapping (``parse_qs`` shape),
@@ -419,6 +450,8 @@ class AlibabaEngine:
         self._feedback_cache: dict = {}
         self._feedback_inflight: dict = {}
         self._feedback_sem = asyncio.Semaphore(max(1, cfg.feedback_concurrency))
+        # Deliberately one process-wide lock, not one per worker -- see
+        # _throttle() for why.
         self._nav_lock = asyncio.Lock()
         self._last_nav = 0.0
         self.reviews_incomplete = 0  # products whose extracted reviews < the reported count
@@ -459,13 +492,28 @@ class AlibabaEngine:
 
     @staticmethod
     def _detail_verification(supplier: dict, seller: dict | None) -> str | None:
-
-        gold_plus = (seller or {}).get("accountIsGoldPlusSupplier")
-        if not isinstance(gold_plus, bool):
-            return None
-        if gold_plus:
-            return "Verified"
-        return "Gold Supplier" if supplier.get("gold_supplier") else "Standard"
+        seller = seller or {}
+        # companyHasPassAssessment is Alibaba's actual supplier-verification/
+        # assessment program signal (scraped in scripts.SELLER_JS alongside
+        # accountIsGoldPlusSupplier, but previously never read here).
+        # accountIsGoldPlusSupplier is a *paid membership tier*, not proof of
+        # verification -- treating it as "Verified" could mislabel a
+        # Gold-Plus-but-unverified supplier and feed that straight into
+        # verified_supplier_only filtering.
+        assessed = seller.get("companyHasPassAssessment")
+        gold_plus = seller.get("accountIsGoldPlusSupplier")
+        if isinstance(assessed, bool):
+            if assessed:
+                return "Verified"
+            return "Gold Plus Supplier" if gold_plus else (
+                "Gold Supplier" if supplier.get("gold_supplier") else "Standard")
+        if isinstance(gold_plus, bool):
+            # No real verification/assessment signal was scraped for this
+            # supplier -- label the Gold Plus membership distinctly rather
+            # than claim "Verified" with nothing to back it.
+            return "Gold Plus Supplier" if gold_plus else (
+                "Gold Supplier" if supplier.get("gold_supplier") else "Standard")
+        return None
 
     def _preview(self, m: dict, rv: dict) -> dict:
 
@@ -481,6 +529,14 @@ class AlibabaEngine:
         return itertools.count() if cap is None else range(max(0, cap))
 
     async def _throttle(self) -> None:
+        """Every page.goto()-equivalent call across this whole engine instance
+        (search pages, product detail pages, review/feedback pagination) waits
+        on this one shared lock, intentionally: a single global navigation
+        budget, not a per-worker one. cfg.review_concurrency/
+        feedback_concurrency control how many *workers* run at once, but every
+        one of them still funnels its actual navigations through here one at
+        a time -- so raising those settings adds idle workers waiting on this
+        gate, not additional navigation throughput."""
         async with self._nav_lock:
             loop = asyncio.get_event_loop()
             gap = random.uniform(self.cfg.min_delay_seconds, self.cfg.max_delay_seconds)
@@ -590,21 +646,23 @@ class AlibabaEngine:
         async def _clear_check() -> bool:
             return not await self._has_captcha(page)
 
-        detection = access_challenge.DetectionResult(
-            access_challenge.AccessStatus.CAPTCHA, reason="slider/verify challenge")
-        result = await challenge_resolution.resolve(
-            detection, attempt=1, max_retries=0, headless=self.cfg.headless,
-            wait_for_clear=_clear_check, max_wait_seconds=self.cfg.captcha_wait_seconds,
-            platform="alibaba",
-        )
-        if result.resolved:
-            _log.info("event=captcha_cleared")
-            return
-        if self.cfg.headless:
-            # Nobody can solve a slider in a headless browser; waiting would
-            # only stall every remaining product for captcha_wait_seconds.
-            raise BlockedError("CAPTCHA shown; run with a visible browser to solve it manually")
-        raise BlockedError("CAPTCHA not solved in time")
+        # _has_captcha already confirmed this is blocked, via mechanisms
+        # (the `punish-component` element, `window._config_.action`) that
+        # aren't expressible as a text/URL marker -- checkpoint_kind forces
+        # CaptchaDetector to treat it as CAPTCHA without re-deriving that
+        # from page text, so there's no risk of a mismatch between the two.
+        try:
+            await captcha_manager.handle_challenge(
+                platform="alibaba", job_id=self.cfg.job_id,
+                checkpoint_kind="slider_or_punish_challenge",
+                headless=self.cfg.headless, wait_for_clear=_clear_check,
+                wait_seconds=self.cfg.captcha_wait_seconds,
+            )
+        except CaptchaUnresolvedError as exc:
+            # Thin wrapper so downstream `except BlockedError` clauses elsewhere
+            # in this engine don't need to change.
+            raise BlockedError(str(exc)) from exc
+        _log.info("event=captcha_cleared")
 
     async def _goto(self, page, url: str, *, wait_until: str = "domcontentloaded",
                     timeout_ms: int | None = None, settle_ms: int = 0) -> None:
@@ -752,14 +810,55 @@ class AlibabaEngine:
             if new_url is None:
                 stop = "no pagination parameter in review request"
                 break
-            try:
-                resp = await page.context.request.fetch(
-                    new_url, method=cap.get("method", "GET"),
-                    headers=headers, data=new_post, timeout=20_000)
-                body = await resp.json()
-            except Exception as e:
-                _log.warning("event=feedback_page_failed page=%d error=%s", page_no, e)
-                stop = f"error on page {page_no}: {e.__class__.__name__}"
+            if pages and pages % _FEEDBACK_COOLDOWN_EVERY == 0:
+                await asyncio.sleep(random.uniform(*_FEEDBACK_COOLDOWN_SECONDS))
+
+            body = None
+            block_attempts = max(1, self.cfg.max_retries)
+            for block_attempt in range(1, block_attempts + 1):
+                try:
+                    # Routed through the same pacing gate as every page.goto() --
+                    # up to feedback_page_cap (200) requests were firing back-to-
+                    # back here with zero pacing, the single highest-request-
+                    # volume path in the platform and the most likely trigger for
+                    # an IP block/CAPTCHA storm.
+                    await self._throttle()
+                    resp = await page.context.request.fetch(
+                        new_url, method=cap.get("method", "GET"),
+                        headers=headers, data=new_post, timeout=20_000)
+                    raw_text = await resp.text()
+                except Exception as e:
+                    _log.warning("event=feedback_page_failed page=%d error=%s", page_no, e)
+                    stop = f"error on page {page_no}: {e.__class__.__name__}"
+                    break
+                # The reverse-engineered API replay previously had no
+                # captcha/backoff posture at all -- a block here (CAPTCHA,
+                # rate limit, WAF denial) surfaces as a JSON-parse exception
+                # below, silently treated as "error on page N" with pagination
+                # just stopping. Classified up front instead, using the same
+                # posture as page navigation (_wait_for_captcha_clear).
+                detection = access_challenge.classify_response(
+                    raw_text, status=resp.status, extra_captcha_url=_EXTRA_CAPTCHA_URL,
+                    extra_captcha=_EXTRA_CAPTCHA_TEXT,
+                )
+                if detection.blocked:
+                    _log.warning(
+                        "event=feedback_blocked page=%d status=%s reason=%s attempt=%d/%d",
+                        page_no, resp.status, detection.reason, block_attempt, block_attempts,
+                    )
+                    await self._wait_for_captcha_clear(page)
+                    if block_attempt < block_attempts:
+                        await asyncio.sleep(4 * block_attempt + random.uniform(0, 2))
+                        continue
+                    stop = f"blocked on page {page_no}: {detection.reason}"
+                    break
+                try:
+                    body = json.loads(raw_text)
+                except Exception as e:
+                    _log.warning("event=feedback_page_parse_failed page=%d error=%s", page_no, e)
+                    stop = f"error on page {page_no}: {e.__class__.__name__}"
+                break
+            if body is None:
                 break
             pages += 1
             items = _raw_review_items(body)
@@ -1253,9 +1352,26 @@ class AlibabaEngine:
             # how many elements each selector scans keeps the generic "div"
             # fallback from calling .inner_text() on every div on a dense page.
             _TAB_SCAN_LIMIT = 300
+            _TAB_SCAN_ATTR = "data-wde-tab-scan"
             for sel in ('[role="tab"]', "li", "a", "button", "span", "div"):
                 try:
-                    for loc in (await page.locator(sel).all())[:_TAB_SCAN_LIMIT]:
+                    # Bounded in JS before any Playwright handle/locator is
+                    # created: page.locator(sel).all() would otherwise resolve
+                    # *every* match (document.querySelectorAll(sel), e.g. every
+                    # "div" on a dense page) into a handle before the Python-side
+                    # slice applied. Here the broad query + slice + tag happens
+                    # once in JS, and only the (at most _TAB_SCAN_LIMIT) tagged
+                    # elements ever get a Locator afterward.
+                    scanned = await page.evaluate(
+                        """([sel, attr, limit]) => {
+                            const nodes = Array.from(document.querySelectorAll(sel)).slice(0, limit);
+                            nodes.forEach((el, i) => el.setAttribute(attr, String(i)));
+                            return nodes.length;
+                        }""",
+                        [sel, _TAB_SCAN_ATTR, _TAB_SCAN_LIMIT],
+                    )
+                    for i in range(scanned):
+                        loc = page.locator(f'[{_TAB_SCAN_ATTR}="{i}"]')
                         txt = (await loc.inner_text()).strip()
                         m = re.search(r"(.+?)\s*\((\d+)\)", txt)
                         if m and re.search(r"review|feedback|evaluate|store|product|supplier", m.group(1), re.I):
@@ -1265,7 +1381,20 @@ class AlibabaEngine:
                 except Exception:
                     pass
                 if tabs:
+                    # This tier's tags stay on the live elements: the `loc`
+                    # objects just stored in `tabs`/`uniq` are selected by
+                    # that attribute and are still used below (scroll/click)
+                    # -- removing it now would make them resolve to nothing.
                     break
+                # No tabs from this tier: safe to untag before trying the next
+                # selector so a later tier's indices don't collide with these.
+                try:
+                    await page.evaluate(
+                        "(attr) => document.querySelectorAll(`[${attr}]`).forEach(el => el.removeAttribute(attr))",
+                        _TAB_SCAN_ATTR,
+                    )
+                except Exception:
+                    pass
 
             if not tabs:
                 await self._wait_review_anchors(page)
@@ -1282,6 +1411,18 @@ class AlibabaEngine:
                 key = label.lower()
                 if key not in uniq or cnt > uniq[key][1]:
                     uniq[key] = (label, cnt, loc)
+
+            # Every label here already passed the keyword regex above, but
+            # only as a substring of whatever text happened to precede the
+            # "(count)" match -- a short, clean label is confidently a real
+            # tab; a long one more likely means the regex grabbed an
+            # unrelated text blob that happens to mention one of these
+            # keywords somewhere. No labels this short is a signal Alibaba's
+            # markup may have shifted under this heuristic -- not acted on
+            # (the existing fallback behaviour is unchanged), just logged so
+            # it's visible instead of silently scraping the wrong tab set.
+            if not any(len(label) <= 40 for label in uniq):
+                _log.warning("event=review_tabs_suspicious labels=%s", list(uniq.keys())[:10])
 
             for label, cnt, loc in uniq.values():
                 rtype = _classify_review_tab(label)
@@ -1658,9 +1799,21 @@ class AlibabaEngine:
                     rv = await self._fetch_reviews(ctx, m["product_details"]["product_detail_url"],
                                                    precheck=precheck)
                 except Exception as exc:
-                    fatal = isinstance(exc, _FATAL) or _is_closed_error(exc)
-                    if fatal:
+                    # Only a truly global failure (the browser itself is gone)
+                    # aborts the rest of the batch. A CAPTCHA/access-restriction
+                    # hit while fetching THIS one product's reviews does not
+                    # necessarily mean every other, independent product page
+                    # is equally blocked -- unlike a block on the shared
+                    # search-results page (which still aborts remaining search
+                    # pages via the _FATAL catch further up, since those pages
+                    # share the same query and almost certainly hit the same
+                    # block), so it no longer sets the shared `self.aborted`
+                    # flag here. Detection/challenge-record/job-status handling
+                    # is unchanged -- only whether sibling products are skipped.
+                    if isinstance(exc, BrowserClosedError) or _is_closed_error(exc):
                         self._abort(exc, f"product {pid}")
+                    elif isinstance(exc, BlockedError):
+                        _log.warning("event=product_blocked product_id=%s error=%s", pid, exc)
                     else:
                         _log.error("event=product_failed product_id=%s error=%s", pid, exc)
                     m["detail_status"] = "failed"

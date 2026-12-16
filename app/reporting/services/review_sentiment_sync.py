@@ -8,6 +8,8 @@ post + its embedded comments/replies, since both share the
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 from typing import Any
 
 from app.core.logging import get_logger
@@ -38,6 +40,10 @@ def _product_id_of(d: dict) -> str | None:
 
 
 _VALID_LABELS = {"positive", "negative", "mixed", "neutral", "unclassified"}
+
+
+def _hash(*parts: Any) -> str:
+    return hashlib.sha256("|".join("" if p is None else str(p) for p in parts).encode()).hexdigest()
 
 
 def _platform_label(sentiment: Any) -> str | None:
@@ -91,11 +97,22 @@ def _embedded_rows(record: dict, record_id: str, items: list[dict], computed_at:
     for item in items:
         if not isinstance(item, dict):
             continue
-        review_id = str(item.get("review_id") or f"{record_id}:{len(rows)}")
+        text = item.get("review_text") or item.get("text") or item.get("reply_text")
+        author = item.get("reviewer_name") or item.get("reply_author_name") or item.get("reply_author_username")
+        posted = item.get("posted_date") or item.get("posted_at")
+        # Content-hashed, not positional (len(rows)): a positional id mints a
+        # different synthetic id every re-scrape of the same comment, so
+        # upserts never converge and report_review_sentiments accumulates
+        # orphaned duplicate rows instead of updating in place. Mirrors
+        # collection_splitter.py's own embedded-review fallback id pattern.
+        review_id = str(
+            item.get("review_id") or item.get("reply_id")
+            or "gen:" + _hash(record_id, author, posted, item.get("rating"), text)
+        )
         row = _row(
             row_id=f"{record_id}:{review_id}", review_id=review_id, record=record,
-            text=item.get("review_text") or item.get("text"), rating=item.get("rating"),
-            review_date=item.get("posted_date") or item.get("posted_at"),
+            text=text, rating=item.get("rating"),
+            review_date=posted,
             language=item.get("language"), computed_at=computed_at,
             label=_platform_label(item.get("sentiment")),
         )
@@ -115,26 +132,32 @@ def rows_for_records(records: list[dict]) -> list[ReviewSentiment]:
         if not record_id:
             continue
 
-        if record.get("record_type") != RECORD_TYPE_LISTING:
-            content = record.get("content") or {}
-            metrics = record.get("metrics") or {}
-            # YouTube: the post text is the video description, already
-            # labelled by YouTube's classifier in sentiment_summary.
-            # (With no description the mapper uses the title as the text.)
-            summary = record.get("sentiment_summary") or {}
-            if content.get("text") and content.get("text") == content.get("title"):
-                summary = {"description_sentiment": summary.get("title_sentiment")}
-            row = _row(
-                row_id=f"{record_id}:post", review_id=str(record_id), record=record,
-                text=content.get("text"), rating=(metrics.get("rating") or {}).get("value"),
-                review_date=(record.get("source") or {}).get("published_at"),
-                language=content.get("language"), computed_at=computed_at,
-                label=_platform_label(content.get("sentiment") or summary.get("description_sentiment")),
-            )
-            if row is not None:
-                rows.append(row)
+        try:
+            if record.get("record_type") != RECORD_TYPE_LISTING:
+                content = record.get("content") or {}
+                metrics = record.get("metrics") or {}
+                # YouTube: the post text is the video description, already
+                # labelled by YouTube's classifier in sentiment_summary.
+                # (With no description the mapper uses the title as the text.)
+                summary = record.get("sentiment_summary") or {}
+                if content.get("text") and content.get("text") == content.get("title"):
+                    summary = {"description_sentiment": summary.get("title_sentiment")}
+                row = _row(
+                    row_id=f"{record_id}:post", review_id=str(record_id), record=record,
+                    text=content.get("text"), rating=(metrics.get("rating") or {}).get("value"),
+                    review_date=(record.get("source") or {}).get("published_at"),
+                    language=content.get("language"), computed_at=computed_at,
+                    label=_platform_label(content.get("sentiment") or summary.get("description_sentiment")),
+                )
+                if row is not None:
+                    rows.append(row)
 
-        rows.extend(_embedded_rows(record, record_id, record.get("reviews") or [], computed_at))
+            rows.extend(_embedded_rows(record, record_id, record.get("reviews") or [], computed_at))
+        except Exception as exc:
+            # An unexpected shape in one record (e.g. "entities" not a dict)
+            # must not discard every other record's sentiment rows -- skip
+            # just this one, logged with its id so it's diagnosable.
+            _log.error("event=review_sentiment_row_failed record_id=%s error=%s", record_id, exc)
     return rows
 
 
@@ -145,7 +168,11 @@ async def sync_records(records: list[dict]) -> int:
     if not records:
         return 0
     try:
-        rows = rows_for_records(records)
+        # CPU-bound (regex/lexicon sentiment + aspect/complaint extraction,
+        # once per post and once per comment/reply -- up to thousands of
+        # times for a large job) -- offloaded off the event loop, matching
+        # how export_records is already offloaded for the same reason.
+        rows = await asyncio.to_thread(rows_for_records, records)
         if not rows:
             return 0
         written = await ReviewSentimentRepository().upsert_many(rows)

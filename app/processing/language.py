@@ -38,7 +38,7 @@ def _remember(text: str, code: str | None) -> None:
         _CACHE[text] = code
         return
     if len(_CACHE) >= _CACHE_MAX:
-        _CACHE.popitem(last=False)  # evict the least-recently-used entry only
+        _CACHE.popitem(last=False)
     _CACHE[text] = code
 
 
@@ -49,7 +49,7 @@ def detect_language(text: str | None) -> str | None:
     if len(stripped) < _MIN_CHARS:
         return None
     if stripped in _CACHE:
-        _CACHE.move_to_end(stripped)  # mark as recently used
+        _CACHE.move_to_end(stripped)
         return _CACHE[stripped]
     code = _detect_uncached(stripped)
     _remember(stripped, code)

@@ -206,8 +206,6 @@ class _ProductContext:
             disc_pct = round(disc_amt / original * 100, 2)
         is_promo = bool(disc_amt)
 
-        # Price range from the real selling prices of known variants, only
-        # when variant_details is actually populated.
         variant_prices = [
             v for vd in (self.model.get("variant_details") or [])
             if (v := ((vd.get("commercial") or {}).get("price") or {}).get("selling_price")) is not None
@@ -292,7 +290,7 @@ class _ProductContext:
 
 def _review_record(
     ctx: _ProductContext, review: dict, request: ScrapeJobRequest, run_id: str,
-    language: str | None = None,
+    language: str | None = None, index: int = 0,
 ) -> SocialMentionRecord:
     text = (review.get("review_text") or "").strip() or None
     title = (review.get("title") or "").strip() or None
@@ -305,8 +303,19 @@ def _review_record(
     # by a shared truncated prefix or across different products. Existing ids
     # from the older, weaker formula aren't rewritten in place - see
     # app/tools/audit_generated_review_ids.py to find affected rows.
-    source_item_id = str(original) if original else "gen:" + _hash(
-        ctx.product_id, "review", reviewer or "", posted or "", text or "")
+    if original:
+        source_item_id = str(original)
+    elif not (reviewer or posted or text):
+        # Undated, textless, anonymous (rating-only) reviews -- acknowledged
+        # as common on Best Buy -- would otherwise all hash to the exact same
+        # fallback id for a given product and be silently deduped as
+        # "duplicates". Folding in this review's position within the
+        # product's own review list keeps them distinct without touching the
+        # hash formula used whenever any real content is present.
+        source_item_id = "gen:" + _hash(ctx.product_id, "review", "anon", str(index))
+    else:
+        source_item_id = "gen:" + _hash(
+            ctx.product_id, "review", reviewer or "", posted or "", text or "")
     content_hash = identifiers.content_hash(ctx.product_id, "review", text or "", reviewer or "", posted or "")
     record_id = identifiers.record_id(PLATFORM)
 
@@ -405,9 +414,9 @@ def build_records(model: dict, request: ScrapeJobRequest, run_id: str) -> list[S
     languages = detect_languages(
         [(r.get("review_text") or "").strip() or (r.get("title") or "").strip() or None for r in kept_reviews]
     )
-    for review, language in zip(kept_reviews, languages):
+    for index, (review, language) in enumerate(zip(kept_reviews, languages)):
         try:
-            records.append(_review_record(ctx, review, request, run_id, language=language))
+            records.append(_review_record(ctx, review, request, run_id, language=language, index=index))
         except Exception as exc:
             _log.warning("event=review_map_failed product=%s error=%s", ctx.product_id, exc)
 

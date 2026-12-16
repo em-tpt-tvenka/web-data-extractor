@@ -245,10 +245,9 @@ class _ProductContext:
 
     def entities(self) -> EntitiesBlock:
         brands = [BrandEntity(brand_name=self.brand)] if self.brand else []
-        # self.capacity/self.color are already None whenever no clean single
-        # capacity/colour pair was found for this listing (Alibaba's generic
-        # SKU attributes do not get forced into one here); canonical_ids
-        # handles both as None.
+        # self.capacity/self.color are already None when no clean single
+        # capacity/colour value was found (Alibaba's generic SKU attributes
+        # are not forced into one); canonical_ids handles both as None.
         cap = {"value": self.capacity.value, "unit": self.capacity.unit} if self.capacity else None
         canonical_product_id, variant_key = canonical_ids(self.brand, self.subject, cap, self.color)
         products = [ProductEntity(
@@ -369,7 +368,7 @@ class _ProductContext:
             manufacturer=self.manufacturer,
             specifications=self.specifications(),
             variant_details=self._variant_details,
-            # Alibaba-only attributes, read from the product's own attributes.
+            # Alibaba-only attributes, not part of the common schema.
             material=_value(ex.get("material")),
             weight=_value(ex.get("weight")),
             dimensions=_value(ex.get("dimensions")),
@@ -386,10 +385,10 @@ class _ProductContext:
         p = self.price
         pmin, pmax = p.get("price_min"), p.get("price_max")
         original = p.get("original_min")
-        # Same derivation as Amazon: the lowest (tier / promotional) price is
-        # the selling price, the struck-through price is the original and the
-        # listed price; a discount amount / percentage the page does not state
-        # is derived from the two only when the original is the higher price.
+        # Same derivation as Amazon: the lowest (tier/promotional) price is the
+        # selling price, the struck-through price is the original/listed price;
+        # a discount amount/percentage the page doesn't state is derived only
+        # when the original is the higher price.
         disc_amt = None
         disc_pct = p.get("discount_percentage")
         if original is not None and pmin is not None and original > pmin:
@@ -397,10 +396,10 @@ class _ProductContext:
             if disc_pct is None:
                 disc_pct = round(disc_amt / original * 100, 2)
 
-        # Alibaba is B2B/wholesale: no bank offers, no exchange/trade-in offers
+        # Alibaba is B2B/wholesale: no bank offers or exchange/trade-in offers
         # exist on the platform, so those two stay None always (never guessed).
         # A genuine seller coupon (banner text, e.g. "₹9,464.85 off ₹1,89,297")
-        # is the only real discount concept here; only parsed into a number
+        # is the only real discount concept here, parsed into a number only
         # when the banner text itself carries one.
         coupon_amount = (
             parse_offer_amount((self.coupon or {}).get("text"), base_price=pmin)
@@ -531,10 +530,10 @@ class _ProductContext:
                     if not in_window(parsing.parse_posted_date(r.get("date")), window):
                         continue
                     # Cross-source dedup: the SAME physical review can surface in
-                    # both the product-review tab and the store-feedback tab and
+                    # both the product-review tab and the store-feedback tab, and
                     # would otherwise be emitted twice with a different
                     # review_type. De-dupe on a content key (reviewer + date +
-                    # text) BEFORE the type is assigned; keep the first occurrence.
+                    # text) before the type is assigned; keep the first occurrence.
                     ckey = ((clean_text(r.get("reviewer")) or "").lower(),
                             str(r.get("date") or "").strip(),
                             (clean_text(r.get("text")) or "").lower())
@@ -556,9 +555,9 @@ class _ProductContext:
         # different review_id yet IDENTICAL final review_text (the raw-text key
         # above differs when only an appended supplier reply differed). Collapse
         # entries whose normalized (reviewer_name + posted_date + review_text)
-        # match AND whose text is non-empty, keeping the first. The key is scoped
-        # WITHIN a single review_type so a genuine store ("supplier_feedback")
-        # review is NOT dropped merely because its text coincides with a product
+        # match and whose text is non-empty, keeping the first. The key is scoped
+        # within a single review_type so a genuine store ("supplier_feedback")
+        # review isn't dropped merely because its text coincides with a product
         # review of a different type. Blank-text entries are distinct anonymized
         # feedback and are always kept.
         deduped, seen_out = [], set()
@@ -584,10 +583,9 @@ class _ProductContext:
         summary = dict(self.model.get("review_summary") or {})
         if not summary:
             return None
-        # Reconcile the embedded reviews[] (the windowed, de-duplicated set) with
-        # the summary: the candidate count before the date filter, the count
-        # remaining in the output, and the window that was applied. Keep existing
-        # keys intact.
+        # Reconcile the embedded reviews[] (windowed, de-duplicated) with the
+        # summary: candidate count before the date filter, count remaining in
+        # the output, and the window that was applied. Existing keys are kept.
         summary["reviews_before_date_filter"] = len(pq["items"]) + len(sq["items"])
         summary["reviews_in_output"] = len(reviews)
         summary["date_window"] = request.scraping_options.date_range.type.value

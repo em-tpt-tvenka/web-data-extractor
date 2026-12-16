@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import random
+import time
 from enum import Enum
 from urllib.parse import unquote, urlparse
 
@@ -35,6 +36,18 @@ def parse_proxy_url(url: str | None) -> dict | None:
     parsed = urlparse(url)
     if not parsed.hostname:
         return None
+    if parsed.scheme in ("socks5", "socks5h") and parsed.username and parsed.password:
+        # A known, already-documented Chromium limitation: it cannot
+        # authenticate a SOCKS5 proxy. Without this, a misconfigured value
+        # fails only later, at browser-launch time, with an opaque Chromium
+        # error -- surfaced here instead so it's clear upfront which setting
+        # is actually unusable. The proxy dict is still returned (unchanged
+        # behaviour): this is a diagnostic, not a hard failure.
+        _log.error(
+            "event=unsupported_proxy_auth scheme=%s host=%s "
+            "reason=chromium_cannot_authenticate_socks5",
+            parsed.scheme, parsed.hostname,
+        )
     server = f"{parsed.scheme}://{parsed.hostname}"
     if parsed.port:
         server += f":{parsed.port}"
@@ -94,17 +107,22 @@ def country_matches(payload: dict | None, expected: str) -> bool:
 
 
 async def validate_context_country(ctx, expected_country: str, timeout_ms: int):
+    """Returns ``(matched, ip, country, check_failed)``. ``check_failed=True``
+    means the IP-check service itself didn't answer (non-OK response, timeout,
+    network error) -- distinct from a successful response whose country simply
+    doesn't match -- so a third-party (ipinfo.io) outage isn't indistinguishable
+    in logs/behaviour from a genuinely bad proxy."""
     try:
         resp = await ctx.request.get(settings.us_ip_check_url, timeout=timeout_ms)
         if not resp.ok:
-            return False, None, None
+            return False, None, None, True
         data = await resp.json()
     except Exception as exc:
         _log.warning("event=ip_validation_error error=%s", redact_credentials(exc))
-        return False, None, None
+        return False, None, None, True
     ip = (data or {}).get("ip")
     country = country_from_payload(data)
-    return country == (expected_country or "").upper(), ip, country
+    return country == (expected_country or "").upper(), ip, country, False
 
 
 async def _safe_close(ctx, browser) -> None:
@@ -145,8 +163,17 @@ async def open_routed_context(
 
     max_retries = max(0, int(settings.us_route_max_retries))
     last_error: Exception | None = None
+    # Independent of the nested per-layer retry counts above (route count x
+    # per-route launch retries x IP-validation retries aren't coordinated
+    # with each other): an overall wall-clock ceiling so a persistently
+    # failing proxy can't make this run for many uncapped minutes.
+    deadline = time.monotonic() + max(0.0, settings.us_route_overall_timeout_seconds)
+    budget_exhausted = False
 
     for route in routes:
+        if time.monotonic() >= deadline:
+            budget_exhausted = True
+            break
         proxy = proxy_for_route(route)
         is_us = route in (NetworkRoute.US_PROXY, NetworkRoute.US_VPN)
         _log.info("[%s] Selected route: %s", platform_tag, route.value)
@@ -154,6 +181,9 @@ async def open_routed_context(
             _log.info("[%s] Activating US VPN fallback", platform_tag)
 
         for attempt in range(1, max_retries + 2):
+            if time.monotonic() >= deadline:
+                budget_exhausted = True
+                break
             ctx = None
             browser = None
             try:
@@ -179,7 +209,7 @@ async def open_routed_context(
                     await on_context(ctx)
 
                 if is_us and settings.us_ip_validation_enabled:
-                    ok, ip, country = await validate_context_country(
+                    ok, ip, country, check_failed = await validate_context_country(
                         ctx, settings.us_expected_country, settings.us_route_timeout * 1000)
                     # A failed check doesn't necessarily mean the route itself is
                     # bad (a slow/flaky ipinfo.io response looks identical to a
@@ -194,17 +224,29 @@ async def open_routed_context(
                         _log.info("[%s] %s retrying IP validation (%d/%d) (ip=%s country=%s)",
                                   platform_tag, route.value, ip_attempt, ip_retries, ip, country)
                         await asyncio.sleep(min(5.0, (2 ** (ip_attempt - 1)) + random.uniform(0, 0.5)))
-                        ok, ip, country = await validate_context_country(
+                        ok, ip, country, check_failed = await validate_context_country(
                             ctx, settings.us_expected_country, settings.us_route_timeout * 1000)
-                    if not ok:
+                    if not ok and check_failed:
+                        # The check *service* never answered (not even once,
+                        # across every retry) -- distinct from a confirmed wrong
+                        # country. Abandoning every US route for a third-party
+                        # (ipinfo.io) outage would be worse than proceeding
+                        # without confirmation, so this route is accepted with a
+                        # clear warning instead of treated as a bad proxy.
+                        _log.warning(
+                            "[%s] %s IP validation service unreachable after %d attempt(s); "
+                            "proceeding without country confirmation",
+                            platform_tag, route.value, ip_attempt + 1)
+                    elif not ok:
                         _log.warning(
                             "[%s] %s IP validation failed (ip=%s country=%s expected=%s)",
                             platform_tag, route.value, ip, country, settings.us_expected_country)
                         await _safe_close(ctx, browser)
                         last_error = NetworkRouteError(f"{route.value} IP validation failed")
                         break
-                    _log.info("[%s] US IP validation successful (ip=%s country=%s)",
-                              platform_tag, ip, country)
+                    else:
+                        _log.info("[%s] US IP validation successful (ip=%s country=%s)",
+                                  platform_tag, ip, country)
                 elif route is NetworkRoute.DIRECT:
                     _log.info("[%s] Using DIRECT route (local connection)", platform_tag)
 
@@ -220,5 +262,14 @@ async def open_routed_context(
 
         if route is NetworkRoute.US_PROXY:
             _log.info("[%s] US proxy connection failed", platform_tag)
+        if budget_exhausted:
+            break
 
+    if budget_exhausted:
+        _log.warning("[%s] overall route timeout (%.0fs) exceeded", platform_tag,
+                     settings.us_route_overall_timeout_seconds)
+        raise NetworkRouteError(
+            f"{platform}: overall route timeout "
+            f"({settings.us_route_overall_timeout_seconds:.0f}s) exceeded ({last_error})"
+        )
     raise NetworkRouteError(f"{platform}: all network routes failed ({last_error})")
