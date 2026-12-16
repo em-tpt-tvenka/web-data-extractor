@@ -1,0 +1,50 @@
+import { useEffect, useState } from "react";
+import { BellIcon, TrendUpIcon } from "./icons.jsx";
+
+export default function Header() {
+  const [healthy, setHealthy] = useState(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetch("/health")
+      .then((r) => r.json())
+      .then((d) => !cancelled && setHealthy(d.status === "ok"))
+      .catch(() => !cancelled && setHealthy(false));
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  return (
+    <header className="flex items-center justify-between bg-lavender/40 border-b border-violet/20 px-8 py-5">
+      <div className="flex items-center gap-3">
+        <div className="w-11 h-11 rounded-2xl bg-violet/20 flex items-center justify-center text-plum">
+          <TrendUpIcon width={22} height={22} />
+        </div>
+        <div>
+          <h1 className="text-xl font-bold leading-tight text-plum">DATAVANTIS AI</h1>
+          <p className="text-[11px] tracking-widest text-plum/60 font-medium">
+            DATA INTELLIGENCE PLATFORM
+          </p>
+        </div>
+      </div>
+      <div className="flex items-center gap-4">
+        <span
+          className={`text-[11px] font-semibold px-2.5 py-1 rounded-full ${
+            healthy === null
+              ? "bg-plum/10 text-plum/50"
+              : healthy
+              ? "bg-emerald-100 text-emerald-700"
+              : "bg-red-100 text-red-700"
+          }`}
+          title="Live /health check"
+        >
+          {healthy === null ? "CHECKING" : healthy ? "API ONLINE" : "API DOWN"}
+        </span>
+        <button className="text-plum/60 hover:text-plum" aria-label="Notifications">
+          <BellIcon />
+        </button>
+      </div>
+    </header>
+  );
+}
