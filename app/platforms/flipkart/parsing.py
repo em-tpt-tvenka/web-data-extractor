@@ -120,7 +120,19 @@ def group_offers(block: str, start_regex: str, min_segments: int = 1) -> list:
     # bogus one-segment offer with no bank/card info. Every real bank/EMI/loan
     # tile carries at least one more segment, so min_segments filters it out
     # without affecting genuine single-segment offers (min_segments=1 default).
-    return [o for o in dict.fromkeys(offers) if o and o.count(" | ") + 1 >= min_segments]
+    # A "₹0 off" tile is a section heading ("₹0 off | No Cost EMI offers"),
+    # never a real offer.
+    return [o for o in dict.fromkeys(offers)
+            if o and o.count(" | ") + 1 >= min_segments and not re.match(r"₹\s*0\s*off\b", o, re.I)]
+
+
+def tidy_variant_attributes(attrs: dict) -> dict:
+    """Drop the swatch label "Variant" ("128 GB + 6 GB") when RAM and Storage
+    are already known separately: it repeats them, and Flipkart shows it on
+    only some colours, so variants of the same phone got different keys."""
+    if attrs.get("Variant") and attrs.get("RAM") and attrs.get("Storage"):
+        return {k: v for k, v in attrs.items() if k != "Variant"}
+    return attrs
 
 
 def weighted_average(breakdown: dict):
@@ -182,22 +194,25 @@ def parse_posted_date(text: str):
         return None
 
 
+# Lines where the spec block ends. Footer/navigation phrases must be the WHOLE
+# line, so a spec value that merely starts with "Trending..." or "Privacy..."
+# does not cut the remaining specs off (F-L5).
 SPEC_STOP_PATTERNS = [
     re.compile(r"^similar products\b", re.I),
-    re.compile(r"^trending\b", re.I),
+    re.compile(r"^trending(?:\s+(?:searches|products|now|stores|brands))?$", re.I),
     re.compile(r"^more about\b", re.I),
     re.compile(r"^ratings?\s*(?:&|and)\s*reviews\b", re.I),
     re.compile(r"^customer ratings\b", re.I),
     re.compile(r"^questions?\s*(?:&|and)\s*answers\b", re.I),
     re.compile(r"^safe and secure\b", re.I),
-    re.compile(r"^about us\b", re.I),
-    re.compile(r"^contact us\b", re.I),
+    re.compile(r"^about us$", re.I),
+    re.compile(r"^contact us$", re.I),
     re.compile(r"^flipkart internet\b", re.I),
-    re.compile(r"^terms of use\b", re.I),
-    re.compile(r"^privacy\b", re.I),
+    re.compile(r"^terms of use$", re.I),
+    re.compile(r"^privacy(?: policy)?$", re.I),
     re.compile(r"^hang on, loading content\b", re.I),
-    re.compile(r"^consumer policy\b", re.I),
-    re.compile(r"^group companies\b", re.I),
+    re.compile(r"^consumer policy$", re.I),
+    re.compile(r"^group companies$", re.I),
     re.compile(r"^help center\b", re.I),
     re.compile(r"^become a seller\b", re.I),
     re.compile(r"^©\s*\d{4}", re.I),
@@ -422,6 +437,8 @@ def parse_reviews(text: str) -> list:
 
         reviews.append({
             "reviewer_name": name,
+            # Only used to tell same-named reviewers apart (review_key).
+            "reviewer_location": location,
             "rating": rating,
             "title": title,
             "review_text": body,
@@ -490,9 +507,18 @@ def is_login_redirect(url: str | None) -> bool:
 
 
 def review_key(r: dict) -> tuple:
-    """Identity of a parsed review across pages and sort orders."""
-    return (r.get("reviewer_name"), r.get("rating"), r.get("title"), (r.get("review_text") or "")[:80],
-            r.get("posted_relative"), r.get("helpful_count"))
+    """Identity of a parsed review across pages and sort orders. Flipkart
+    shows no review id, so this combines everything the review card shows
+    that does not change between sort orders (F-C1): besides name, rating,
+    title, opening text, date and helpful count, also the reviewer's place
+    ("Certified Buyer, Chennai"), the not-helpful count and the variant the
+    review is for - so two short, generic reviews ("Good product", ★5) from
+    two "Flipkart Customer"s are no longer merged into one. The text stays an
+    80-character prefix on purpose: a longer review can be served truncated
+    on one page and expanded on another, and must still match itself."""
+    return (r.get("reviewer_name"), r.get("reviewer_location"), r.get("rating"), r.get("title"),
+            (r.get("review_text") or "")[:80], r.get("posted_relative"), r.get("helpful_count"),
+            r.get("not_helpful_count"), r.get("variant_text"))
 
 
 def review_coverage(available, extracted, listings: list[dict], blocked: bool = False) -> dict:
@@ -541,15 +567,21 @@ def price_from_text(text: str) -> dict:
     if not m:
         return out
     out["discount"] = f"{m.group(1) or m.group(2)}%"
-    window = head[max(0, m.start() - 160): m.end() + 160]
-    window = re.sub(r"(?:Extra\s*)?₹\s*[\d,]+\s*off", " ", window, flags=re.I)
-    nums = [to_number(x) for x in re.findall(r"₹\s*([\d,]{3,})", window)]
-    nums = sorted({n for n in nums if n})
+    start = max(0, m.start() - 160)
+    window = head[start: m.end() + 160]
+    marker = m.start() - start  # where the discount marker sits in the window
+    # Blank "₹500 off" amounts out (same length, so positions stay valid).
+    window = re.sub(r"(?:Extra\s*)?₹\s*[\d,]+\s*off", lambda x: " " * len(x.group(0)), window, flags=re.I)
+    found = [(to_number(x.group(1)), x.start()) for x in re.finditer(r"₹\s*([\d,]{3,})", window)]
+    found = [(n, pos) for n, pos in found if n]
+    nums = sorted({n for n, _ in found})
     if len(nums) >= 2:
         mrp = nums[-1]
-        # Ignore add-ons/EMI fees that are tiny fractions (< 25%) of the MRP when a higher price exists
-        valid_selling = [n for n in nums[:-1] if n >= mrp * 0.25]
-        selling = valid_selling[0] if valid_selling else nums[0]
+        # Ignore add-ons/EMI fees that are tiny fractions (< 25%) of the MRP;
+        # of the rest, the price printed closest to the discount marker is the
+        # selling price it belongs to (F-M6), not simply the first one.
+        candidates = [(n, pos) for n, pos in found if mrp * 0.25 <= n < mrp]
+        selling = (min(candidates, key=lambda c: abs(c[1] - marker))[0] if candidates else nums[0])
         out["mrp"], out["selling"] = mrp, selling
     return out
 
@@ -738,8 +770,11 @@ def attach_review_media(reviews: list, cards: list) -> tuple:
     """Merge per-review images/videos extracted from the DOM review cards into
     the text-parsed ``reviews`` of the SAME page. A card is matched to a review
     by reviewer name plus the review's title or body text appearing in the
-    card's text (both are rendered inside the card). Each card and each review
-    are matched at most once. Returns (images_added, videos_added, matched)."""
+    card's text (both are rendered inside the card). Every candidate review is
+    scored by how much of its text the card contains; the best one wins, and
+    when two reviews score the same the card is left unassigned rather than
+    guessed (F-H3). Each card and each review are matched at most once.
+    Returns (images_added, videos_added, matched)."""
     imgs_added = vids_added = matched = 0
     used: set = set()
     for card in cards or []:
@@ -748,21 +783,28 @@ def attach_review_media(reviews: list, cards: list) -> tuple:
         if not imgs and not vids:
             continue
         cnorm = _media_norm(card.get("text"))
-        hit = None
+        scored = []
         for idx, r in enumerate(reviews):
             if idx in used:
                 continue
             name = _media_norm(r.get("reviewer_name"))
-            body = _media_norm(r.get("review_text"))[:30]
+            if not (name and len(name) >= 3 and name in cnorm):
+                continue
+            body = _media_norm(r.get("review_text"))[:80]
             title = _media_norm(r.get("title"))
-            if (name and len(name) >= 3 and name in cnorm
-                    and ((body and body in cnorm)
-                         or (title and len(title) >= 3 and title in cnorm))):
-                hit = (idx, r)
-                break
-        if hit is None:
+            score = 0
+            if body and body in cnorm:
+                score += len(body)
+            if title and len(title) >= 3 and title in cnorm:
+                score += len(title)
+            if score:
+                scored.append((score, idx, r))
+        if not scored:
             continue
-        idx, r = hit
+        scored.sort(key=lambda t: t[0], reverse=True)
+        if len(scored) > 1 and scored[0][0] == scored[1][0]:
+            continue  # two reviews fit equally well: do not guess
+        _, idx, r = scored[0]
         used.add(idx)
         matched += 1
         if imgs:

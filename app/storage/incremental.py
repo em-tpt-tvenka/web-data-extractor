@@ -70,8 +70,17 @@ class IncrementalStore:
 
     # ── engine hook: resume ─────────────────────────────────────────────
 
-    async def product_completed(self, platform: str, product_id: str) -> bool:
-        doc = await self.db["products"].find_one({"_id": f"{platform}:{product_id}"}, {"last_seen_at": 1})
+    async def product_completed(self, platform: str, product_id: str, signature: str | None = None) -> bool:
+        """True when ``product_id`` was finished recently (within
+        resume_hours). With ``signature`` (a hash of the job's collection
+        settings, see FlipkartEngine.resume_signature), only a run with the
+        SAME settings counts: the products collection alone cannot tell
+        whether a different review sort/window/price filter was used."""
+        if signature is not None:
+            doc = await self.db["resume_state"].find_one(
+                {"_id": f"{platform}:{product_id}:{signature}"}, {"last_seen_at": 1})
+        else:
+            doc = await self.db["products"].find_one({"_id": f"{platform}:{product_id}"}, {"last_seen_at": 1})
         if not doc or not doc.get("last_seen_at"):
             return False
         try:
@@ -81,6 +90,15 @@ class IncrementalStore:
         if seen.tzinfo is None:
             seen = seen.replace(tzinfo=timezone.utc)
         return _now() - seen <= timedelta(hours=self.resume_hours)
+
+    async def mark_completed(self, platform: str, product_id: str, signature: str) -> None:
+        """Record that ``product_id`` was finished under these settings
+        (called by _flush once the product's data is written)."""
+        await self.db["resume_state"].update_one(
+            {"_id": f"{platform}:{product_id}:{signature}"},
+            {"$set": {"platform": platform, "product_id": product_id, "signature": signature,
+                      "last_seen_at": _now().isoformat()}},
+            upsert=True)
 
     # ── engine hook: incremental storage ────────────────────────────────
 
@@ -139,5 +157,10 @@ class IncrementalStore:
             self.flushed.update(r.source.source_item_id for r in recs)
             self.unique_stored[pid] = await self.db["reviews"].count_documents(
                 {"platform": platform, "product_id": pid})
+            if model.get("resume_signature"):
+                try:
+                    await self.mark_completed(platform, pid, model["resume_signature"])
+                except Exception as exc:
+                    _log.warning("event=resume_mark_failed product_id=%s error=%s", pid, exc)
         _log.info("event=incremental_flush products=%d reviews=%d batch=%d",
                   len(batch), sum(len(r.reviews or []) for r in records), self.batches_written)

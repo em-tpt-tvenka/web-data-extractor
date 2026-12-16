@@ -1,9 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import itertools
+import json
+import math
 import random
 import re
+import time
+from pathlib import Path
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from urllib.parse import quote_plus
@@ -54,6 +59,14 @@ _VARIANT_MAX_DEPTH = 3
 _VARIANT_MAX_TOTAL = 24
 
 
+class _LaunchedBeforeWindow(Exception):
+    """The product has a review older than EngineConfig.launched_after."""
+
+    def __init__(self, oldest: date) -> None:
+        super().__init__(f"review from {oldest}")
+        self.oldest = oldest
+
+
 @dataclass
 class EngineConfig:
     search_text: str
@@ -77,6 +90,14 @@ class EngineConfig:
     # older than this; the other sort orders are not date-ordered and are
     # never early-stopped by it.
     review_window_start: date | None = None
+    # Only keep products LAUNCHED on/after this date (the job's date_range).
+    # Flipkart shows no launch date, so a product counts as launched before
+    # it when any of its reviews is older: it was already on sale then.
+    # Products with no dated review are kept. None = no product-date filter.
+    launched_after: date | None = None
+    # With launched_after set, search collects up to this many times
+    # max_products candidates, so products rejected as too old are replaced.
+    launch_filter_candidate_factor: int = 5
     review_retries: int = 3           # retries of a page Flipkart redirected to /login
     review_retry_backoff: float = 4.0  # seconds, doubled per retry
     search_page_retries: int = 3      # retries of a failed/blocked search-results page
@@ -88,6 +109,11 @@ class EngineConfig:
     # how many of ONE product's other real variants are visited in parallel,
     # in new tabs of the same browser context.
     variant_detail_concurrency: int = 2
+    # Time budget (seconds) for crawling other variants' pages, shared by ALL
+    # products of one job (F-M7). Once used up, the remaining products keep
+    # only their own listing as variant data instead of opening up to
+    # _VARIANT_MAX_TOTAL more pages each. None = no budget.
+    variant_crawl_budget_seconds: float | None = 600
     headless: bool = False
     browser_channel: str = "chrome"
     chrome_profile_dir: str | None = None
@@ -101,17 +127,46 @@ class FlipkartEngine:
         self.pages_processed = 0
         self.reviews_incomplete = 0
         self.review_listings_failed = 0
+        self.products_too_old = 0  # rejected: reviews older than launched_after
+        # Listings skipped because they share an already-scraped product's
+        # review pool (another colour of the same phone), see _same_review_pool.
+        self.duplicate_listings_skipped = 0
+        self._scraped_pools: list[tuple] = []  # (variant ids, (ratings, reviews), product id)
+        self.search_empty_unclassified = False  # page 1 showed no results, cause unknown (F-H1)
+        self.variant_crawl_seconds = 0.0          # time spent crawling variant pages (F-M7)
+        self.variant_crawls_skipped = 0           # products whose variant crawl the budget skipped
         self.hooks = None  # optional incremental-storage/resume hooks, see app.storage.incremental
         self.emit_filter = None  # adapter post-filter: products it would drop are not stored
 
+    def resume_signature(self) -> str:
+        """Short hash of every setting that changes WHAT is collected for a
+        product (F-H4). Resume only skips a product an earlier run finished
+        with the same settings: a product scraped yesterday with a different
+        review sort, date window, price range or verified-only switch is
+        scraped again instead of being silently skipped."""
+        cfg = self.cfg
+        parts = {
+            "search_text": cfg.search_text.lower().strip(),
+            "min_price": cfg.min_price, "max_price": cfg.max_price,
+            "exclude_keywords": sorted(k.lower() for k in cfg.exclude_keywords if k),
+            "sort_by": cfg.sort_by, "include_sponsored": cfg.include_sponsored,
+            "fetch_reviews": cfg.fetch_reviews, "review_sort": cfg.review_sort,
+            "verified_purchase_only": cfg.verified_purchase_only,
+            "review_window_start": cfg.review_window_start.isoformat() if cfg.review_window_start else None,
+            "launched_after": cfg.launched_after.isoformat() if cfg.launched_after else None,
+        }
+        raw = json.dumps(parts, sort_keys=True, default=str)
+        return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
     async def _already_completed(self, product_id: str) -> bool:
-        """Resume: a product an earlier run finished (recently) is not
-        scraped again; its data is already stored. Mirrors Amazon's
-        AmazonEngine._already_completed exactly."""
+        """Resume: a product an earlier run finished (recently) WITH THE SAME
+        settings (see resume_signature) is not scraped again; its data is
+        already stored."""
         if self.hooks is None:
             return False
         try:
-            done = await self.hooks.product_completed("flipkart", product_id)
+            done = await self.hooks.product_completed("flipkart", product_id,
+                                                      signature=self.resume_signature())
         except Exception as exc:
             _log.warning("event=resume_check_failed product_id=%s error=%s", product_id, exc)
             return False
@@ -127,6 +182,9 @@ class FlipkartEngine:
         try:
             if self.emit_filter is not None and not self.emit_filter(model):
                 return
+            # Stored with the product: the store records it as finished under
+            # these settings only once its data is actually written.
+            model["resume_signature"] = self.resume_signature()
             await self.hooks.product_scraped("flipkart", model)
         except Exception as exc:
             _log.warning("event=incremental_store_failed product_id=%s error=%s",
@@ -150,26 +208,43 @@ class FlipkartEngine:
             _log.info("event=browser_launching mode=%s channel=%s headless=%s",
                       mode, cfg.browser_channel, cfg.headless)
 
+            # One user agent for the whole run (F-L2): the first launch and the
+            # Chrome fallback must present the same browser identity.
+            ua = random_user_agent(UA)
+            # The non-persistent launch creates a Browser object that must be
+            # closed at the end too (F-C2): closing only the context leaked one
+            # Chrome process per job.
+            launched: dict = {}
+
             async def _do_launch():
                 if cfg.chrome_profile_dir:
                     return await pw.chromium.launch_persistent_context(
                         cfg.chrome_profile_dir, channel=cfg.browser_channel,
-                        headless=cfg.headless, args=launch_args, user_agent=random_user_agent(UA),
+                        headless=cfg.headless, args=launch_args, user_agent=ua,
                         locale="en-IN", viewport=viewport, proxy=proxy_settings())
                 browser_ = await pw.chromium.launch(
                     headless=cfg.headless, channel=cfg.browser_channel, args=launch_args,
                     proxy=proxy_settings())
-                return await browser_.new_context(user_agent=random_user_agent(UA), locale="en-IN", viewport=viewport)
+                launched["browser"] = browser_
+                try:
+                    return await browser_.new_context(user_agent=ua, locale="en-IN", viewport=viewport)
+                except Exception:
+                    launched.pop("browser", None)
+                    await browser_.close()
+                    raise
 
             try:
                 ctx = await with_chrome_fallback(
                     _do_launch, platform="flipkart", pw=pw, profile_dir=cfg.chrome_profile_dir,
-                    headless=cfg.headless, user_agent=random_user_agent(UA), locale="en-IN",
+                    headless=cfg.headless, user_agent=ua, locale="en-IN",
                     proxy=proxy_settings(), viewport=viewport, extra_args=launch_args,
                 )
             except Exception as exc:
                 _log.error("event=browser_launch_failed error=%s", exc)
                 raise
+            # None for a persistent profile and for the direct-Chrome fallback,
+            # whose context.close() already ends its own Chrome process.
+            browser = launched.get("browser")
             await ctx.add_init_script(_STEALTH)
             _log.info("event=browser_launched mode=%s", mode)
 
@@ -186,6 +261,7 @@ class FlipkartEngine:
                         data = await self._scrape_product(ctx, page, item)
                         if data:
                             data["variant_details"] = await self._scrape_all_variant_details(ctx, data)
+                            self._remember_pool(data)
                             models.append(data)
                             await self._emit(data)
                             _log.info("event=product_done id=%s reviews=%d variants=%d",
@@ -222,12 +298,31 @@ class FlipkartEngine:
         sort = _SEARCH_SORT.get(self.cfg.sort_by, "relevance")
         params = f"q={quote_plus(self.cfg.search_text)}&sort={sort}&page={page_no}"
         if self.cfg.min_price is not None:
-            params += f"&p%5B%5D=facets.price_range.from%3D{int(self.cfg.min_price)}"
+            # Round outwards (F-M4): int() truncated 999.9 to 999, so a max
+            # price of 999.9 excluded a product priced 999.50.
+            params += f"&p%5B%5D=facets.price_range.from%3D{math.floor(self.cfg.min_price)}"
         if self.cfg.max_price is not None:
-            params += f"&p%5B%5D=facets.price_range.to%3D{int(self.cfg.max_price)}"
+            params += f"&p%5B%5D=facets.price_range.to%3D{math.ceil(self.cfg.max_price)}"
         return f"{base}/search?{params}"
 
-    async def _load_search_page(self, page, url: str, attempts: int | None = None) -> tuple[list, bool]:
+    async def _save_debug(self, page, tag: str) -> None:
+        """Save the page's HTML and a screenshot to debug_dir/flipkart/ so an
+        unexplained page (F-H1) can be looked at afterwards (F-L1: debug_dir
+        was configured but never used). Never fails the run."""
+        if not self.cfg.debug_dir:
+            return
+        try:
+            folder = Path(self.cfg.debug_dir) / "flipkart"
+            folder.mkdir(parents=True, exist_ok=True)
+            stem = folder / f"{tag}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+            stem.with_suffix(".html").write_text(await page.content(), encoding="utf-8")
+            await page.screenshot(path=str(stem.with_suffix(".png")), full_page=True)
+            _log.info("event=debug_saved path=%s", stem)
+        except Exception as exc:
+            _log.debug("event=debug_save_failed tag=%s error=%s", tag, exc)
+
+    async def _load_search_page(self, page, url: str, attempts: int | None = None,
+                                expect_results: bool = False) -> tuple[list, bool]:
         """Load one search-results page with retries. A one-off navigation
         error or bot-check challenge must not silently zero out the whole
         job: confirmed live that a single failed/blocked attempt on page 1
@@ -236,8 +331,16 @@ class FlipkartEngine:
         search succeeded moments later on a fresh attempt - i.e. a transient
         failure, not a real "no results" or a code regression. Returns
         (results, blocked); blocked=True only once every attempt either
-        errored or hit the block-page check."""
+        errored or hit the block-page check.
+
+        ``expect_results`` (page 1): an empty page that is not a recognised
+        block page is also retried (F-H1) - a page that did not finish
+        rendering, or an unknown interstitial, looks exactly like "no
+        results". If it stays empty, that is logged as a warning, the page is
+        saved to debug_dir and ``search_empty_unclassified`` is set so the job
+        reports it, instead of ending silently with 0 products."""
         attempts = attempts if attempts is not None else self.cfg.search_page_retries
+        empty_tries = 0
         for attempt in range(1, attempts + 1):
             try:
                 await page.goto(url, wait_until="domcontentloaded", timeout=self.cfg.nav_timeout_ms)
@@ -249,11 +352,27 @@ class FlipkartEngine:
                     _log.warning("event=search_page_blocked attempt=%d/%d url=%s", attempt, attempts, url[:110])
                     await page.wait_for_timeout(2500 * attempt)
                     continue
-                return await self._ev(page, scripts.JS_SEARCH_RESULTS, []) or [], False
+                results = await self._ev(page, scripts.JS_SEARCH_RESULTS, []) or []
+                if results or not expect_results:
+                    return results, False
+                empty_tries += 1
+                if re.search(r"sorry,? no results found|no results found for", body, re.I):
+                    return [], False  # Flipkart's own "no results" page: a real empty search
+                _log.warning("event=search_page_empty_unclassified attempt=%d/%d url=%s",
+                             attempt, attempts, url[:110])
+                await page.wait_for_timeout(2500 * attempt)
             except Exception as exc:
                 _log.warning("event=search_page_failed attempt=%d/%d url=%s error=%s",
                              attempt, attempts, url[:110], exc)
                 await page.wait_for_timeout(2000 * attempt)
+        if empty_tries:
+            # At least one attempt loaded a page that was neither results, nor
+            # a block page, nor "no results": report it, do not call it blocked.
+            self.search_empty_unclassified = True
+            _log.warning("event=search_empty_unclassified url=%s", url[:110])
+            await self._save_debug(page, "search_empty")
+            return [], False
+        await self._save_debug(page, "search_blocked")
         return [], True
 
     async def _search(self, ctx) -> list[dict]:
@@ -261,12 +380,21 @@ class FlipkartEngine:
         page_limit = cfg.max_pages if cfg.max_pages > 0 else 10
         excludes = [k.lower() for k in cfg.exclude_keywords if k]
         found: dict[str, dict] = {}
+        # Older products are dropped later (launched_after), so look at more
+        # candidates than max_products to still end up with enough.
+        want = cfg.max_products
+        # Candidates can also be skipped as another colour of a phone already
+        # scraped (same review pool), so always look a little further.
+        if want > 0:
+            want *= 2
+        if want > 0 and cfg.launched_after is not None:
+            want *= max(1, cfg.launch_filter_candidate_factor)
         page = await ctx.new_page()
         try:
             for page_no in range(1, page_limit + 1):
                 url = self._search_url(page_no)
                 _log.info("event=search_page page=%d url=%s", page_no, url[:110])
-                results, blocked = await self._load_search_page(page, url)
+                results, blocked = await self._load_search_page(page, url, expect_results=page_no == 1)
                 if blocked:
                     _log.warning("event=search_blocked page=%d", page_no)
                     break
@@ -283,10 +411,10 @@ class FlipkartEngine:
                         continue
                     found[pid] = r
                     added += 1
-                    if cfg.max_products > 0 and len(found) >= cfg.max_products:
+                    if want > 0 and len(found) >= want:
                         break
                 _log.info("event=search_extract page=%d found=%d total=%d", page_no, added, len(found))
-                if cfg.max_products > 0 and len(found) >= cfg.max_products:
+                if want > 0 and len(found) >= want:
                     break
                 if not results:
                     break
@@ -304,18 +432,8 @@ class FlipkartEngine:
         reviews after this) and, unchanged, to independently visit another
         real variant's own page (``_scrape_variant_details``), which
         deliberately does not re-scrape reviews for every variant."""
-        cfg = self.cfg
         url = item["url"]
-        await page.goto(url, wait_until="domcontentloaded", timeout=cfg.nav_timeout_ms)
-        await page.wait_for_timeout(2500)
-        await self._dismiss_login(page)
-        try:
-            await page.wait_for_load_state("networkidle", timeout=6000)
-        except Exception:
-            pass
-        await self._scroll_page(page)
-        await self._expand_sections(page)
-        await page.wait_for_timeout(600)
+        await self._open_product_page(page, url)
 
         text = await self._inner_text(page)
         if access_challenge.classify_text(text).blocked:
@@ -353,7 +471,12 @@ class FlipkartEngine:
         data["price"] = self._build_price(await self._ev(page, scripts.JS_PRICES, {}) or {}, clean_text, offer)
         data["ratings"] = self._build_ratings(agg, text)
         data["offers"] = self._build_offers(clean_text)
-        await self._fill_emi_offers(page, data["offers"])
+        if not await self._fill_emi_offers(page, data["offers"]):
+            # The EMI view could not be switched back (F-M1): the DOM reads
+            # below (highlights, specs, media, variants) would otherwise run
+            # against the EMI panel state. Reload the product page first.
+            _log.warning("event=emi_toggle_not_reverted url=%s reloading=1", url[:90])
+            await self._open_product_page(page, url)
         data["delivery"], data["seller"], data["warranty_and_policies"] = self._build_logistics(clean_text)
 
         # Real product-highlight bullets only. Do NOT fall back to the marketing
@@ -377,6 +500,20 @@ class FlipkartEngine:
         data["sibling_links"] = await self._ev(page, scripts.JS_SIBLING_LINKS, []) or []
         return data
 
+    async def _open_product_page(self, page: Page, url: str) -> None:
+        """Load a product page and bring it to the state the extraction
+        expects: popups closed, lazy sections loaded and expanded."""
+        await page.goto(url, wait_until="domcontentloaded", timeout=self.cfg.nav_timeout_ms)
+        await page.wait_for_timeout(2500)
+        await self._dismiss_login(page)
+        try:
+            await page.wait_for_load_state("networkidle", timeout=6000)
+        except Exception:
+            pass
+        await self._scroll_page(page)
+        await self._expand_sections(page)
+        await page.wait_for_timeout(600)
+
     def _passes_filters(self, data: dict) -> bool:
         """Model-match / accessory-listing check, run right after product-
         detail extraction and before the (expensive) review scrape -- moved
@@ -386,15 +523,10 @@ class FlipkartEngine:
         still, at discovery time in _search(). Mirrors the adapter's own
         _passes_filters exactly, which still runs afterwards as a defensive
         fallback (e.g. for direct engine use with no search configured)."""
-        cfg = self.cfg
-        if cfg.search is None:
+        if self.cfg.search is None:
             return True
-        product_name = data.get("product_name")
-        if not common.matches_requested_model(product_name, cfg.search):
-            return False  # a different model/generation than the one requested
-        if common.is_accessory_listing(product_name, cfg.search):
-            return False  # case/charger/screen-guard listing, not the product itself
-        return True
+        # One shared rule for engine and adapter (F-M3), so they cannot drift.
+        return common.is_requested_product(data.get("product_name"), self.cfg.search)
 
     async def _scrape_product(self, ctx, page: Page, item: dict) -> dict | None:
         cfg = self.cfg
@@ -402,6 +534,12 @@ class FlipkartEngine:
         if data is None:
             return None
         if not self._passes_filters(data):
+            return None
+        twin = self._same_review_pool(data)
+        if twin:
+            self.duplicate_listings_skipped += 1
+            _log.info("event=product_skipped_same_review_pool id=%s same_as=%s",
+                      data.get("product_id") or data.get("item_id"), twin)
             return None
 
         data["review_summary"] = {}
@@ -411,9 +549,64 @@ class FlipkartEngine:
                 summary, reviews = await self._scrape_reviews(ctx, page, data["url"])
                 data["review_summary"] = summary
                 data["reviews"] = reviews
+            except _LaunchedBeforeWindow as exc:
+                self._reject_too_old(data, exc.oldest)
+                return None
             except Exception as exc:
                 _log.error("event=reviews_failed url=%s error=%s", item["url"][:90], exc)
+            if cfg.launched_after is not None:
+                oldest = self._oldest_review_date(data["reviews"])
+                if oldest is not None and oldest < cfg.launched_after:
+                    self._reject_too_old(data, oldest)
+                    return None
         return data
+
+    @staticmethod
+    def _pool_signature(data: dict) -> tuple | None:
+        r = data.get("ratings") or {}
+        if r.get("total_ratings") is None or r.get("total_reviews") is None:
+            return None
+        return (r["total_ratings"], r["total_reviews"])
+
+    def _remember_pool(self, data: dict) -> None:
+        sig = self._pool_signature(data)
+        if sig is None:
+            return
+        pid = data.get("product_id") or data.get("item_id")
+        pids = {pid} | {v.get("platform_variant_id") for v in data.get("variant_details") or []}
+        self._scraped_pools.append((pids, sig, pid))
+
+    def _same_review_pool(self, data: dict) -> str | None:
+        """Flipkart shows ONE review pool for all colours of the same
+        RAM/storage option: confirmed live, two colour listings of one phone
+        returned 501 of 502 identical reviews. A listing that is a variant of
+        a product already scraped in this job AND shows exactly the same
+        rating and review counts is that same pool, so scraping it again
+        only stores the same reviews twice. Returns the earlier product's id."""
+        sig = self._pool_signature(data)
+        if sig is None:
+            return None
+        pid = data.get("product_id") or data.get("item_id")
+        for pids, other_sig, other_pid in self._scraped_pools:
+            if pid in pids and sig == other_sig:
+                return other_pid
+        return None
+
+    @staticmethod
+    def _oldest_review_date(reviews: list) -> date | None:
+        dates = []
+        for r in reviews or []:
+            try:
+                dates.append(date.fromisoformat(str(r.get("posted_date"))[:10]))
+            except (TypeError, ValueError):
+                continue
+        return min(dates) if dates else None
+
+    def _reject_too_old(self, data: dict, oldest: date) -> None:
+        self.products_too_old += 1
+        _log.info("event=product_rejected_launched_before_window id=%s name=%r oldest_review=%s "
+                  "launched_after=%s", data.get("product_id") or data.get("item_id"),
+                  (data.get("product_name") or "")[:60], oldest, self.cfg.launched_after)
 
     async def _crawl_variant_details(self, ctx, parent_product_id: str | None,
                                      seed_combinations: list[dict]) -> list[dict]:
@@ -468,7 +661,7 @@ class FlipkartEngine:
                     # The variant's own spec table is the most reliable
                     # attribute source; merge it in alongside the sibling link.
                     own_attrs = parsing.attributes_from_specs(parsed.get("specifications_flat") or {})
-                    merged = {**attrs, **own_attrs}
+                    merged = parsing.tidy_variant_attributes({**attrs, **own_attrs})
                     base["attributes"] = merged
                     base["variant_name"] = ", ".join(f"{k}: {v}" for k, v in merged.items())
                     ratings = parsed.get("ratings") or {}
@@ -500,7 +693,9 @@ class FlipkartEngine:
 
         depth = 0
         while frontier and depth < _VARIANT_MAX_DEPTH and len(visited) < _VARIANT_MAX_TOTAL:
-            batch = list(frontier.values())
+            # Never start more pages than the cap allows (F-M2): the cap used
+            # to be checked only after a whole batch had already been visited.
+            batch = list(frontier.values())[:max(0, _VARIANT_MAX_TOTAL - len(visited))]
             frontier = {}
             for base, discovered in await asyncio.gather(*[_visit(c) for c in batch]):
                 visited[base["platform_variant_id"]] = base
@@ -540,11 +735,24 @@ class FlipkartEngine:
                 entry["attributes"] = {**entry.get("attributes", {}), **c.get("attributes", {})}
                 entry.setdefault("product_url", c["product_url"])
 
-            variant_details = await self._crawl_variant_details(ctx, parent_pid, list(by_pid.values()))
+            budget = self.cfg.variant_crawl_budget_seconds
+            if by_pid and budget is not None and self.variant_crawl_seconds >= budget:
+                self.variant_crawls_skipped += 1
+                _log.warning("event=variant_crawl_skipped product_id=%s variants=%d reason=budget "
+                             "used=%.0fs budget=%.0fs", parent_pid, len(by_pid),
+                             self.variant_crawl_seconds, budget)
+                variant_details = []
+            else:
+                started = time.monotonic()
+                try:
+                    variant_details = await self._crawl_variant_details(ctx, parent_pid, list(by_pid.values()))
+                finally:
+                    self.variant_crawl_seconds += time.monotonic() - started
 
             own_combo = next((c for c in combos if c.get("platform_variant_id") == parent_pid), None)
             parent_spec_attrs = parsing.attributes_from_specs(data.get("specifications_flat") or {})
-            parent_attrs = {**(own_combo or {}).get("attributes", {}), **parent_spec_attrs}
+            parent_attrs = parsing.tidy_variant_attributes(
+                {**(own_combo or {}).get("attributes", {}), **parent_spec_attrs})
             if parent_attrs:
                 ratings = data.get("ratings") or {}
                 variant_details.insert(0, {
@@ -606,9 +814,17 @@ class FlipkartEngine:
         rating_count = agg.get("ratingCount")
         review_count = agg.get("reviewCount")
         if not rating:
-            m = re.search(r"(\d\.\d)\s*★?\s*\n?\s*\|?\s*([\d,]+)", text)
-            if m:
-                rating, rating_count = m.group(1), m.group(2)
+            # Fallback when the page has no JSON-LD rating (F-H2). The old
+            # pattern took ANY "d.d" followed by a number ("6.7 inch | 128",
+            # "4.5 GHz ... 2,000"), so a spec value became the product rating.
+            # Now the number must be followed by the word "Ratings", or be
+            # marked by a star; and only 1.0-5.0 is accepted.
+            for pat in (r"\b([1-5]\.\d)\s*★?\s*\n?\s*\|?\s*([\d,]+)\s+Ratings?\b",
+                        r"\b([1-5]\.\d)\s*★\s*\n?\s*\|?\s*([\d,]+)\b"):
+                m = re.search(pat, text, re.I)
+                if m and 1.0 <= float(m.group(1)) <= 5.0:
+                    rating, rating_count = m.group(1), m.group(2)
+                    break
         m = re.search(r"([\d,]+)\s+Ratings?\s*(?:&|and)\s*([\d,]+)\s+Reviews?", text, re.I)
         if m:
             rating_count, review_count = m.group(1), m.group(2)
@@ -650,7 +866,7 @@ class FlipkartEngine:
         offers["coupon_mentioned"] = bool(re.search(r"\bcoupon\b", text, re.I))
         return offers
 
-    async def _fill_emi_offers(self, page: Page, offers: dict) -> None:
+    async def _fill_emi_offers(self, page: Page, offers: dict) -> bool:
         """Flipkart renders EMI/instant-loan tiles in the SAME panel as bank
         offers, swapped in only after "View EMI offers" is clicked (confirmed
         live: clicking it replaces the "Bank offers" header/tiles in place,
@@ -659,27 +875,40 @@ class FlipkartEngine:
         have EMI plans. _build_offers() already ran against the pre-click
         text (so bank_offers is correct); here we toggle to the EMI view,
         parse that text for EMI/instant-loan tiles only, then toggle back so
-        the page is left in its original state for the rest of scraping."""
+        the page is left in its original state for the rest of scraping.
+
+        Returns False when the EMI view was opened but could not be switched
+        back (verified by "View EMI offers" being visible again), so the
+        caller can reload the page (F-M1); True otherwise."""
+        clicked = False
         try:
             toggle = page.get_by_text(re.compile(r"^View EMI offers$", re.I))
             if not await toggle.count():
-                return
+                return True
             el = toggle.first
             if not await el.is_visible():
-                return
+                return True
             await el.scroll_into_view_if_needed(timeout=1500)
             await el.click(timeout=2000)
+            clicked = True
             await page.wait_for_timeout(500)
             emi_text = (await self._inner_text(page)).split("Digital plans with this product")[0]
             fresh = self._build_offers(emi_text)
             offers["emi_offers"] = fresh["emi_offers"]
             offers["instant_loan_offers"] = fresh["instant_loan_offers"]
+            # "No Cost EMI" is only written on the EMI tiles, which were not
+            # on the page when the flag was first computed.
+            offers["no_cost_emi_mentioned"] = (offers.get("no_cost_emi_mentioned")
+                                               or fresh["no_cost_emi_mentioned"])
             back = page.get_by_text(re.compile(r"^View non-EMI offers$", re.I))
             if await back.count():
                 await back.first.click(timeout=2000)
                 await page.wait_for_timeout(300)
+            again = page.get_by_text(re.compile(r"^View EMI offers$", re.I))
+            return bool(await again.count()) and await again.first.is_visible()
         except Exception as exc:
             _log.warning("event=emi_offers_fetch_failed error=%s", exc)
+            return not clicked
 
     def _build_logistics(self, text: str):
         deliv = re.search(r"Delivery by\s*([^\n]+)", text)
@@ -723,6 +952,9 @@ class FlipkartEngine:
                 for name, rows in text_specs.items():
                     if name not in specs:
                         specs[name] = rows
+        # The variant picker ("Available Variants: 128 GB + 6 GB, ...") is
+        # read by the spec scan too; it is not a specification of this SKU.
+        specs = {k: v for k, v in specs.items() if k.strip().lower() != "available variants"}
         return {
             "specifications": specs,
             "specifications_flat": parsing.flatten_specs(specs),
@@ -733,6 +965,15 @@ class FlipkartEngine:
         review_url = parsing.build_review_url(product_url)
         await self._load_review_page(page, review_url)
         text = await self._inner_text(page)
+
+        if self.cfg.launched_after is not None:
+            # Cheap early check on the first review page (most helpful first,
+            # which for an older product are usually its early reviews):
+            # skip the full 4-listing review crawl for a product that was
+            # already on sale before the window.
+            oldest = self._oldest_review_date(parsing.parse_reviews(text))
+            if oldest is not None and oldest < self.cfg.launched_after:
+                raise _LaunchedBeforeWindow(oldest)
 
         summary = parsing.parse_review_summary(text)
         summary["aspect_ratings"] = await self._scrape_aspects(page)
@@ -759,9 +1000,9 @@ class FlipkartEngine:
                 info["stop"] = info["stop"] or "collected all reported reviews"
                 break
             url = parsing.with_page(base, p)
-            page_text = await self._open_review_page(page, url)
+            page_text, failure = await self._open_review_page(page, url)
             if page_text is None:
-                info["failed"], info["stop"] = True, f"redirected to login on page {p}"
+                info["failed"], info["stop"] = True, f"{failure} on page {p}"
                 self.review_listings_failed += 1
                 break
             if access_challenge.classify_text(page_text).blocked:
@@ -895,24 +1136,49 @@ class FlipkartEngine:
             _log.info("event=review_media cards_with_media=%d matched=%d images=%d videos=%d",
                       len(cards), matched, imgs, vids)
 
-    async def _open_review_page(self, page: Page, url: str) -> str | None:
+    async def _open_review_page(self, page: Page, url: str) -> tuple[str | None, str | None]:
         """Load a review page, retrying with back-off when Flipkart redirects
-        it to /login (intermittent; the same page loads on retry). Returns the
-        page text, or None when every attempt was redirected."""
+        it to /login (intermittent; the same page loads on retry) or the
+        navigation fails. Returns (page_text, None) on success, else
+        (None, reason).
+
+        F-M5: a failed navigation used to be treated like success whenever
+        the tab was not on /login - the tab still showed the PREVIOUS page,
+        whose reviews were then parsed again as this page's. Now the text is
+        only used when the navigation itself succeeded (or, after an aborted
+        navigation, the tab really is on the requested page), and the reason
+        reported is the real one, not always "redirected to login"."""
+        reason = "redirected to login"
         for attempt in range(self.cfg.review_retries + 1):
+            nav_ok = True
             try:
                 await self._load_review_page(page, url)
-            except Exception as exc:  # aborted navigation = redirect in flight
-                _log.debug("event=review_page_goto_error url=%s error=%s", url[-60:], exc)
+            except Exception as exc:
+                nav_ok = False
+                _log.warning("event=review_page_goto_error attempt=%d url=%s error=%s",
+                             attempt + 1, url[-60:], str(exc)[:150])
                 await page.wait_for_timeout(1500)
-            if not parsing.is_login_redirect(page.url):
-                return await self._inner_text(page)
+            if parsing.is_login_redirect(page.url):
+                reason = "redirected to login"
+            elif nav_ok or self._same_review_page(page.url, url):
+                return await self._inner_text(page), None
+            else:
+                reason = "page failed to load"
             if attempt < self.cfg.review_retries:
                 delay = self.cfg.review_retry_backoff * (2 ** attempt)
-                _log.info("event=review_login_redirect url=%s retry_in=%.0fs", url[-60:], delay)
+                _log.info("event=review_page_retry reason=%r url=%s retry_in=%.0fs", reason, url[-60:], delay)
                 await asyncio.sleep(delay)
-        _log.warning("event=review_page_login_required url=%s", url[-60:])
-        return None
+        _log.warning("event=review_page_failed reason=%r url=%s", reason, url[-60:])
+        return None, reason
+
+    @staticmethod
+    def _same_review_page(current: str, target: str) -> bool:
+        """True when the tab's URL is the requested review page (same path
+        and page number), used after an aborted navigation."""
+        def norm(u: str):
+            m = re.search(r"[?&]page=(\d+)", u or "")
+            return (u or "").split("?")[0].rstrip("/"), m.group(1) if m else "1"
+        return bool(current) and norm(current) == norm(target)
 
     async def _apply_sort(self, page: Page, review_url: str) -> str:
         sort = self.cfg.review_sort
