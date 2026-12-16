@@ -14,15 +14,13 @@ import {
   ECOMMERCE_PLATFORMS,
   SOCIAL_PLATFORMS,
 } from "../api/platforms.js";
-import { createScrapeJob, DATE_RANGE_TYPES } from "../api/scraping.js";
+import { createScrapeJob } from "../api/scraping.js";
 import { trackJob } from "../lib/jobTracker.js";
+import { DATE_RANGE_GROUPS, resolveDateRange } from "../lib/dateRange.js";
 
-const DATE_RANGE_LABELS = {
-  last_1_year: "Last 1 year",
-  last_2_years: "Last 2 years",
-  monthly: "Monthly",
-  quarterly: "Quarterly",
-};
+function todayISO() {
+  return new Date().toISOString().slice(0, 10);
+}
 
 export default function NewExtraction() {
   const navigate = useNavigate();
@@ -39,7 +37,9 @@ export default function NewExtraction() {
   const [marketplace, setMarketplace] = useState("");
   const [maxProducts, setMaxProducts] = useState(20);
   const [maxPages, setMaxPages] = useState(1);
-  const [dateRangeType, setDateRangeType] = useState("last_1_year");
+  const [dateRangeSelection, setDateRangeSelection] = useState("last_1_year");
+  const [customStart, setCustomStart] = useState("");
+  const [customEnd, setCustomEnd] = useState(todayISO());
   const [formats, setFormats] = useState(["json", "excel"]);
   const [platformValues, setPlatformValues] = useState({});
 
@@ -92,7 +92,7 @@ export default function NewExtraction() {
         marketplace,
         maxProducts: Number(maxProducts) || 20,
         maxPages: Number(maxPages),
-        dateRangeType,
+        dateRange: resolveDateRange(dateRangeSelection, customStart, customEnd),
         formats,
         platformOptions: platformValues,
       });
@@ -199,16 +199,49 @@ export default function NewExtraction() {
               value={marketplace}
               onChange={setMarketplace}
             />
-            <FormField
-              field={{
-                name: "date_range",
-                label: "Date range",
-                type: "enum",
-                options: DATE_RANGE_TYPES.map((d) => ({ value: d, label: DATE_RANGE_LABELS[d] })),
-              }}
-              value={dateRangeType}
-              onChange={setDateRangeType}
-            />
+            <div className="mb-4">
+              <label className="block text-sm font-medium text-plum mb-1">Date range</label>
+              <select
+                value={dateRangeSelection}
+                onChange={(e) => setDateRangeSelection(e.target.value)}
+                className="w-full rounded-lg border border-violet/25 bg-white px-3 py-2 text-sm text-plum focus:outline-none focus:ring-2 focus:ring-violet/40"
+              >
+                {DATE_RANGE_GROUPS.map((group) => (
+                  <optgroup key={group.label} label={group.label}>
+                    {group.options.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </optgroup>
+                ))}
+              </select>
+            </div>
+            {dateRangeSelection === "custom" && (
+              <div className="grid grid-cols-2 gap-4 mb-4">
+                <div>
+                  <label className="block text-sm font-medium text-plum mb-1">Start date</label>
+                  <input
+                    type="date"
+                    value={customStart}
+                    max={customEnd || undefined}
+                    onChange={(e) => setCustomStart(e.target.value)}
+                    className="w-full rounded-lg border border-violet/25 bg-white px-3 py-2 text-sm text-plum focus:outline-none focus:ring-2 focus:ring-violet/40"
+                  />
+                </div>
+                <div>
+                  <label className="block text-sm font-medium text-plum mb-1">End date</label>
+                  <input
+                    type="date"
+                    value={customEnd}
+                    min={customStart || undefined}
+                    max={todayISO()}
+                    onChange={(e) => setCustomEnd(e.target.value)}
+                    className="w-full rounded-lg border border-violet/25 bg-white px-3 py-2 text-sm text-plum focus:outline-none focus:ring-2 focus:ring-violet/40"
+                  />
+                </div>
+              </div>
+            )}
           </div>
         </Card>
 
@@ -271,7 +304,16 @@ export default function NewExtraction() {
           <p className="text-sm text-coral mb-4">Could not start the job: {submitError}</p>
         )}
 
-        <Button type="submit" disabled={submitting || !product || !platform} className="w-full justify-center py-3">
+        <Button
+          type="submit"
+          disabled={
+            submitting ||
+            !product ||
+            !platform ||
+            (dateRangeSelection === "custom" && (!customStart || !customEnd))
+          }
+          className="w-full justify-center py-3"
+        >
           {submitting ? "Starting extraction…" : "Start Extraction"}
         </Button>
       </form>

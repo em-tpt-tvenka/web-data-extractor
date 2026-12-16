@@ -1,8 +1,5 @@
 import { post } from "./client";
 
-const DATE_RANGE_TYPES = ["last_1_year", "last_2_years", "monthly", "quarterly"];
-export { DATE_RANGE_TYPES };
-
 /**
  * One generic job-creation path for every platform (e-commerce and social
  * alike): POST /scraping/jobs accepts the full Platform enum, so this avoids
@@ -22,7 +19,7 @@ export function createScrapeJob({
   excludeKeywords,
   maxProducts,
   maxPages,
-  dateRangeType,
+  dateRange,
   formats,
   platformOptions,
 }) {
@@ -43,7 +40,7 @@ export function createScrapeJob({
     scraping_options: {
       max_products: maxProducts || 20,
       max_pages: maxPages ?? 1,
-      date_range: { type: dateRangeType || "last_1_year" },
+      date_range: dateRange || { type: "last_1_year" },
     },
     output_options: { formats: formats?.length ? formats : ["json"] },
     platform_options: platformOptions && Object.keys(platformOptions).length

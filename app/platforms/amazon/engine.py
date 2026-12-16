@@ -1283,7 +1283,7 @@ class AmazonEngine:
                 sem = asyncio.Semaphore(max(1, cfg.detail_concurrency))
                 url: str | None = build_search_url(cfg, 1)
                 for page_num in range(1, page_limit + 1):
-                    if url is None or len(models) >= cfg.max_products:
+                    if url is None or (cfg.max_products > 0 and len(models) >= cfg.max_products):
                         break
                     _log.info("event=page_start page=%d url=%s", page_num, url[:120])
                     try:
@@ -1304,12 +1304,12 @@ class AmazonEngine:
 
                     async def _one(card):
                         async with sem:
-                            if len(models) >= cfg.max_products or self.aborted:
+                            if (cfg.max_products > 0 and len(models) >= cfg.max_products) or self.aborted:
                                 return
                             if await self._already_completed(card["asin"]):
                                 return
                             m = await self._scrape_product(ctx, card)
-                            if m and len(models) < cfg.max_products:
+                            if m and (cfg.max_products <= 0 or len(models) < cfg.max_products):
                                 models.append(m)
                                 await self._emit(m)
 

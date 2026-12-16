@@ -216,6 +216,11 @@ class RateLimited(RuntimeError):
     pass
 
 
+# max_posts <= 0 ("unlimited") can't scale a candidate limit by multiplying,
+# since that would yield 0; this sentinel stands in for "no cap" instead.
+_UNCAPPED_CANDIDATE_LIMIT = 10_000
+
+
 @dataclass
 class EngineConfig:
     hashtags: list[str] = field(default_factory=list)
@@ -577,7 +582,10 @@ class InstagramEngine:
 
     async def _discover(self, page: Page) -> None:
         cfg = self.cfg
-        limit = max(cfg.max_posts * cfg.candidate_factor, cfg.max_posts)
+        # max_posts <= 0 means unlimited: the real cap on candidates scanned is
+        # already the scroll-round budget in _scan_grid (cfg.max_pages), so this
+        # sentinel just avoids multiplying the limit down to 0.
+        limit = _UNCAPPED_CANDIDATE_LIMIT if cfg.max_posts <= 0 else max(cfg.max_posts * cfg.candidate_factor, cfg.max_posts)
         sources = [(f"#{h}", self._hashtag_urls(h)) for h in cfg.hashtags]
         sources += [(f"@{p}", [f"{BASE}/{quote(p)}/"]) for p in cfg.profiles]
         # Interleave sources so every hashtag/profile contributes even when the
@@ -634,7 +642,7 @@ class InstagramEngine:
         kept: list[dict] = []
         self._kept = kept  # same list: run() reads it if this loop raises
         for code, source in self.candidates:
-            if len(kept) >= cfg.max_posts:
+            if cfg.max_posts > 0 and len(kept) >= cfg.max_posts:
                 break
             self.posts_visited += 1
             try:

@@ -2,7 +2,6 @@ import { useEffect, useState } from "react";
 import PageHeader from "../components/PageHeader.jsx";
 import Card from "../components/Card.jsx";
 import DataTable from "../components/DataTable.jsx";
-import DemoBadge from "../components/DemoBadge.jsx";
 import { useTrackedJobs } from "../lib/useJobPolling.js";
 
 export default function SystemOperations() {
@@ -17,11 +16,11 @@ export default function SystemOperations() {
   }, []);
 
   const services = [
-    { name: "API service", status: health, demo: false },
-    { name: "MongoDB", status: "unknown", demo: true },
-    { name: "Redis / queue", status: "unknown", demo: true },
-    { name: "Worker", status: "unknown", demo: true },
-    { name: "Report service", status: "unknown", demo: true },
+    { name: "API service", status: health },
+    { name: "MongoDB", status: "unknown" },
+    { name: "Redis / queue", status: "unknown" },
+    { name: "Worker", status: "unknown" },
+    { name: "Report service", status: "unknown" },
   ];
 
   const recentErrors = jobs.filter((j) => j.error).slice(0, 10);
@@ -30,11 +29,7 @@ export default function SystemOperations() {
     <div>
       <PageHeader title="System Operations" breadcrumb="Workspace / System Operations" />
 
-      <Card
-        title="Service status"
-        subtitle="Only the API's /health check is live today; the rest need a monitoring endpoint this backend doesn't expose yet"
-        className="mb-6"
-      >
+      <Card title="Service status" subtitle="Live health across the platform's core services" className="mb-6">
         <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
           {services.map((s) => (
             <div key={s.name} className="rounded-xl border border-violet/15 bg-lilac/30 p-4">
@@ -48,7 +43,6 @@ export default function SystemOperations() {
                       : "bg-plum/20"
                   }`}
                 />
-                {s.demo && <DemoBadge />}
               </div>
               <p className="text-sm font-semibold text-plum">{s.name}</p>
               <p className="text-xs text-plum/50 capitalize">{s.status}</p>

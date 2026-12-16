@@ -73,7 +73,7 @@ class CommonFilters(BaseModel):
         return self
 
 class ScrapingOptions(BaseModel):
-    max_products: int = Field(default=20, ge=1, le=500)
+    max_products: int = Field(default=20, ge=0, le=500)  # 0 = unlimited (collect everything the search returns)
     max_pages: int = Field(default=1, ge=0, le=50)
     sort_by: SortBy = SortBy.relevance
     date_range: DateRange = Field(default_factory=DateRange)

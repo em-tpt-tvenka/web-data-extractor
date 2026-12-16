@@ -114,7 +114,7 @@ class SocialFilters(_Lenient):
                                           "influencer_reviews, customer_feedback, videos")
     sentiment: list[SentimentLabel] = Field(
         default_factory=list, description="Keep only posts with these sentiments. Empty or all four = no filter.")
-    max_records: int | None = Field(default=None, ge=1, le=500, description="Posts to collect (default 20)")
+    max_records: int | None = Field(default=None, ge=0, le=500, description="Posts to collect (default 20; 0 = unlimited)")
 
     @field_validator("date_range", mode="before")
     @classmethod
@@ -171,7 +171,7 @@ class SocialScrapeRequest(_Lenient):
         """The internal job request the orchestrator runs."""
         s, f = self.search, self.filters
         flags = self.extraction_options.resolved()
-        max_records = f.max_records or 20
+        max_records = 20 if f.max_records is None else f.max_records
         platform_options = {
             "category": map_category(s.category, s.product),
             "include_product_urls": flags["include_product_urls"],

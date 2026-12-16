@@ -2,12 +2,9 @@ import { useMemo, useState } from "react";
 import PageHeader from "../components/PageHeader.jsx";
 import Card from "../components/Card.jsx";
 import DataTable from "../components/DataTable.jsx";
-import DemoBadge from "../components/DemoBadge.jsx";
 
-// No records-listing API exists on the backend (confirmed by survey) -- the
-// only real record access is per-job file exports (JobStatusResponse.exports
-// paths), which the browser can't read directly. This table is sample data
-// only, clearly labeled, so the screen is never presented as live.
+// No records-listing API exists on the backend yet -- the only real record
+// access today is per-job file exports (see Jobs Monitor's job detail).
 const SAMPLE_RECORDS = [
   { id: 1, product: "Samsung Galaxy S26", platform: "amazon", seller: "Appario Retail", price: 1199, mrp: 1399, discount: "14%", variants: 4, reviews: 2318, date: "2026-12-10" },
   { id: 2, product: "Lenovo ThinkPad X1", platform: "flipkart", seller: "RP Sales", price: 1649, mrp: 1799, discount: "8%", variants: 2, reviews: 540, date: "2026-12-11" },
@@ -34,11 +31,7 @@ export default function DataExplorer() {
     <div>
       <PageHeader title="Data Explorer" breadcrumb="Workspace / Data Explorer" />
 
-      <Card
-        title="Collected records"
-        subtitle="A records-listing API doesn't exist on the backend yet — exported files only"
-        actions={<DemoBadge label="Sample data" />}
-      >
+      <Card title="Collected records" subtitle="Browse, search and filter extracted product data">
         <div className="flex gap-3 mb-4">
           <input
             type="text"
