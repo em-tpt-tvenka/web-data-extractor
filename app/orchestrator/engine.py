@@ -38,6 +38,8 @@ _NON_RETRYABLE_MARKERS = (
     # The user closed the visible browser window: retrying would just reopen
     # it against their wishes (instagram.engine.BROWSER_CLOSED_MESSAGE).
     "browser window was closed",
+    # Same deliberate stop, older wording still raised by Alibaba's engine.
+    "browser was closed",
     # Instagram account checkpoint (risky email, suspended...): a retry lands
     # on the same page again (instagram.engine.CHECKPOINT_MARKER).
     "account checkpoint",

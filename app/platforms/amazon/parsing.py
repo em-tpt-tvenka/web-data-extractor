@@ -989,18 +989,38 @@ def review_keywords(reviews: list[dict], exclude: set[str] = frozenset(), limit:
 
 
 def review_key(r: dict):
-    """Duplicate key for a review: Amazon's own id, else a Flipkart-style
-    composite of the visible fields."""
-    return r.get("review_id") or (r.get("reviewer_name"), r.get("rating"), r.get("title"),
-                                  (r.get("review_text") or "")[:80], r.get("posted_date"))
+    """Duplicate key for a review: Amazon's own id, else a composite of the
+    visible fields. Many reviewers share the display name "Amazon Customer",
+    so the fallback uses the full text plus the reviewed variant and country
+    (not just the first 80 characters): two different reviews only collapse
+    when everything visible about them is identical."""
+    if r.get("review_id"):
+        return r["review_id"]
+    text = " ".join((r.get("review_text") or "").split())
+    return (r.get("reviewer_name"), r.get("rating"), r.get("title"), text,
+            r.get("posted_date"), r.get("variant"), r.get("reviewer_location"))
+
+
+def is_content_key(key) -> bool:
+    """True for the fallback (no review id) key of ``review_key``."""
+    return isinstance(key, tuple)
 
 
 def merge_reviews(*lists: list[dict]) -> list[dict]:
     """The same review can appear on the product page (often truncated) and on a
     review page (complete). Keep one copy per review, filling empty fields from
     the other copy and preferring the longer text."""
+    return merge_reviews_counted(*lists)[0]
+
+
+def merge_reviews_counted(*lists: list[dict]) -> tuple[list[dict], int]:
+    """``merge_reviews`` plus how many reviews WITHOUT an Amazon review id
+    were merged into another because all their visible fields matched; those
+    merges are reported (review_summary.reviews_merged_by_content) rather
+    than silently lowering the review count."""
     merged: dict = {}
     order: list = []
+    content_merges = 0
     for lst in lists:
         for r in lst:
             key = review_key(r)
@@ -1008,6 +1028,8 @@ def merge_reviews(*lists: list[dict]) -> list[dict]:
                 merged[key] = dict(r)
                 order.append(key)
                 continue
+            if is_content_key(key):
+                content_merges += 1
             cur = merged[key]
             for f, v in r.items():
                 if v in (None, [], "", False):
@@ -1015,7 +1037,7 @@ def merge_reviews(*lists: list[dict]) -> list[dict]:
                 if cur.get(f) in (None, [], "", False) or \
                         (f == "review_text" and len(v) > len(cur.get(f) or "")):
                     cur[f] = v
-    return [merged[k] for k in order]
+    return [merged[k] for k in order], content_merges
 
 
 # ── Product page: everything ─────────────────────────────────────────────────
