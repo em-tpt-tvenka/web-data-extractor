@@ -13,8 +13,20 @@ function fmtTime(iso) {
   return new Date(iso).toLocaleString();
 }
 
+function jobWarnings(job) {
+  const warnings = job?.execution_meta?.warnings;
+  return Array.isArray(warnings) ? warnings.filter(Boolean) : [];
+}
+
+function jobBadgeDetail(job) {
+  const items = [];
+  if (job?.error) items.push({ label: "error", text: job.error });
+  items.push(...jobWarnings(job).map((w) => ({ label: "warning", text: w })));
+  return items.length ? items : undefined;
+}
+
 export default function JobsMonitor() {
-  const jobs = useTrackedJobs();
+  const { jobs } = useTrackedJobs();
   const [selected, setSelected] = useState(null);
   const [cancelling, setCancelling] = useState(null);
 
@@ -47,7 +59,11 @@ export default function JobsMonitor() {
           columns={[
             { key: "label", label: "Job" },
             { key: "platform", label: "Platform", render: (r) => <span className="capitalize">{r.platform}</span> },
-            { key: "status", label: "Status", render: (r) => <Badge status={r.status} /> },
+            {
+              key: "status",
+              label: "Status",
+              render: (r) => <Badge status={r.status} title={jobBadgeDetail(r)} />,
+            },
             {
               key: "progress",
               label: "Progress",
@@ -92,7 +108,7 @@ export default function JobsMonitor() {
           <div className="grid grid-cols-2 gap-4 text-sm">
             <div>
               <div className="text-plum/50">Status</div>
-              <Badge status={selectedJob.status} />
+              <Badge status={selectedJob.status} title={jobBadgeDetail(selectedJob)} />
             </div>
             <div>
               <div className="text-plum/50">Platform</div>
@@ -112,14 +128,12 @@ export default function JobsMonitor() {
                 <div className="font-medium text-coral">{selectedJob.error}</div>
               </div>
             )}
-            {selectedJob.exports && Object.keys(selectedJob.exports).length > 0 && (
+            {jobWarnings(selectedJob).length > 0 && (
               <div className="col-span-2">
-                <div className="text-plum/50 mb-1">Exports</div>
-                <ul className="list-disc list-inside">
-                  {Object.entries(selectedJob.exports).map(([fmt, path]) => (
-                    <li key={fmt} className="font-mono text-xs">
-                      {fmt}: {path}
-                    </li>
+                <div className="text-plum/50 mb-1">Warnings</div>
+                <ul className="list-disc list-inside space-y-0.5">
+                  {jobWarnings(selectedJob).map((w, i) => (
+                    <li key={i} className="text-amber-700">{w}</li>
                   ))}
                 </ul>
               </div>

@@ -3,6 +3,7 @@ import PageHeader from "../components/PageHeader.jsx";
 import Card from "../components/Card.jsx";
 import DataTable from "../components/DataTable.jsx";
 import Button from "../components/Button.jsx";
+import Tooltip from "../components/Tooltip.jsx";
 import {
   listPendingChallenges,
   resolveChallenge,
@@ -16,6 +17,17 @@ function waitingFor(detectedAt) {
   const ms = Date.now() - new Date(detectedAt).getTime();
   const minutes = Math.max(0, Math.round(ms / 60000));
   return minutes < 60 ? `${minutes}m` : `${Math.round(minutes / 60)}h ${minutes % 60}m`;
+}
+
+function DetailText({ value, detail }) {
+  if (!detail || !detail.length) return <span>{value}</span>;
+  return (
+    <Tooltip content={detail}>
+      <span className="cursor-help underline decoration-dotted decoration-plum/40 underline-offset-4">
+        {value}
+      </span>
+    </Tooltip>
+  );
 }
 
 export default function CaptchaAccess() {
@@ -71,7 +83,19 @@ export default function CaptchaAccess() {
             { key: "platform", label: "Platform", render: (r) => <span className="capitalize">{r.platform}</span> },
             { key: "job_id", label: "Job" },
             { key: "challenge_type", label: "Challenge type" },
-            { key: "state", label: "State" },
+            {
+              key: "state",
+              label: "State",
+              render: (r) => (
+                <DetailText
+                  value={r.state}
+                  detail={[
+                    r.reason && { label: "reason", text: r.reason },
+                    r.notes && { label: "notes", text: r.notes },
+                  ].filter(Boolean)}
+                />
+              ),
+            },
             { key: "detected_at", label: "Waiting", render: (r) => waitingFor(r.detected_at) },
             {
               key: "actions",
@@ -107,8 +131,32 @@ export default function CaptchaAccess() {
           columns={[
             { key: "platform", label: "Platform", render: (r) => <span className="capitalize">{r.platform}</span> },
             { key: "status", label: "Status" },
-            { key: "anomaly_type", label: "Type" },
-            { key: "severity", label: "Severity" },
+            {
+              key: "anomaly_type",
+              label: "Type",
+              render: (r) => (
+                <DetailText
+                  value={r.anomaly_type}
+                  detail={[
+                    r.evidence && { label: "evidence", text: r.evidence },
+                    r.expected_value && { label: "expected", text: String(r.expected_value) },
+                    r.observed_value && { label: "observed", text: String(r.observed_value) },
+                  ].filter(Boolean)}
+                />
+              ),
+            },
+            {
+              key: "severity",
+              label: "Severity",
+              render: (r) => (
+                <DetailText
+                  value={r.severity}
+                  detail={[
+                    r.recommended_action && { label: "action", text: r.recommended_action },
+                  ].filter(Boolean)}
+                />
+              ),
+            },
             {
               key: "actions",
               label: "",

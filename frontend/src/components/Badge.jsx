@@ -1,3 +1,5 @@
+import Tooltip from "./Tooltip.jsx";
+
 const STATUS_STYLES = {
   pending: "bg-plum/10 text-plum/70",
   queued: "bg-plum/10 text-plum/70",
@@ -9,6 +11,13 @@ const STATUS_STYLES = {
   network_error: "bg-red-100 text-red-700",
   failed: "bg-red-100 text-red-700",
   cancelled: "bg-plum/10 text-plum/60",
+  data_processing: "bg-sky-100 text-sky-700",
+  analytics_running: "bg-sky-100 text-sky-700",
+  summary_saved: "bg-sky-100 text-sky-700",
+  llm_generating: "bg-sky-100 text-sky-700",
+  validating: "bg-sky-100 text-sky-700",
+  generating_files: "bg-sky-100 text-sky-700",
+  partially_completed: "bg-amber-100 text-amber-700",
 };
 
 const STATUS_LABELS = {
@@ -22,9 +31,16 @@ const STATUS_LABELS = {
   network_error: "Network Error",
   failed: "Failed",
   cancelled: "Cancelled",
+  data_processing: "Processing Data",
+  analytics_running: "Running Analytics",
+  summary_saved: "Summary Saved",
+  llm_generating: "Generating Insights",
+  validating: "Validating",
+  generating_files: "Generating Files",
+  partially_completed: "Partially Completed",
 };
 
-export default function Badge({ status, children }) {
+export default function Badge({ status, children, title }) {
   if (children) {
     return (
       <span className="text-xs font-semibold px-2.5 py-1 rounded-full bg-violet/15 text-plum">
@@ -32,10 +48,14 @@ export default function Badge({ status, children }) {
       </span>
     );
   }
-  const style = STATUS_STYLES[status] || "bg-plum/10 text-plum/70";
-  return (
-    <span className={`text-xs font-semibold px-2.5 py-1 rounded-full whitespace-nowrap ${style}`}>
-      {STATUS_LABELS[status] || status}
+  const key = typeof status === "string" ? status.toLowerCase() : status;
+  const style = STATUS_STYLES[key] || "bg-plum/10 text-plum/70";
+  const pill = (
+    <span
+      className={`text-xs font-semibold px-2.5 py-1 rounded-full whitespace-nowrap ${style} ${title ? "cursor-help" : ""}`}
+    >
+      {STATUS_LABELS[key] || status}
     </span>
   );
+  return title ? <Tooltip content={title}>{pill}</Tooltip> : pill;
 }

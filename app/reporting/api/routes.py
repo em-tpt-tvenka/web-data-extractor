@@ -208,3 +208,11 @@ async def download_excel(report_id: str):
         report_id, "xlsx",
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         f"{report_id}.xlsx")
+
+
+@router.get("/{report_id}/download/pptx")
+async def download_pptx(report_id: str):
+    return await _download(
+        report_id, "pptx",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        f"{report_id}.pptx")

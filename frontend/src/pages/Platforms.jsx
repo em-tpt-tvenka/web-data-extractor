@@ -4,6 +4,7 @@ import PageHeader from "../components/PageHeader.jsx";
 import Card from "../components/Card.jsx";
 import LoadingSpinner from "../components/LoadingSpinner.jsx";
 import { listPlatforms, getConfigSchema, categoryOf } from "../api/platforms.js";
+import Tooltip from "../components/Tooltip.jsx";
 
 export default function Platforms() {
   const [platforms, setPlatforms] = useState(null);
@@ -16,8 +17,8 @@ export default function Platforms() {
         try {
           const schema = await getConfigSchema(name);
           setStatusByPlatform((prev) => ({ ...prev, [name]: { ok: true, fieldCount: schema.fields.length } }));
-        } catch {
-          setStatusByPlatform((prev) => ({ ...prev, [name]: { ok: false } }));
+        } catch (err) {
+          setStatusByPlatform((prev) => ({ ...prev, [name]: { ok: false, error: err.message } }));
         }
       }
     });
@@ -54,9 +55,11 @@ export default function Platforms() {
                       </span>
                     )}
                     {status?.ok === false && (
-                      <span className="text-xs font-semibold px-2.5 py-1 rounded-full bg-red-100 text-red-700">
-                        Unavailable
-                      </span>
+                      <Tooltip content={status.error}>
+                        <span className="text-xs font-semibold px-2.5 py-1 rounded-full bg-red-100 text-red-700 cursor-help">
+                          Unavailable
+                        </span>
+                      </Tooltip>
                     )}
                   </div>
                   <p className="text-xs text-plum/50">

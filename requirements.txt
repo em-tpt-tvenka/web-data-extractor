@@ -30,6 +30,7 @@ beautifulsoup4>=4.12.0
 # Reporting engine (analytical report generation)
 reportlab>=4.1.0          # PDF generation (Platypus)
 matplotlib>=3.8.0         # charts embedded in the PDF
+python-pptx>=1.0.0        # PPTX (PowerPoint) report generation
 httpx>=0.27.0             # async HTTP client for LLM providers (optional at runtime)
 
 # Testing

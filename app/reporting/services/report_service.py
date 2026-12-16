@@ -20,6 +20,7 @@ from app.reporting.constants import ALL_SECTIONS, OutputFormat, ReportStatus
 from app.reporting.generators.chart_generator import ChartGenerator
 from app.reporting.generators.excel_generator import ExcelReportGenerator
 from app.reporting.generators.pdf_generator import PdfReportGenerator
+from app.reporting.generators.pptx_generator import PptxReportGenerator
 from app.reporting.repositories.artifact_repository import ArtifactRepository
 from app.reporting.repositories.indexes import ensure_reporting_indexes
 from app.reporting.repositories.insight_repository import InsightRepository
@@ -168,7 +169,7 @@ class ReportService:
         failures: list[str] = []
 
         charts: dict[str, bytes] = {}
-        if OutputFormat.pdf.value in formats:
+        if {OutputFormat.pdf.value, OutputFormat.pptx.value} & formats:
             try:
                 charts = await asyncio.to_thread(ChartGenerator().build_all, summary)
             except Exception as exc:  # pragma: no cover
@@ -200,6 +201,22 @@ class ReportService:
                 except Exception as exc:
                     failures.append(f"pdf: {exc}")
                     _log.exception("event=pdf_failed report_id=%s", report_id)
+
+        if OutputFormat.pptx.value in formats:
+            pptx = PptxReportGenerator()
+            if not pptx.available:
+                failures.append("pptx: python-pptx not installed")
+            else:
+                try:
+                    title = request.title or "Retail Review Analytics Report"
+                    path = await asyncio.to_thread(
+                        pptx.generate, summary, insight_dicts, charts,
+                        out_dir / "report.pptx", title)
+                    artifacts["pptx"] = path
+                    await self._save_artifact(report_id, request, "pptx", path)
+                except Exception as exc:
+                    failures.append(f"pptx: {exc}")
+                    _log.exception("event=pptx_failed report_id=%s", report_id)
 
         return artifacts, failures
 

@@ -17,7 +17,7 @@ export default function App() {
       <div className="flex-1 min-w-0 h-screen flex flex-col overflow-hidden">
         <Header />
         <div className="flex-1 overflow-y-auto">
-          <main className="px-8 py-8 max-w-6xl">
+          <main className="px-8 py-8">
             <Routes>
               <Route path="/" element={<Overview />} />
               <Route path="/new-extraction" element={<NewExtraction />} />

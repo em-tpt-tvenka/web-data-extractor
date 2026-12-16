@@ -1,5 +1,12 @@
 """PDF report via ReportLab Platypus. Imported lazily; ``available`` is False
-when ReportLab is not installed (the service then still produces Excel)."""
+when ReportLab is not installed (the service then still produces Excel).
+
+Visual design matches the reference social-listening report: a dark cover
+page, colored chevron section marks, a light-gray "What it tells the
+client:" callout under every section header, chevron-bulleted insights,
+Poppins/Carlito typography and a composed footer. ``PALETTE`` in
+constants.py is the single source of truth for every color used here.
+"""
 
 from __future__ import annotations
 
@@ -13,13 +20,16 @@ from app.reporting.constants import (
     SECTION_CATEGORY,
     SECTION_COMPLAINT,
     SECTION_EXECUTIVE_SUMMARY,
+    SECTION_INTROS,
     SECTION_RECOMMENDATIONS,
     SECTION_RISK,
+    SECTION_SCORECARD,
     SECTION_SENTIMENT,
 )
 from app.reporting.schemas.report_summary import ReportSummary
 
 _log = get_logger("reporting.pdf")
+_FONT_DIR = Path(__file__).resolve().parent.parent / "assets" / "fonts"
 
 
 class PdfReportGenerator:
@@ -31,16 +41,6 @@ class PdfReportGenerator:
             _log.warning("event=reportlab_unavailable error=%s", exc)
             self.available = False
 
-    # Document-chrome colours (headings/tables/callouts/footer); PALETTE in
-    # constants.py is for chart/brand/sentiment colours only, kept separate.
-    _NAVY = "#1B2A56"
-    _MUTED_GRAY = "#6B7280"
-    _BORDER_GRAY = "#D7DCE3"
-    _TABLE_HEADER_BG = "#EEF1F6"
-    _ROW_ALT_BG = "#F7F9FC"
-    _CALLOUT_BG = "#EAF2FB"
-    _CALLOUT_BORDER = "#B9D8F2"
-
     def _load(self) -> None:
         from reportlab.lib import colors  # noqa: PLC0415
         from reportlab.lib.enums import TA_LEFT  # noqa: PLC0415
@@ -51,21 +51,70 @@ class PdfReportGenerator:
         self._A4 = A4
         self._inch = inch
         self._mm = mm
+
+        self._fonts = {
+            "heading": "Helvetica", "heading_bold": "Helvetica-Bold",
+            "body": "Helvetica", "body_bold": "Helvetica-Bold",
+        }
+        try:
+            from reportlab.pdfbase import pdfmetrics  # noqa: PLC0415
+            from reportlab.pdfbase.pdfmetrics import registerFontFamily  # noqa: PLC0415
+            from reportlab.pdfbase.ttfonts import TTFont  # noqa: PLC0415
+            files = {
+                "Poppins-SemiBold": "Poppins-SemiBold.ttf",
+                "Poppins-Bold": "Poppins-Bold.ttf",
+                "Carlito": "Carlito-Regular.ttf",
+                "Carlito-Bold": "Carlito-Bold.ttf",
+            }
+            for name, fname in files.items():
+                path = _FONT_DIR / fname
+                if not path.exists():
+                    raise FileNotFoundError(path)
+                pdfmetrics.registerFont(TTFont(name, str(path)))
+            registerFontFamily("Carlito", normal="Carlito", bold="Carlito-Bold",
+                              italic="Carlito", boldItalic="Carlito-Bold")
+            registerFontFamily("Poppins-SemiBold", normal="Poppins-SemiBold", bold="Poppins-Bold",
+                              italic="Poppins-SemiBold", boldItalic="Poppins-Bold")
+            self._fonts = {
+                "heading": "Poppins-SemiBold", "heading_bold": "Poppins-Bold",
+                "body": "Carlito", "body_bold": "Carlito-Bold",
+            }
+        except Exception as exc:  # pragma: no cover
+            _log.warning("event=custom_fonts_unavailable error=%s", exc)
+
+        F = self._fonts
         base = getSampleStyleSheet()
-        navy = colors.HexColor(self._NAVY)
         ink = colors.HexColor(PALETTE["ink"])
+        ink_muted = colors.HexColor(PALETTE["ink_muted"])
+        white = colors.white
         self._styles = {
-            "title": ParagraphStyle("t", parent=base["Title"], textColor=navy, fontSize=24,
-                                    alignment=TA_LEFT, spaceAfter=2, leading=28),
-            "h2": ParagraphStyle("h2", parent=base["Heading2"], textColor=navy, fontSize=14,
-                                 spaceBefore=10, spaceAfter=4, keepWithNext=1),
-            "h3": ParagraphStyle("h3", parent=base["Heading3"], textColor=colors.HexColor(self._MUTED_GRAY),
-                                 fontSize=11, keepWithNext=1),
-            "body": ParagraphStyle("b", parent=base["BodyText"], fontSize=9, leading=13, textColor=ink),
-            "small": ParagraphStyle("s", parent=base["BodyText"], fontSize=7.5,
-                                    textColor=colors.HexColor(self._MUTED_GRAY)),
-            "kpi": ParagraphStyle("k", parent=base["BodyText"], fontSize=20, textColor=navy),
-            "callout": ParagraphStyle("co", parent=base["BodyText"], fontSize=8.5, leading=12, textColor=ink),
+            "cover_eyebrow": ParagraphStyle("ce", parent=base["BodyText"], fontName=F["body"],
+                                           fontSize=9, textColor=colors.HexColor("#B8BEC9"),
+                                           alignment=TA_LEFT, spaceAfter=10),
+            "cover_title": ParagraphStyle("ct", parent=base["Title"], fontName=F["heading_bold"],
+                                         fontSize=28, leading=33, textColor=white,
+                                         alignment=TA_LEFT, spaceAfter=4),
+            "cover_subtitle": ParagraphStyle("cs", parent=base["BodyText"], fontName=F["heading"],
+                                            fontSize=13, leading=18, textColor=colors.HexColor("#D7DCE3"),
+                                            spaceAfter=10),
+            "cover_body": ParagraphStyle("cb", parent=base["BodyText"], fontName=F["body"],
+                                        fontSize=9.5, leading=14, textColor=colors.HexColor("#C9CDD6")),
+            "label": ParagraphStyle("lb", parent=base["BodyText"], fontName=F["body"], fontSize=16,
+                                    leading=16, textColor=ink),
+            "h3": ParagraphStyle("h3", parent=base["Heading3"], fontName=F["heading"],
+                                 textColor=ink_muted, fontSize=11, keepWithNext=1),
+            "body": ParagraphStyle("b", parent=base["BodyText"], fontName=F["body"],
+                                   fontSize=9, leading=13, textColor=ink),
+            "bullet": ParagraphStyle("bu", parent=base["BodyText"], fontName=F["body"],
+                                     fontSize=9, leading=13.5, textColor=ink),
+            "card": ParagraphStyle("cd", parent=base["BodyText"], fontName=F["body"],
+                                   fontSize=8.5, leading=13, textColor=ink),
+            "kpi": ParagraphStyle("kp", parent=base["BodyText"], fontName=F["body"],
+                                  fontSize=9, leading=23, textColor=ink, alignment=TA_LEFT),
+            "small": ParagraphStyle("s", parent=base["BodyText"], fontName=F["body"], fontSize=7.5,
+                                    textColor=ink_muted),
+            "intro": ParagraphStyle("in", parent=base["BodyText"], fontName=F["body"],
+                                    fontSize=8.5, leading=12, textColor=ink),
         }
 
     # ── public ───────────────────────────────────────────────────────────
@@ -75,7 +124,7 @@ class PdfReportGenerator:
         if not self.available:
             raise RuntimeError("ReportLab is not installed")
         from reportlab.platypus import (  # noqa: PLC0415
-            Image, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle,
+            Image, PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle,
         )
 
         path = Path(path)
@@ -84,7 +133,12 @@ class PdfReportGenerator:
         for i in insights:
             by_section.setdefault(i.get("section"), []).append(i)
 
+        self._report_title = title
+        self._period_label = (f"{summary.filters.start_date or 'all'} to "
+                              f"{summary.filters.end_date or 'all'}")
+
         S = self._styles
+        F = self._fonts
         inch = self._inch
         story: list = []
         sec = _Counter()
@@ -98,40 +152,109 @@ class PdfReportGenerator:
         def para(text, style="body"):
             story.append(Paragraph(text, S[style]))
 
-        def heading(text):
-            story.append(Paragraph(f"{sec.next()}. {text}", S["h2"]))
+        def heading(text, intro=None):
+            n = sec.next()
+            mark = self._chevron_mark()
+            label = Paragraph(
+                f'<font color="{PALETTE["ink_muted"]}" size=8>SECTION {n:02d}</font><br/>'
+                f'<font name="{F["heading_bold"]}" color="{PALETTE["ink"]}" size=14>{_esc(text)}</font>',
+                S["label"],
+            )
+            tbl = Table([[mark, label]], colWidths=[0.3 * inch, 6.38 * inch])
+            tbl.setStyle(TableStyle([
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+                ("TOPPADDING", (0, 0), (-1, -1), 0), ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
+            ]))
+            story.append(Spacer(1, 12))
+            story.append(tbl)
+            story.append(Spacer(1, 5))
+            if intro:
+                story.append(self._section_intro(intro))
+            story.append(Spacer(1, 8))
 
         def points(section):
-            for p in by_section.get(section, []):
-                flag = "" if p.get("validation_status") == "validated" else " [unsupported]"
-                para(f"<b>{_esc(p.get('title'))}</b>{flag}", "body")
-                para(_esc(p.get("observation")), "body")
+            items = by_section.get(section, [])[:3]
+            if not items:
+                return
+            cycle = [PALETTE["coral"], PALETTE["blue"], PALETTE["green"]]
+            rows = []
+            for idx, p in enumerate(items):
+                flag = ("" if p.get("validation_status") == "validated"
+                       else f' <font color="{PALETTE["coral"]}">[unsupported]</font>')
+                text = f"<b>{_esc(p.get('title'))}:</b> {_esc(p.get('observation'))}"
                 if p.get("business_implication"):
-                    story.append(Spacer(1, 3))
-                    story.append(self._callout(f"<b>So what:</b> {_esc(p['business_implication'])}"))
-                story.append(Spacer(1, 6))
+                    text += f" {_esc(p['business_implication'])}"
+                text += flag
+                rows.append([self._bullet_mark(cycle[idx % len(cycle)]), Paragraph(text, S["bullet"])])
+            t = Table(rows, colWidths=[0.22 * inch, 6.46 * inch])
+            t.setStyle(TableStyle([
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("TOPPADDING", (0, 0), (-1, -1), 5), ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+                ("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+            ]))
+            story.append(t)
+            story.append(Spacer(1, 8))
 
+        def executive_cards(section):
+            items = by_section.get(section, [])[:6]
+            if not items:
+                return
+            cards = []
+            for i, p in enumerate(items, start=1):
+                txt = (f'<font name="{F["heading_bold"]}" size=10 color="{PALETTE["ink"]}">'
+                      f'{i}. {_esc(p.get("title"))}</font><br/><br/>{_esc(p.get("observation"))}')
+                if p.get("business_implication"):
+                    txt += (f'<br/><br/><font color="{PALETTE["ink_muted"]}">'
+                           f'<b>So what:</b> {_esc(p["business_implication"])}</font>')
+                inner = Table([[Paragraph(txt, S["card"])]], colWidths=[3.2 * inch])
+                inner.setStyle(TableStyle([
+                    ("BACKGROUND", (0, 0), (-1, -1), self._colors.HexColor(PALETTE["surface"])),
+                    ("TOPPADDING", (0, 0), (-1, -1), 10), ("BOTTOMPADDING", (0, 0), (-1, -1), 10),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 10), ("RIGHTPADDING", (0, 0), (-1, -1), 10),
+                ]))
+                cards.append(inner)
+            rows = [cards[i:i + 2] for i in range(0, len(cards), 2)]
+            if rows and len(rows[-1]) == 1:
+                rows[-1].append("")
+            grid = Table(rows, colWidths=[3.3 * inch, 3.3 * inch])
+            grid.setStyle(TableStyle([
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("TOPPADDING", (0, 0), (-1, -1), 4), ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+                ("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+            ]))
+            story.append(grid)
+            story.append(Spacer(1, 8))
+
+        # ── cover page ──────────────────────────────────────────────────
         cov = summary.data_coverage
         cov_ss = summary.sentiment_summary
-        para(title, "title")
-        para("Retail Review Analytics Report", "h3")
-        para(f"Generated from {cov.total_reviews} marketplace reviews across "
-             f"{cov.platforms} platform(s) and {cov.brands} brand(s).", "body")
-        story.append(Spacer(1, 10))
+        story.append(Spacer(1, 70))
+        story.append(Paragraph("SAMPLE REPORT &nbsp;|&nbsp; GENERATED ANALYTICS", S["cover_eyebrow"]))
+        story.append(Paragraph(_esc(title), S["cover_title"]))
+        story.append(Paragraph("Retail Review Analytics Report", S["cover_subtitle"]))
+        story.append(Spacer(1, 16))
+        story.append(Paragraph(
+            f"Generated from {cov.total_reviews} marketplace reviews across "
+            f"{cov.platforms} platform(s) and {cov.brands} brand(s). "
+            f"Period: {self._period_label}.", S["cover_body"]))
+        story.append(Spacer(1, 22))
         story.append(self._scorecard([
             ("Reviews analysed", str(cov.total_reviews)),
             ("Net sentiment", str(cov_ss.net_sentiment)),
             ("Avg rating", str(cov_ss.average_rating)),
             ("Platforms", str(cov.platforms)),
         ], col_width=1.6))
-        story.append(Spacer(1, 12))
-        story.append(self._callout(
-            f"<b>Date range:</b> {summary.filters.start_date or 'all'} to "
-            f"{summary.filters.end_date or 'all'}. All figures are computed in Python "
-            "from scraped reviews; narrative is validated against those figures."))
-        story.append(Spacer(1, 14))
+        story.append(Spacer(1, 16))
+        story.append(Paragraph(
+            "All figures are computed in Python from scraped reviews; narrative is "
+            "validated against those figures.", S["cover_body"]))
+        story.append(PageBreak())
 
-        heading("Report scope & coverage")
+        # ── body ────────────────────────────────────────────────────────
+        heading("Report scope & coverage",
+               "Exactly what is covered in the figures that follow, so every number "
+               "that follows can be read in context.")
         scope_rows = [
             ["Reviews analysed", str(cov.total_reviews)],
             ["Unique reviews", str(cov.unique_reviews)],
@@ -144,10 +267,10 @@ class PdfReportGenerator:
         story.append(self._kv_table(scope_rows))
         story.append(Spacer(1, 8))
 
-        heading("Executive summary")
-        points(SECTION_EXECUTIVE_SUMMARY)
+        heading("Executive summary", SECTION_INTROS.get(SECTION_EXECUTIVE_SUMMARY))
+        executive_cards(SECTION_EXECUTIVE_SUMMARY)
 
-        heading("KPI scorecard")
+        heading("KPI scorecard", SECTION_INTROS.get(SECTION_SCORECARD))
         ss = summary.sentiment_summary
         story.append(self._scorecard([
             ("Net sentiment", str(ss.net_sentiment)),
@@ -157,32 +280,35 @@ class PdfReportGenerator:
         ]))
         img("sentiment_donut", 3.8, 2.9)
 
-        heading("Brand comparison")
+        heading("Brand comparison", SECTION_INTROS.get(SECTION_BRAND_COMPARISON))
         if summary.brand_metrics:
             img("share_of_voice", 3.8, 2.9)
             img("brand_net_sentiment", 5.0, 3.0)
             story.append(self._brand_table(summary))
         points(SECTION_BRAND_COMPARISON)
 
-        heading("Sentiment analysis")
+        heading("Sentiment analysis", SECTION_INTROS.get(SECTION_SENTIMENT))
         img("monthly_trend", 5.4, 2.8)
         points(SECTION_SENTIMENT)
 
-        heading("Category & topic insights")
+        heading("Category & topic insights", SECTION_INTROS.get(SECTION_CATEGORY))
+        img("theme_bubbles", 4.6, 3.0)
         img("topic_bar", 5.0, 3.0)
         points(SECTION_CATEGORY)
 
-        heading("Complaint analysis")
+        heading("Complaint analysis", SECTION_INTROS.get(SECTION_COMPLAINT))
         img("complaint_bar", 5.0, 2.9)
         points(SECTION_COMPLAINT)
 
-        heading("Risk & crisis watch")
+        heading("Risk & crisis watch", SECTION_INTROS.get(SECTION_RISK))
+        img("risk_quadrant", 5.0, 3.2)
         points(SECTION_RISK)
 
-        heading("Recommendations")
+        heading("Recommendations", SECTION_INTROS.get(SECTION_RECOMMENDATIONS))
         story.append(self._reco_table(by_section.get(SECTION_RECOMMENDATIONS, [])))
 
-        heading("Appendix: methodology, definitions & data caveats")
+        heading("Appendix: methodology, definitions & data caveats",
+               "How the data was collected and scored, and how far each number can be trusted.")
         for note in summary.data_quality.notes:
             para("• " + _esc(note), "small")
         para("<b>Unsupported sections (no backing data):</b>", "small")
@@ -198,47 +324,81 @@ class PdfReportGenerator:
             leftMargin=16 * self._mm, rightMargin=16 * self._mm,
             title=title,
         )
-        doc.build(story, onFirstPage=self._footer, onLaterPages=self._footer)
+        doc.build(story, onFirstPage=self._cover_page, onLaterPages=self._footer_page)
         return str(path)
 
     # ── helpers ───────────────────────────────────────────────────────────
 
-    def _footer(self, canvas, doc) -> None:
+    def _chevron_mark(self, size=14, hues=None):
+        from reportlab.graphics.shapes import Drawing, Polygon  # noqa: PLC0415
+        hues = hues or [PALETTE["purple"], PALETTE["coral"], PALETTE["blue"]]
+        d = Drawing(size, size)
+        step = size * 0.32
+        for i, hue in enumerate(hues):
+            x0 = i * step
+            d.add(Polygon(points=[x0, size, x0, 0, x0 + size * 0.58, size / 2],
+                          fillColor=self._colors.HexColor(hue), strokeColor=None))
+        return d
+
+    def _bullet_mark(self, color):
+        from reportlab.graphics.shapes import Drawing, Polygon  # noqa: PLC0415
+        d = Drawing(9, 13)
+        d.add(Polygon(points=[0, 13, 0, 0, 8, 6.5],
+                      fillColor=self._colors.HexColor(color), strokeColor=None))
+        return d
+
+    def _cover_page(self, canvas, doc) -> None:
         canvas.saveState()
-        canvas.setStrokeColor(self._colors.HexColor(self._BORDER_GRAY))
+        w, h = self._A4
+        canvas.setFillColor(self._colors.HexColor(PALETTE["ink"]))
+        canvas.rect(0, 0, w, h, fill=1, stroke=0)
+        canvas.restoreState()
+
+    def _footer_page(self, canvas, doc) -> None:
+        c = self._colors
+        canvas.saveState()
+        canvas.setStrokeColor(c.HexColor(PALETTE["border"]))
         canvas.setLineWidth(0.5)
         canvas.line(16 * self._mm, 13 * self._mm, 194 * self._mm, 13 * self._mm)
-        canvas.setFont("Helvetica", 7)
-        canvas.setFillColor(self._colors.HexColor(self._MUTED_GRAY))
-        canvas.drawString(16 * self._mm, 9 * self._mm,
-                          "web-data-extractor · Retail Review Analytics · figures computed in Python")
-        canvas.drawRightString(194 * self._mm, 9 * self._mm, f"Page {doc.page}")
+        canvas.setFont(self._fonts["body"], 7)
+        canvas.setFillColor(c.HexColor(PALETTE["ink_muted"]))
+        left = (f"{getattr(self, '_report_title', 'Report')} | "
+               f"{getattr(self, '_period_label', 'all')} | "
+               "All figures computed from scraped reviews")
+        canvas.drawString(16 * self._mm, 9 * self._mm, left)
+        badge_w, badge_h, radius = 18 * self._mm, 6 * self._mm, 2 * self._mm
+        x = 194 * self._mm - badge_w
+        y = 6.5 * self._mm
+        canvas.setFillColor(c.HexColor(PALETTE["ink"]))
+        canvas.roundRect(x, y, badge_w, badge_h, radius, stroke=0, fill=1)
+        canvas.setFillColor(c.white)
+        canvas.setFont(self._fonts["body_bold"], 7)
+        canvas.drawCentredString(x + badge_w / 2, y + 1.9 * self._mm, f"Page {doc.page}")
         canvas.restoreState()
 
     def _table_style(self):
         from reportlab.platypus import TableStyle  # noqa: PLC0415
         c = self._colors
         return TableStyle([
-            ("BACKGROUND", (0, 0), (-1, 0), c.HexColor(self._TABLE_HEADER_BG)),
-            ("TEXTCOLOR", (0, 0), (-1, 0), c.HexColor(self._NAVY)),
-            ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+            ("BACKGROUND", (0, 0), (-1, 0), c.HexColor(PALETTE["surface"])),
+            ("TEXTCOLOR", (0, 0), (-1, 0), c.HexColor(PALETTE["ink"])),
+            ("FONTNAME", (0, 0), (-1, 0), self._fonts["body_bold"]),
+            ("FONTNAME", (0, 1), (-1, -1), self._fonts["body"]),
             ("FONTSIZE", (0, 0), (-1, -1), 8),
-            ("GRID", (0, 0), (-1, -1), 0.4, c.HexColor(self._BORDER_GRAY)),
+            ("GRID", (0, 0), (-1, -1), 0.4, c.HexColor(PALETTE["border"])),
             ("VALIGN", (0, 0), (-1, -1), "TOP"),
             ("TOPPADDING", (0, 0), (-1, -1), 5),
             ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
-            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [c.white, c.HexColor(self._ROW_ALT_BG)]),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [c.white, c.HexColor("#FAFBFC")]),
         ])
 
-    def _callout(self, text, *, width=6.68):
+    def _section_intro(self, text, *, width=6.68):
         from reportlab.platypus import Paragraph, Table, TableStyle  # noqa: PLC0415
         c = self._colors
-        border_color = c.HexColor(self._CALLOUT_BORDER)
-        t = Table([[Paragraph(text, self._styles["callout"])]], colWidths=[width * self._inch])
+        t = Table([[Paragraph(f"<b>What it tells the client:</b> {_esc(text)}", self._styles["intro"])]],
+                  colWidths=[width * self._inch])
         t.setStyle(TableStyle([
-            ("BACKGROUND", (0, 0), (-1, -1), c.HexColor(self._CALLOUT_BG)),
-            ("BOX", (0, 0), (-1, -1), 0.6, border_color),
-            ("LINEBEFORE", (0, 0), (0, -1), 2.2, border_color),
+            ("BACKGROUND", (0, 0), (-1, -1), c.HexColor(PALETTE["surface"])),
             ("TOPPADDING", (0, 0), (-1, -1), 7),
             ("BOTTOMPADDING", (0, 0), (-1, -1), 7),
             ("LEFTPADDING", (0, 0), (-1, -1), 10),
@@ -255,15 +415,19 @@ class PdfReportGenerator:
     def _scorecard(self, cells, *, col_width=1.5):
         from reportlab.platypus import Paragraph, Table, TableStyle  # noqa: PLC0415
         c = self._colors
-        row = [Paragraph(f'<font size=16 color="{self._NAVY}"><b>{v}</b></font>'
-                         f'<br/><font size=7.5 color="{self._MUTED_GRAY}">{k}</font>',
-                         self._styles["body"])
-               for k, v in cells]
+        row = []
+        for cell in cells:
+            k, v, delta = (*cell, None)[:3] if len(cell) == 2 else cell
+            txt = (f'<font name="{self._fonts["body"]}" size=7.5 color="{PALETTE["ink_muted"]}">{k}</font><br/>'
+                  f'<font name="{self._fonts["heading_bold"]}" size=18 color="{PALETTE["ink"]}">{v}</font>')
+            if delta:
+                txt += f'<br/><font size=7.5 color="{PALETTE["ink_muted"]}">{delta}</font>'
+            row.append(Paragraph(txt, self._styles["kpi"]))
         t = Table([row], colWidths=[col_width * self._inch] * len(cells))
         t.setStyle(TableStyle([
-            ("BOX", (0, 0), (-1, -1), 0.6, c.HexColor(self._BORDER_GRAY)),
-            ("INNERGRID", (0, 0), (-1, -1), 0.6, c.HexColor(self._BORDER_GRAY)),
-            ("BACKGROUND", (0, 0), (-1, -1), c.HexColor(self._TABLE_HEADER_BG)),
+            ("BOX", (0, 0), (-1, -1), 0.6, c.HexColor(PALETTE["border"])),
+            ("INNERGRID", (0, 0), (-1, -1), 0.6, c.HexColor(PALETTE["border"])),
+            ("BACKGROUND", (0, 0), (-1, -1), c.white),
             ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
             ("ALIGN", (0, 0), (-1, -1), "CENTER"),
             ("TOPPADDING", (0, 0), (-1, -1), 10),

@@ -12,12 +12,15 @@ import {
   getReportMetrics,
   pdfDownloadUrl,
   excelDownloadUrl,
+  pptxDownloadUrl,
 } from "../api/reports.js";
+
+const AVAILABLE_FORMATS = ["pdf", "pptx"];
 
 export default function AnalyticsReports() {
   const [schema, setSchema] = useState(null);
   const [reportType, setReportType] = useState("");
-  const [outputFormats, setOutputFormats] = useState(["pdf", "xlsx"]);
+  const [outputFormats, setOutputFormats] = useState(AVAILABLE_FORMATS);
   const [generating, setGenerating] = useState(false);
   const [error, setError] = useState(null);
   const [reports, setReports] = useState([]);
@@ -99,7 +102,7 @@ export default function AnalyticsReports() {
               <div>
                 <label className="block text-sm font-medium text-plum mb-1">Output formats</label>
                 <div className="flex gap-4 pt-2">
-                  {schema.output_formats.map((fmt) => (
+                  {AVAILABLE_FORMATS.map((fmt) => (
                     <label key={fmt} className="flex items-center gap-2 text-sm font-medium uppercase">
                       <input
                         type="checkbox"
@@ -127,7 +130,23 @@ export default function AnalyticsReports() {
           emptyMessage="No reports generated yet."
           columns={[
             { key: "report_type", label: "Type", render: (r) => <span className="capitalize">{(r.report_type || "").replaceAll("_", " ")}</span> },
-            { key: "status", label: "Status", render: (r) => <Badge status={r.status} /> },
+            {
+              key: "status",
+              label: "Status",
+              render: (r) => {
+                const items = [];
+                if (r.error) items.push({ label: "error", text: r.error });
+                if (r.unsupported_sections && Object.keys(r.unsupported_sections).length) {
+                  items.push(
+                    ...Object.entries(r.unsupported_sections).map(([section, reason]) => ({
+                      label: section.replaceAll("_", " "),
+                      text: reason,
+                    }))
+                  );
+                }
+                return <Badge status={r.status} title={items.length ? items : undefined} />;
+              },
+            },
             { key: "insight_count", label: "Insights" },
             {
               key: "created_at",
@@ -147,6 +166,11 @@ export default function AnalyticsReports() {
                   {r.artifacts?.excel && (
                     <a href={excelDownloadUrl(r.report_id)} target="_blank" rel="noreferrer">
                       <Button variant="secondary">Excel</Button>
+                    </a>
+                  )}
+                  {r.artifacts?.pptx && (
+                    <a href={pptxDownloadUrl(r.report_id)} target="_blank" rel="noreferrer">
+                      <Button variant="secondary">PPT</Button>
                     </a>
                   )}
                   <Button variant="ghost" onClick={() => loadMetrics(r.report_id)}>

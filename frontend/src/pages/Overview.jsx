@@ -19,7 +19,7 @@ const TERMINAL_FAILURE_STATUSES = new Set([
 
 export default function Overview() {
   const navigate = useNavigate();
-  const jobs = useTrackedJobs();
+  const { jobs } = useTrackedJobs();
   const [stats, setStats] = useState(null);
   const [statsError, setStatsError] = useState(null);
 
@@ -130,7 +130,21 @@ export default function Overview() {
           columns={[
             { key: "label", label: "Job" },
             { key: "platform", label: "Platform" },
-            { key: "status", label: "Status", render: (r) => <Badge status={r.status} /> },
+            {
+              key: "status",
+              label: "Status",
+              render: (r) => {
+                const items = [];
+                if (r.error) items.push({ label: "error", text: r.error });
+                items.push(
+                  ...(r.execution_meta?.warnings?.filter(Boolean) || []).map((w) => ({
+                    label: "warning",
+                    text: w,
+                  }))
+                );
+                return <Badge status={r.status} title={items.length ? items : undefined} />;
+              },
+            },
           ]}
           rows={recentJobs}
         />

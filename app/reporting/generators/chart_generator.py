@@ -7,12 +7,16 @@ Matplotlib is imported lazily; if it is not installed, every method returns
 from __future__ import annotations
 
 import io
+from pathlib import Path
 from typing import Any
 
 from app.core.logging import get_logger
 from app.reporting.constants import BRAND_SERIES_COLORS, PALETTE, SENTIMENT_COLORS
 
 _log = get_logger("reporting.charts")
+
+_FONT_DIR = Path(__file__).resolve().parent.parent / "assets" / "fonts"
+_CHART_FONT = "Carlito"
 
 
 def _plt():
@@ -21,7 +25,36 @@ def _plt():
     import matplotlib  # noqa: PLC0415
     matplotlib.use("Agg")
     logging.getLogger("matplotlib").setLevel(logging.WARNING)
+    import matplotlib.font_manager as fm  # noqa: PLC0415
     import matplotlib.pyplot as plt  # noqa: PLC0415
+
+    font_family = "sans-serif"
+    for ttf in ("Carlito-Regular.ttf", "Carlito-Bold.ttf"):
+        path = _FONT_DIR / ttf
+        if path.exists():
+            fm.fontManager.addfont(str(path))
+            font_family = _CHART_FONT
+
+    ink = PALETTE["ink"]
+    plt.rcParams.update({
+        "font.family": font_family,
+        "text.color": ink,
+        "axes.edgecolor": PALETTE["border"],
+        "axes.labelcolor": ink,
+        "axes.titlecolor": ink,
+        "axes.titlelocation": "left",
+        "axes.titleweight": "bold",
+        "axes.spines.top": False,
+        "axes.spines.right": False,
+        "axes.grid": True,
+        "axes.grid.axis": "y",
+        "axes.axisbelow": True,
+        "grid.color": PALETTE["surface"],
+        "grid.linewidth": 0.8,
+        "xtick.color": PALETTE["ink_muted"],
+        "ytick.color": PALETTE["ink_muted"],
+        "legend.frameon": False,
+    })
     return plt
 
 
@@ -133,6 +166,56 @@ class ChartGenerator:
         ax.tick_params(labelsize=8)
         return self._render(fig)
 
+    def theme_bubbles(self, topics: list[dict]) -> bytes | None:
+        """Bubble cloud sized by mentions, colored by dominant sentiment.
+        Approximates (not identical to) the reference report's hand-packed
+        circle-cluster look via a simple spiral layout, not true circle
+        packing."""
+        if not self.available or not topics:
+            return None
+        topics = sorted(topics, key=lambda t: t["mentions"], reverse=True)[:7]
+        max_mentions = max(t["mentions"] for t in topics) or 1
+        fig, ax = self._plt.subplots(figsize=(5.2, 3.4))
+        positions = [(0, 0), (-1.3, 0.9), (1.3, 0.9), (-1.3, -0.9), (1.3, -0.9),
+                     (-2.4, 0), (2.4, 0)]
+        for (x, y), t in zip(positions, topics):
+            size = 1800 + 7200 * (t["mentions"] / max_mentions)
+            color = SENTIMENT_COLORS.get(t.get("dominant_sentiment", "neutral"), PALETTE["neutral"])
+            ax.scatter([x], [y], s=size, color=color, alpha=0.9, edgecolors=PALETTE["white"], linewidths=1.5)
+            ax.annotate(t["theme"], (x, y), ha="center", va="center", fontsize=7.5,
+                       color=PALETTE["white"] if color != PALETTE["neutral"] else PALETTE["ink"],
+                       wrap=True)
+        ax.set_xlim(-3.4, 3.4)
+        ax.set_ylim(-2.0, 2.0)
+        ax.axis("off")
+        ax.set_title("Top themes by volume", fontsize=10, loc="left")
+        return self._render(fig)
+
+    def risk_quadrant(self, risk_items: list[dict]) -> bytes | None:
+        """Growth vs negativity scatter with MONITOR/WATCH/ESCALATE zones,
+        bubble size = volume -- the reference report's risk-watch chart."""
+        if not self.available or not risk_items:
+            return None
+        items = [r for r in risk_items if r.get("growth_qoq_pct") is not None][:8]
+        if not items:
+            return None
+        zone_color = {"escalate": PALETTE["coral"], "monitor": PALETTE["orange"], "watch": PALETTE["blue"]}
+        fig, ax = self._plt.subplots(figsize=(5.2, 3.4))
+        max_volume = max(r["volume"] for r in items) or 1
+        for r in items:
+            size = 200 + 1400 * (r["volume"] / max_volume)
+            color = zone_color.get(r.get("zone", "watch"), PALETTE["neutral"])
+            ax.scatter(r["growth_qoq_pct"], r["negative_share_pct"], s=size, color=color, alpha=0.85)
+            ax.annotate(r["theme"], (r["growth_qoq_pct"], r["negative_share_pct"]),
+                       fontsize=7, xytext=(5, 5), textcoords="offset points", color=PALETTE["ink"])
+        ax.axvline(20, color=PALETTE["ink_muted"], linewidth=0.7, linestyle="--")
+        ax.axhline(55, color=PALETTE["ink_muted"], linewidth=0.7, linestyle="--")
+        ax.set_xlabel("Volume growth QoQ (%)", fontsize=8)
+        ax.set_ylabel("Negative share (%)", fontsize=8)
+        ax.set_title("Risk map: growth vs negativity", fontsize=10, loc="left")
+        ax.tick_params(labelsize=8)
+        return self._render(fig)
+
     def build_all(self, summary) -> dict[str, bytes]:
         """Render the standard chart set; skips any that have no data."""
         out: dict[str, bytes] = {}
@@ -145,4 +228,6 @@ class ChartGenerator:
         put("monthly_trend", self.monthly_trend([p.model_dump() for p in summary.monthly_trends.points]))
         put("complaint_bar", self.complaint_bar([c.model_dump() for c in summary.complaint_summary]))
         put("topic_bar", self.topic_bar([t.model_dump() for t in summary.topic_summary]))
+        put("theme_bubbles", self.theme_bubbles([t.model_dump() for t in summary.topic_summary]))
+        put("risk_quadrant", self.risk_quadrant([r.model_dump() for r in summary.risk_summary]))
         return out

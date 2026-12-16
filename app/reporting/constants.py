@@ -45,6 +45,7 @@ class Sentiment(str, Enum):
 class OutputFormat(str, Enum):
     pdf = "pdf"
     xlsx = "xlsx"
+    pptx = "pptx"
 
 
 class ArtifactStatus(str, Enum):
@@ -97,6 +98,26 @@ PALETTE = {
     "ink": "#1F2430",
     "neutral": "#B8BEC9",
     "white": "#FFFFFF",
+    # Document-chrome neutrals (text/tables/callouts/footer) -- not part of
+    # the 6-hue categorical set above, so kept distinct from it.
+    "ink_muted": "#6B7280",
+    "border": "#D7DCE3",
+    "surface": "#F3F4F6",
+}
+
+# One fixed, hand-written sentence per section -- the reference report's
+# "What it tells the client:" line under every section header. Structural,
+# not LLM-generated, same as ALL_SECTIONS itself.
+SECTION_INTROS: dict[str, str] = {
+    SECTION_EXECUTIVE_SUMMARY: "The headline things that changed this period and what to do about each.",
+    SECTION_SCORECARD: "Where the client stands on the headline KPIs, and which way each is moving.",
+    SECTION_BRAND_COMPARISON: "Who is being talked about most, and whether that talk is good or bad.",
+    SECTION_SENTIMENT: "The trend behind the headline numbers, so one-off spikes aren't mistaken for shifts.",
+    SECTION_CATEGORY: "Which themes drive conversation, so effort can be pointed at what customers actually discuss.",
+    SECTION_TOPIC: "Which themes drive conversation, so effort can be pointed at what customers actually discuss.",
+    SECTION_COMPLAINT: "Which service or product failures cost the most goodwill.",
+    SECTION_RISK: "Negative themes growing fast enough to become a reputation issue if left alone.",
+    SECTION_RECOMMENDATIONS: "Actions ranked by priority, impact and effort.",
 }
 
 SENTIMENT_COLORS = {

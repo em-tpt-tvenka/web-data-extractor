@@ -9,7 +9,9 @@ async function request(path, options = {}) {
   const body = text ? JSON.parse(text) : null;
   if (!res.ok) {
     const message = body?.error?.message || body?.detail || res.statusText;
-    throw new Error(message);
+    const error = new Error(message);
+    error.status = res.status;
+    throw error;
   }
   return body;
 }

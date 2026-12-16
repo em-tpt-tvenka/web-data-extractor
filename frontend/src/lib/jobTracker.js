@@ -33,6 +33,6 @@ export function updateTrackedJob(jobId, patch) {
   writeAll(jobs);
 }
 
-export function clearTrackedJobs() {
-  writeAll([]);
+export function removeTrackedJob(jobId) {
+  writeAll(readAll().filter((j) => j.job_id !== jobId));
 }

@@ -10,3 +10,4 @@ export const regenerateReport = (id) => post(`/reports/${id}/regenerate`);
 
 export const pdfDownloadUrl = (id) => downloadUrl(`/reports/${id}/download/pdf`);
 export const excelDownloadUrl = (id) => downloadUrl(`/reports/${id}/download/excel`);
+export const pptxDownloadUrl = (id) => downloadUrl(`/reports/${id}/download/pptx`);
