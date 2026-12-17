@@ -16,14 +16,18 @@ from pathlib import Path
 from app.core.logging import get_logger
 from app.reporting.constants import (
     PALETTE,
+    PRICING_SUMMARY_TYPES,
+    SECTION_AVAILABILITY,
     SECTION_BRAND_COMPARISON,
     SECTION_CATEGORY,
     SECTION_COMPLAINT,
     SECTION_EXECUTIVE_SUMMARY,
     SECTION_INTROS,
+    SECTION_PRICE_COMPARISON,
     SECTION_RECOMMENDATIONS,
     SECTION_RISK,
     SECTION_SCORECARD,
+    SECTION_SELLER_COMPARISON,
     SECTION_SENTIMENT,
 )
 from app.reporting.schemas.report_summary import ReportSummary
@@ -123,6 +127,12 @@ class PdfReportGenerator:
                  charts: dict[str, bytes], path: str | Path, title: str) -> str:
         if not self.available:
             raise RuntimeError("ReportLab is not installed")
+        if summary.summary_type in PRICING_SUMMARY_TYPES:
+            return self._generate_pricing(summary, path, title)
+        return self._generate_review(summary, insights, charts, path, title)
+
+    def _generate_review(self, summary: ReportSummary, insights: list[dict],
+                          charts: dict[str, bytes], path: str | Path, title: str) -> str:
         from reportlab.platypus import (  # noqa: PLC0415
             Image, PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle,
         )
@@ -136,6 +146,7 @@ class PdfReportGenerator:
         self._report_title = title
         self._period_label = (f"{summary.filters.start_date or 'all'} to "
                               f"{summary.filters.end_date or 'all'}")
+        self._footer_note = "All figures computed from scraped reviews"
 
         S = self._styles
         F = self._fonts
@@ -364,7 +375,7 @@ class PdfReportGenerator:
         canvas.setFillColor(c.HexColor(PALETTE["ink_muted"]))
         left = (f"{getattr(self, '_report_title', 'Report')} | "
                f"{getattr(self, '_period_label', 'all')} | "
-               "All figures computed from scraped reviews")
+               f"{getattr(self, '_footer_note', 'All figures computed from scraped reviews')}")
         canvas.drawString(16 * self._mm, 9 * self._mm, left)
         badge_w, badge_h, radius = 18 * self._mm, 6 * self._mm, 2 * self._mm
         x = 194 * self._mm - badge_w
@@ -461,6 +472,154 @@ class PdfReportGenerator:
         t = Table([head, *rows],
                   colWidths=[1.1 * self._inch, 3.0 * self._inch, 0.5 * self._inch,
                              0.7 * self._inch, 0.7 * self._inch])
+        t.setStyle(self._table_style())
+        return t
+
+
+    # ── pricing/availability/seller domain ──────────────────────────────────
+
+    def _generate_pricing(self, summary: ReportSummary, path: str | Path, title: str) -> str:
+        """Separate body from _generate_review: a pricing summary leaves every
+        review-only field (sentiment_summary, brand_metrics, ...) at its empty
+        default, so reusing the review layout would render a review report
+        with every number zeroed out instead of a correct pricing one."""
+        from reportlab.platypus import (  # noqa: PLC0415
+            PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle,
+        )
+
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self._report_title = title
+        self._period_label = (f"{summary.filters.start_date or 'all'} to "
+                              f"{summary.filters.end_date or 'all'}")
+        self._footer_note = "All figures computed from scraped product & retailer data"
+
+        S = self._styles
+        F = self._fonts
+        inch = self._inch
+        story: list = []
+        sec = _Counter()
+
+        def para(text, style="body"):
+            story.append(Paragraph(text, S[style]))
+
+        def heading(text, intro=None):
+            n = sec.next()
+            mark = self._chevron_mark()
+            label = Paragraph(
+                f'<font color="{PALETTE["ink_muted"]}" size=8>SECTION {n:02d}</font><br/>'
+                f'<font name="{F["heading_bold"]}" color="{PALETTE["ink"]}" size=14>{_esc(text)}</font>',
+                S["label"],
+            )
+            tbl = Table([[mark, label]], colWidths=[0.3 * inch, 6.38 * inch])
+            tbl.setStyle(TableStyle([
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+                ("TOPPADDING", (0, 0), (-1, -1), 0), ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
+            ]))
+            story.append(Spacer(1, 12))
+            story.append(tbl)
+            story.append(Spacer(1, 5))
+            if intro:
+                story.append(self._section_intro(intro))
+            story.append(Spacer(1, 8))
+
+        cov = summary.data_coverage
+        pricing = summary.pricing_summary
+        spreads = [m.price_spread_pct for m in pricing if m.price_spread_pct is not None]
+        avg_spread = round(sum(spreads) / len(spreads), 2) if spreads else None
+
+        story.append(Spacer(1, 70))
+        story.append(Paragraph("SAMPLE REPORT &nbsp;|&nbsp; GENERATED ANALYTICS", S["cover_eyebrow"]))
+        story.append(Paragraph(_esc(title), S["cover_title"]))
+        story.append(Paragraph("Pricing & Competitive Intelligence Report", S["cover_subtitle"]))
+        story.append(Spacer(1, 16))
+        story.append(Paragraph(
+            f"Generated from {cov.total_products} product listing(s) across "
+            f"{cov.platforms} platform(s) and {cov.brands} brand(s). "
+            f"Period: {self._period_label}.", S["cover_body"]))
+        story.append(Spacer(1, 22))
+        story.append(self._scorecard([
+            ("Products compared", str(len(pricing))),
+            ("Listings scanned", str(cov.total_products)),
+            ("Avg price spread", f"{avg_spread}%" if avg_spread is not None else "—"),
+            ("Platforms", str(cov.platforms)),
+        ], col_width=1.6))
+        story.append(Spacer(1, 16))
+        story.append(Paragraph(
+            "All figures are computed in Python directly from scraped product and "
+            "retailer data -- point-in-time, not a historical trend.", S["cover_body"]))
+        story.append(PageBreak())
+
+        heading("Report scope & coverage",
+               "Exactly what is covered in the figures that follow.")
+        story.append(self._kv_table([
+            ["Products compared", str(len(pricing))],
+            ["Listings scanned", str(cov.total_products)],
+            ["Platforms", str(cov.platforms)],
+            ["Brands", str(cov.brands)],
+            ["Categories", str(cov.categories)],
+        ]))
+        story.append(Spacer(1, 8))
+
+        heading("Price comparison across platforms & sellers",
+               SECTION_INTROS.get(SECTION_PRICE_COMPARISON))
+        story.append(self._pricing_table(pricing))
+
+        heading("Availability by platform", SECTION_INTROS.get(SECTION_AVAILABILITY))
+        story.append(self._availability_table(summary.availability_summary))
+
+        heading("Seller comparison", SECTION_INTROS.get(SECTION_SELLER_COMPARISON))
+        story.append(self._seller_table(summary.seller_summary))
+
+        heading("Appendix: methodology & data caveats",
+               "How the data was collected, and how far each number can be trusted.")
+        for note in summary.data_quality.notes:
+            para("• " + _esc(note), "small")
+        para("<b>Note:</b> prices are point-in-time (as of each listing's last scrape), "
+             "not a historical trend. Price spread % = (max - min) / min across matched "
+             "listings for the same grouped product.", "small")
+
+        doc = SimpleDocTemplate(
+            str(path), pagesize=self._A4,
+            topMargin=18 * self._mm, bottomMargin=16 * self._mm,
+            leftMargin=16 * self._mm, rightMargin=16 * self._mm,
+            title=title,
+        )
+        doc.build(story, onFirstPage=self._cover_page, onLaterPages=self._footer_page)
+        return str(path)
+
+    def _pricing_table(self, pricing):
+        from reportlab.platypus import Table  # noqa: PLC0415
+        head = ["Product", "Brand", "Listings", "Min", "Max", "Spread %", "Cheapest"]
+        rows = [[m.product_name or m.group_key, m.brand or "—", m.listing_count,
+                 m.min_price, m.max_price, m.price_spread_pct, m.cheapest_platform]
+                for m in pricing[:20]]
+        if not rows:
+            rows = [["—", "—", "—", "—", "—", "—", "—"]]
+        t = Table([head, *rows])
+        t.setStyle(self._table_style())
+        return t
+
+    def _availability_table(self, availability):
+        from reportlab.platypus import Table  # noqa: PLC0415
+        head = ["Platform", "In stock", "Out of stock", "Partial", "Unknown", "In-stock %"]
+        rows = [[m.platform, m.in_stock, m.out_of_stock, m.partially_available,
+                 m.unknown, m.in_stock_pct] for m in availability]
+        if not rows:
+            rows = [["—", "—", "—", "—", "—", "—"]]
+        t = Table([head, *rows])
+        t.setStyle(self._table_style())
+        return t
+
+    def _seller_table(self, sellers):
+        from reportlab.platypus import Table  # noqa: PLC0415
+        head = ["Seller", "Platform", "Listings", "Avg price", "Vs. group avg %", "Rating"]
+        rows = [[m.seller, m.platform, m.listing_count, m.average_price,
+                 m.price_competitiveness_pct, m.seller_rating] for m in sellers[:20]]
+        if not rows:
+            rows = [["—", "—", "—", "—", "—", "—"]]
+        t = Table([head, *rows])
         t.setStyle(self._table_style())
         return t
 

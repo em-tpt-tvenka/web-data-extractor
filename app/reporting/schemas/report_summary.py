@@ -10,14 +10,17 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.reporting.schemas.report_metrics import (
+    AvailabilityMetric,
     BrandMetric,
     CompetitiveInsight,
     ComplaintMetric,
     DataCoverage,
     DataQuality,
     PlatformMetric,
+    PricingMetric,
     ProductMetric,
     RiskItem,
+    SellerMetric,
     SentimentSummary,
     TopicMetric,
     TrendSummary,
@@ -76,6 +79,13 @@ class ReportSummary(BaseModel):
     product_summary: list[ProductMetric] = Field(default_factory=list)
     monthly_trends: TrendSummary = Field(default_factory=TrendSummary)
     competitive_insights: list[CompetitiveInsight] = Field(default_factory=list)
+
+    # Pricing/availability/seller domain (summary_type="pricing_intelligence")
+    # -- empty for the four review-based summary types, same as e.g.
+    # risk_summary can already be empty today.
+    pricing_summary: list[PricingMetric] = Field(default_factory=list)
+    availability_summary: list[AvailabilityMetric] = Field(default_factory=list)
+    seller_summary: list[SellerMetric] = Field(default_factory=list)
 
     # Flat {metric_id: value} map used by the response validator to confirm that
     # any number an LLM cites actually exists and matches.

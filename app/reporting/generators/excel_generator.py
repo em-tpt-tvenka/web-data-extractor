@@ -9,7 +9,11 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
-from app.reporting.constants import SECTION_EXECUTIVE_SUMMARY, SECTION_RECOMMENDATIONS
+from app.reporting.constants import (
+    PRICING_SUMMARY_TYPES,
+    SECTION_EXECUTIVE_SUMMARY,
+    SECTION_RECOMMENDATIONS,
+)
 from app.reporting.schemas.report_summary import ReportSummary
 
 _HEADER_FILL = PatternFill("solid", fgColor="1F2430")
@@ -49,16 +53,24 @@ class ExcelReportGenerator:
         wb = Workbook()
         wb.remove(wb.active)
 
-        self._executive(wb, summary, insights)
-        self._kpi(wb, summary)
-        self._brands(wb, summary)
-        self._sentiment(wb, summary)
-        self._topics(wb, summary)
-        self._products(wb, summary)
-        self._platforms(wb, summary)
-        self._complaints(wb, summary)
-        self._recommendations(wb, insights)
-        self._quality(wb, summary)
+        if summary.summary_type in PRICING_SUMMARY_TYPES:
+            self._pricing_overview(wb, summary)
+            self._kpi(wb, summary)
+            self._pricing_sheet(wb, summary)
+            self._availability_sheet(wb, summary)
+            self._seller_sheet(wb, summary)
+            self._quality(wb, summary)
+        else:
+            self._executive(wb, summary, insights)
+            self._kpi(wb, summary)
+            self._brands(wb, summary)
+            self._sentiment(wb, summary)
+            self._topics(wb, summary)
+            self._products(wb, summary)
+            self._platforms(wb, summary)
+            self._complaints(wb, summary)
+            self._recommendations(wb, insights)
+            self._quality(wb, summary)
 
         wb.save(path)
         return str(path)
@@ -145,19 +157,63 @@ class ExcelReportGenerator:
         _table(ws, ["Area", "Recommendation", "Priority", "Impact", "Effort",
                     "Success KPI", "Supporting metrics", "Source"], rows)
 
+    # ── pricing/availability/seller domain ──────────────────────────────────
+
+    def _pricing_overview(self, wb, s: ReportSummary) -> None:
+        ws = _sheet(wb, "Overview")
+        ws.cell(row=1, column=1, value="Pricing & Competitive Intelligence").font = _TITLE_FONT
+        cov = s.data_coverage
+        meta = [
+            ["Products compared", len(s.pricing_summary)],
+            ["Listings scanned", cov.total_products],
+            ["Brands", cov.brands],
+            ["Platforms", cov.platforms],
+            ["Categories", cov.categories],
+            ["Date range", f"{s.filters.start_date or 'all'} to {s.filters.end_date or 'all'}"],
+        ]
+        _table(ws, ["Metric", "Value"], meta, start_row=3)
+
+    def _pricing_sheet(self, wb, s: ReportSummary) -> None:
+        ws = _sheet(wb, "Price Comparison")
+        rows = [[m.product_name or m.group_key, m.brand, m.listing_count, m.min_price,
+                 m.max_price, m.price_spread_pct, m.cheapest_platform, m.cheapest_seller,
+                 m.most_expensive_platform, m.average_discount_pct, m.currency]
+                for m in s.pricing_summary]
+        _table(ws, ["Product", "Brand", "Listings", "Min price", "Max price", "Spread %",
+                    "Cheapest platform", "Cheapest seller", "Most expensive platform",
+                    "Avg discount %", "Currency"], rows)
+
+    def _availability_sheet(self, wb, s: ReportSummary) -> None:
+        ws = _sheet(wb, "Availability")
+        rows = [[m.platform, m.in_stock, m.out_of_stock, m.partially_available,
+                 m.unknown, m.in_stock_pct] for m in s.availability_summary]
+        _table(ws, ["Platform", "In stock", "Out of stock", "Partially available",
+                    "Unknown", "In-stock %"], rows)
+
+    def _seller_sheet(self, wb, s: ReportSummary) -> None:
+        ws = _sheet(wb, "Seller Comparison")
+        rows = [[m.seller, m.platform, m.listing_count, m.average_price,
+                 m.price_competitiveness_pct, m.seller_rating] for m in s.seller_summary]
+        _table(ws, ["Seller", "Platform", "Listings", "Avg price",
+                    "Vs. group avg %", "Rating"], rows)
+
     def _quality(self, wb, s: ReportSummary) -> None:
         ws = _sheet(wb, "Data Quality")
         dq = s.data_quality
-        rows = [
-            ["Classified reviews", dq.classified_reviews],
-            ["Unclassified reviews", dq.unclassified_reviews],
-            ["Missing rating %", dq.missing_rating_pct],
-            ["Missing text %", dq.missing_text_pct],
-            ["Missing date %", dq.missing_date_pct],
-            ["Missing brand %", dq.missing_brand_pct],
-            ["Missing category %", dq.missing_category_pct],
-        ]
-        nxt = _table(ws, ["Check", "Value"], rows)
+        is_pricing = s.summary_type in PRICING_SUMMARY_TYPES
+        if is_pricing:
+            nxt = 1
+        else:
+            rows = [
+                ["Classified reviews", dq.classified_reviews],
+                ["Unclassified reviews", dq.unclassified_reviews],
+                ["Missing rating %", dq.missing_rating_pct],
+                ["Missing text %", dq.missing_text_pct],
+                ["Missing date %", dq.missing_date_pct],
+                ["Missing brand %", dq.missing_brand_pct],
+                ["Missing category %", dq.missing_category_pct],
+            ]
+            nxt = _table(ws, ["Check", "Value"], rows)
         notes = [[n] for n in dq.notes]
         notes += [["UNSUPPORTED: " + k + " — needs " + v]
                   for k, v in s.unsupported_sections.items()]

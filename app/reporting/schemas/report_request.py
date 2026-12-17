@@ -33,6 +33,10 @@ class SummaryFiltersIn(BaseModel):
     platforms: list[str] = Field(default_factory=list)
     brands: list[str] = Field(default_factory=list)
     categories: list[str] = Field(default_factory=list)
+    # Pricing/availability/seller domain only (ignored by the review/sentiment
+    # data service): product_id values and retailer_id values to scope to.
+    products: list[str] = Field(default_factory=list)
+    sellers: list[str] = Field(default_factory=list)
     date_range: ReportDateRange | None = None
 
 

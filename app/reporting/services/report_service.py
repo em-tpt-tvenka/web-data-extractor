@@ -16,7 +16,13 @@ from app.core import identifiers
 from app.core.config import settings
 from app.core.exceptions import ReportNotFoundError, SummaryNotFoundError
 from app.core.logging import get_logger
-from app.reporting.constants import ALL_SECTIONS, OutputFormat, ReportStatus
+from app.reporting.constants import (
+    PRICING_SECTIONS,
+    PRICING_SUMMARY_TYPES,
+    REVIEW_SECTIONS,
+    OutputFormat,
+    ReportStatus,
+)
 from app.reporting.generators.chart_generator import ChartGenerator
 from app.reporting.generators.excel_generator import ExcelReportGenerator
 from app.reporting.generators.pdf_generator import PdfReportGenerator
@@ -47,10 +53,18 @@ class ReportService:
 
     # ── creation / dispatch ────────────────────────────────────────────────
 
+    @staticmethod
+    def _default_sections(summary_type: str) -> list[str]:
+        """REVIEW_SECTIONS or PRICING_SECTIONS by domain -- not the combined
+        ALL_SECTIONS (config-schema's full catalog), so a pricing report
+        never tries to render empty review sections and vice versa."""
+        return (PRICING_SECTIONS if summary_type in PRICING_SUMMARY_TYPES
+                else REVIEW_SECTIONS)
+
     async def create_report(self, request: ReportRequest) -> dict:
         await ensure_reporting_indexes()
         report_id = identifiers.report_id()
-        sections = request.include_sections or ALL_SECTIONS
+        sections = request.include_sections or self._default_sections(request.summary_type.value)
         doc = {
             "_id": report_id,
             "tenant_id": request.tenant_id,
@@ -108,15 +122,19 @@ class ReportService:
                 unsupported_sections=summary.unsupported_sections,
             )
 
-            if summary.data_coverage.total_reviews == 0:
+            is_pricing = request.summary_type.value in PRICING_SUMMARY_TYPES
+            no_data = (summary.data_coverage.total_products == 0 if is_pricing
+                       else summary.data_coverage.total_reviews == 0)
+            if no_data:
+                error = ("no products matched the requested filters" if is_pricing
+                         else "no reviews matched the requested filters")
                 await self.reports.set_status(
                     report_id, ReportStatus.failed.value,
-                    error="no reviews matched the requested filters",
-                    completed_at=now_iso())
+                    error=error, completed_at=now_iso())
                 _log.warning("event=report_no_data report_id=%s", report_id)
                 return
 
-            sections = request.include_sections or ALL_SECTIONS
+            sections = request.include_sections or self._default_sections(request.summary_type.value)
             await self.reports.set_status(report_id, ReportStatus.llm_generating.value)
             gen = await self.insight_service.generate(
                 report_id, summary, sections, llm_provider=request.llm_provider)
@@ -155,7 +173,8 @@ class ReportService:
         filters = SummaryFiltersIn(
             tenant_id=request.tenant_id, project_id=request.project_id,
             platforms=request.platforms, brands=request.brands,
-            categories=request.categories, date_range=request.date_range,
+            categories=request.categories, products=request.products,
+            sellers=request.sellers, date_range=request.date_range,
         )
         summary, _reused = await self.summary_service.get_or_create(
             filters, request.summary_type.value)
@@ -167,6 +186,9 @@ class ReportService:
         formats = {f.value for f in request.output_formats}
         artifacts: dict[str, str] = {}
         failures: list[str] = []
+        default_title = ("Pricing & Competitive Intelligence Report"
+                          if request.summary_type.value in PRICING_SUMMARY_TYPES
+                          else "Retail Review Analytics Report")
 
         charts: dict[str, bytes] = {}
         if {OutputFormat.pdf.value, OutputFormat.pptx.value} & formats:
@@ -192,7 +214,7 @@ class ReportService:
                 failures.append("pdf: ReportLab not installed")
             else:
                 try:
-                    title = request.title or "Retail Review Analytics Report"
+                    title = request.title or default_title
                     path = await asyncio.to_thread(
                         pdf.generate, summary, insight_dicts, charts,
                         out_dir / "report.pdf", title)
@@ -208,7 +230,7 @@ class ReportService:
                 failures.append("pptx: python-pptx not installed")
             else:
                 try:
-                    title = request.title or "Retail Review Analytics Report"
+                    title = request.title or default_title
                     path = await asyncio.to_thread(
                         pptx.generate, summary, insight_dicts, charts,
                         out_dir / "report.pptx", title)

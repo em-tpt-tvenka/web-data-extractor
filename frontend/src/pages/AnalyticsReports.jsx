@@ -1,12 +1,15 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import PageHeader from "../components/PageHeader.jsx";
 import Card from "../components/Card.jsx";
 import Button from "../components/Button.jsx";
-import DataTable from "../components/DataTable.jsx";
 import Badge from "../components/Badge.jsx";
+import DataTable from "../components/DataTable.jsx";
 import LoadingSpinner from "../components/LoadingSpinner.jsx";
+import WizardSteps from "../components/WizardSteps.jsx";
+import MultiSelectPicker from "../components/MultiSelectPicker.jsx";
 import {
   getReportConfigSchema,
+  getReportScopeOptions,
   createReport,
   listReports,
   getReportMetrics,
@@ -14,15 +17,46 @@ import {
   excelDownloadUrl,
   pptxDownloadUrl,
 } from "../api/reports.js";
+import { ECOMMERCE_PLATFORMS, SOCIAL_PLATFORMS } from "../api/platforms.js";
 
-const AVAILABLE_FORMATS = ["pdf", "pptx"];
+const AVAILABLE_FORMATS = ["pdf", "pptx", "xlsx"];
+const DEFAULT_FORMATS = ["pdf", "pptx"];
+const TOTAL_STEPS = 6;
+
+// Sections that belong to the pricing/availability/seller domain -- every
+// other section in the schema is a review/sentiment one. Mirrors
+// app/reporting/constants.py's PRICING_SECTIONS, since the frontend has no
+// access to the Python constants directly.
+const PRICING_SECTION_IDS = ["price_comparison", "availability_analysis", "seller_comparison"];
+const PRICING_REPORT_TYPES = ["pricing_intelligence"];
+
+function humanize(value) {
+  return (value || "").replaceAll("_", " ").replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
+function sectionsForType(allSections, reportType) {
+  const isPricing = PRICING_REPORT_TYPES.includes(reportType);
+  return (allSections || []).filter((s) => PRICING_SECTION_IDS.includes(s) === isPricing);
+}
 
 export default function AnalyticsReports() {
   const [schema, setSchema] = useState(null);
+  const [scopeOptions, setScopeOptions] = useState(null);
+
+  const [step, setStep] = useState(1);
   const [reportType, setReportType] = useState("");
-  const [outputFormats, setOutputFormats] = useState(AVAILABLE_FORMATS);
+  const [platforms, setPlatforms] = useState([]);
+  const [brands, setBrands] = useState([]);
+  const [categories, setCategories] = useState([]);
+  const [products, setProducts] = useState([]);
+  const [sellers, setSellers] = useState([]);
+  const [sections, setSections] = useState([]);
+  const [collectionStrategy, setCollectionStrategy] = useState("existing");
+  const [outputFormats, setOutputFormats] = useState(DEFAULT_FORMATS);
+
   const [generating, setGenerating] = useState(false);
   const [error, setError] = useState(null);
+  const [submitted, setSubmitted] = useState(false);
   const [reports, setReports] = useState([]);
   const [metricsByReport, setMetricsByReport] = useState({});
 
@@ -36,9 +70,12 @@ export default function AnalyticsReports() {
     getReportConfigSchema()
       .then((s) => {
         setSchema(s);
-        setReportType(s.report_types?.[0] || "");
+        const first = s.report_types?.[0] || "";
+        setReportType(first);
+        setSections(sectionsForType(s.sections, first));
       })
       .catch(() => {});
+    getReportScopeOptions().then(setScopeOptions).catch(() => setScopeOptions(null));
     refreshReports();
   }, []);
 
@@ -48,6 +85,44 @@ export default function AnalyticsReports() {
     const t = setInterval(refreshReports, 4000);
     return () => clearInterval(t);
   }, [reports]);
+
+  function handleReportTypeChange(value) {
+    setReportType(value);
+    setSections(sectionsForType(schema?.sections, value));
+  }
+
+  const platformOptions = useMemo(() => {
+    const fromData = scopeOptions?.platforms || [];
+    const fallback = [...ECOMMERCE_PLATFORMS, ...SOCIAL_PLATFORMS];
+    const all = fromData.length ? fromData : fallback;
+    return all.map((p) => ({ value: p, label: humanize(p) }));
+  }, [scopeOptions]);
+
+  const brandOptions = useMemo(
+    () => (scopeOptions?.brands || []).map((b) => ({ value: b, label: b })),
+    [scopeOptions]
+  );
+  const categoryOptions = useMemo(
+    () => (scopeOptions?.categories || []).map((c) => ({ value: c, label: c })),
+    [scopeOptions]
+  );
+  const productOptions = useMemo(
+    () => (scopeOptions?.products || []).map((p) => ({
+      value: p.id, label: `${p.name || p.id} (${p.platform})`,
+    })),
+    [scopeOptions]
+  );
+  const sellerOptions = useMemo(
+    () => (scopeOptions?.sellers || []).map((s) => ({
+      value: s.id, label: `${s.name || s.id} (${s.platform})`,
+    })),
+    [scopeOptions]
+  );
+
+  const sectionOptions = useMemo(
+    () => sectionsForType(schema?.sections, reportType).map((s) => ({ value: s, label: humanize(s) })),
+    [schema, reportType]
+  );
 
   async function loadMetrics(reportId) {
     try {
@@ -62,7 +137,18 @@ export default function AnalyticsReports() {
     setGenerating(true);
     setError(null);
     try {
-      await createReport({ report_type: reportType, output_formats: outputFormats });
+      await createReport({
+        report_type: reportType,
+        summary_type: reportType,
+        platforms,
+        brands,
+        categories,
+        products,
+        sellers,
+        include_sections: sections,
+        output_formats: outputFormats,
+      });
+      setSubmitted(true);
       refreshReports();
     } catch (err) {
       setError(err.message);
@@ -71,37 +157,130 @@ export default function AnalyticsReports() {
     }
   }
 
+  function startAnother() {
+    setSubmitted(false);
+    setStep(1);
+  }
+
   function toggleFormat(fmt) {
     setOutputFormats((prev) => (prev.includes(fmt) ? prev.filter((f) => f !== fmt) : [...prev, fmt]));
   }
+
+  const isPricing = PRICING_REPORT_TYPES.includes(reportType);
 
   return (
     <div>
       <PageHeader title="Analytics & Reports" breadcrumb="Workspace / Analytics & Reports" />
 
-      <Card title="Generate a report" subtitle="Runs across all currently stored data" className="mb-6">
+      <Card title="Create a new report" className="mb-6">
         {!schema ? (
           <LoadingSpinner label="Loading report options…" />
+        ) : submitted ? (
+          <div className="py-4">
+            <p className="text-sm text-plum mb-3">
+              Report queued. It will appear in "Generated reports" below once processing finishes.
+            </p>
+            <Button onClick={startAnother}>Create another report</Button>
+          </div>
         ) : (
           <>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-6 mb-4">
-              <div>
+            {step === 1 && (
+              <>
+                <WizardSteps
+                  step={1} total={TOTAL_STEPS} title="Report category"
+                  onNext={() => setStep(2)}
+                />
                 <label className="block text-sm font-medium text-plum mb-1">Report type</label>
                 <select
                   value={reportType}
-                  onChange={(e) => setReportType(e.target.value)}
-                  className="w-full rounded-lg border border-violet/25 bg-white px-3 py-2 text-sm capitalize"
+                  onChange={(e) => handleReportTypeChange(e.target.value)}
+                  className="w-full rounded-lg border border-violet/25 bg-white px-3 py-2 text-sm"
                 >
                   {schema.report_types.map((t) => (
-                    <option key={t} value={t} className="capitalize">
-                      {t.replaceAll("_", " ")}
-                    </option>
+                    <option key={t} value={t}>{humanize(t)}</option>
                   ))}
                 </select>
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-plum mb-1">Output formats</label>
-                <div className="flex gap-4 pt-2">
+                <p className="text-xs text-plum/50 mt-2">
+                  {isPricing
+                    ? "Compares price, discount, availability and seller data across platforms -- not review/sentiment analytics."
+                    : "Review/sentiment analytics across marketplace reviews."}
+                </p>
+              </>
+            )}
+
+            {step === 2 && (
+              <>
+                <WizardSteps
+                  step={2} total={TOTAL_STEPS} title="Analysis scope"
+                  onBack={() => setStep(1)} onNext={() => setStep(3)}
+                />
+                <p className="text-xs text-plum/50 mb-4">
+                  Leave a field empty to include everything currently stored for that dimension.
+                </p>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-x-6">
+                  <MultiSelectPicker label="Products" options={productOptions} value={products} onChange={setProducts} />
+                  <MultiSelectPicker label="Brands" options={brandOptions} value={brands} onChange={setBrands} />
+                  <MultiSelectPicker label="Platforms" options={platformOptions} value={platforms} onChange={setPlatforms} />
+                  <MultiSelectPicker label="Sellers" options={sellerOptions} value={sellers} onChange={setSellers} />
+                </div>
+                {!scopeOptions?.products?.length && (
+                  <p className="text-xs text-plum/40 mt-1">
+                    Categories: {categoryOptions.length ? null : "none scraped yet."}
+                  </p>
+                )}
+                {categoryOptions.length > 0 && (
+                  <MultiSelectPicker label="Categories" options={categoryOptions} value={categories} onChange={setCategories} />
+                )}
+              </>
+            )}
+
+            {step === 3 && (
+              <>
+                <WizardSteps
+                  step={3} total={TOTAL_STEPS} title="Analysis modules"
+                  onBack={() => setStep(2)} onNext={() => setStep(4)}
+                />
+                <MultiSelectPicker
+                  label={isPricing ? "Pricing / availability / seller modules" : "Review analytics sections"}
+                  description="Sections to include in the generated report."
+                  options={sectionOptions}
+                  value={sections}
+                  onChange={setSections}
+                />
+              </>
+            )}
+
+            {step === 4 && (
+              <>
+                <WizardSteps
+                  step={4} total={TOTAL_STEPS} title="Data collection strategy"
+                  onBack={() => setStep(3)} onNext={() => setStep(5)}
+                />
+                <div className="space-y-2">
+                  <label className="flex items-center gap-2 text-sm font-medium text-plum">
+                    <input type="radio" checked={collectionStrategy === "existing"}
+                           onChange={() => setCollectionStrategy("existing")} className="accent-violet" />
+                    Use existing data
+                  </label>
+                  <label className="flex items-center gap-2 text-sm font-medium text-plum/40 cursor-not-allowed">
+                    <input type="radio" disabled className="accent-violet" />
+                    Refresh scraped data before generating <Badge>Coming soon</Badge>
+                  </label>
+                  <label className="flex items-center gap-2 text-sm font-medium text-plum/40 cursor-not-allowed">
+                    <input type="radio" disabled className="accent-violet" />
+                    Fill missing data only <Badge>Coming soon</Badge>
+                  </label>
+                </div>
+              </>
+            )}
+
+            {step === 5 && (
+              <>
+                <WizardSteps
+                  step={5} total={TOTAL_STEPS} title="Output formats"
+                  onBack={() => setStep(4)} onNext={() => setStep(6)}
+                />
+                <div className="flex gap-4">
                   {AVAILABLE_FORMATS.map((fmt) => (
                     <label key={fmt} className="flex items-center gap-2 text-sm font-medium uppercase">
                       <input
@@ -114,12 +293,29 @@ export default function AnalyticsReports() {
                     </label>
                   ))}
                 </div>
-              </div>
-            </div>
-            {error && <p className="text-sm text-coral mb-3">{error}</p>}
-            <Button onClick={handleGenerate} disabled={generating}>
-              {generating ? "Generating…" : "Generate report"}
-            </Button>
+              </>
+            )}
+
+            {step === 6 && (
+              <>
+                <WizardSteps
+                  step={6} total={TOTAL_STEPS} title="Review & generate"
+                  onBack={() => setStep(5)} onNext={handleGenerate}
+                  nextLabel="Generate report" nextBusy={generating}
+                />
+                <ul className="text-sm text-plum/80 space-y-1 mb-3">
+                  <li><b>Report type:</b> {humanize(reportType)}</li>
+                  <li><b>Products:</b> {products.length || "all"}</li>
+                  <li><b>Brands:</b> {brands.length ? brands.join(", ") : "all"}</li>
+                  <li><b>Platforms:</b> {platforms.length ? platforms.join(", ") : "all"}</li>
+                  <li><b>Sellers:</b> {sellers.length || "all"}</li>
+                  <li><b>Modules:</b> {sections.map(humanize).join(", ") || "none selected"}</li>
+                  <li><b>Data collection:</b> Use existing data</li>
+                  <li><b>Output formats:</b> {outputFormats.join(", ").toUpperCase()}</li>
+                </ul>
+                {error && <p className="text-sm text-coral mb-3">{error}</p>}
+              </>
+            )}
           </>
         )}
       </Card>
@@ -129,7 +325,7 @@ export default function AnalyticsReports() {
           keyField="report_id"
           emptyMessage="No reports generated yet."
           columns={[
-            { key: "report_type", label: "Type", render: (r) => <span className="capitalize">{(r.report_type || "").replaceAll("_", " ")}</span> },
+            { key: "report_type", label: "Type", render: (r) => <span>{humanize(r.report_type)}</span> },
             {
               key: "status",
               label: "Status",

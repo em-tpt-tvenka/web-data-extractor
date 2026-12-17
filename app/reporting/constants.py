@@ -25,6 +25,7 @@ class SummaryType(str, Enum):
     brand_health = "brand_health"
     category_overview = "category_overview"
     voice_of_customer = "voice_of_customer"
+    pricing_intelligence = "pricing_intelligence"
 
 
 class ReportType(str, Enum):
@@ -32,6 +33,14 @@ class ReportType(str, Enum):
     brand_health = "brand_health"
     category_overview = "category_overview"
     voice_of_customer = "voice_of_customer"
+    pricing_intelligence = "pricing_intelligence"
+
+
+# Summary types that read products/retailers (price, discount, availability,
+# seller) instead of reviews -- ReportSummaryService/ReportService branch on
+# this set to pick a data service, default section list, and "no data"
+# coverage check, rather than reviews.
+PRICING_SUMMARY_TYPES = frozenset({SummaryType.pricing_intelligence.value})
 
 
 class Sentiment(str, Enum):
@@ -65,7 +74,7 @@ SECTION_COMPLAINT = "complaint_analysis"
 SECTION_RISK = "risk_analysis"
 SECTION_RECOMMENDATIONS = "recommendations"
 
-ALL_SECTIONS = [
+REVIEW_SECTIONS = [
     SECTION_EXECUTIVE_SUMMARY,
     SECTION_SCORECARD,
     SECTION_BRAND_COMPARISON,
@@ -76,6 +85,25 @@ ALL_SECTIONS = [
     SECTION_RISK,
     SECTION_RECOMMENDATIONS,
 ]
+
+# Pricing/availability/seller sections -- metrics-tables only in this phase
+# (no app.reporting.llm.prompt_manager.SECTION_SPECS entry yet), same pattern
+# SECTION_SCORECARD already uses for a review report.
+SECTION_PRICE_COMPARISON = "price_comparison"
+SECTION_AVAILABILITY = "availability_analysis"
+SECTION_SELLER_COMPARISON = "seller_comparison"
+
+PRICING_SECTIONS = [
+    SECTION_PRICE_COMPARISON,
+    SECTION_AVAILABILITY,
+    SECTION_SELLER_COMPARISON,
+]
+
+# Every section this engine can produce, across both domains -- used only by
+# /reports/config-schema to advertise the full catalog. Each report's actual
+# default section list is REVIEW_SECTIONS or PRICING_SECTIONS, picked by
+# summary_type (see report_service.py), not this combined list.
+ALL_SECTIONS = REVIEW_SECTIONS + PRICING_SECTIONS
 
 # Sections in the reference PDF that marketplace-review data cannot support.
 # They are declared unavailable with the data source each one would require.
@@ -118,6 +146,9 @@ SECTION_INTROS: dict[str, str] = {
     SECTION_COMPLAINT: "Which service or product failures cost the most goodwill.",
     SECTION_RISK: "Negative themes growing fast enough to become a reputation issue if left alone.",
     SECTION_RECOMMENDATIONS: "Actions ranked by priority, impact and effort.",
+    SECTION_PRICE_COMPARISON: "How the same product is priced across platforms and sellers right now.",
+    SECTION_AVAILABILITY: "Where a product is in stock, low, or unavailable across platforms.",
+    SECTION_SELLER_COMPARISON: "Which sellers are most price-competitive within a platform.",
 }
 
 SENTIMENT_COLORS = {

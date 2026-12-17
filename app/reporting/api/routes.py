@@ -40,6 +40,7 @@ from app.reporting.schemas.report_response import (
 )
 from app.reporting.services.report_service import ReportService
 from app.reporting.services.report_summary_service import ReportSummaryService
+from app.storage.database import get_db
 
 router = APIRouter(prefix="/reports", tags=["reports"])
 
@@ -95,7 +96,8 @@ async def create_summary(request: SummaryRequest) -> SummaryCreatedResponse:
     filters = SummaryFiltersIn(
         tenant_id=request.tenant_id, project_id=request.project_id,
         platforms=request.platforms, brands=request.brands,
-        categories=request.categories, date_range=request.date_range,
+        categories=request.categories, products=request.products,
+        sellers=request.sellers, date_range=request.date_range,
     )
     summary, reused = await _summary_service.get_or_create(filters, request.summary_type.value)
     return SummaryCreatedResponse(
@@ -125,6 +127,36 @@ async def report_config_schema() -> dict:
         "unsupported_sections": UNSUPPORTED_SECTIONS,
         "notes": "tenant_id/project_id are optional scoping filters (no auth layer).",
     }
+
+
+# Registered before /{report_id} below (same reason as /config-schema) so
+# "/reports/scope-options" isn't matched as a report_id lookup.
+@router.get("/scope-options")
+async def report_scope_options() -> dict:
+    """Live-queried options for the report wizard's Analysis-scope step --
+    not a hardcoded list, since platforms/brands/categories/products/sellers
+    all come from whatever has actually been scraped so far."""
+    db = get_db()
+    platforms = sorted({p for p in await db["products"].distinct("platform") if p})
+    brands = sorted({b for b in await db["products"].distinct("brand") if b})
+    categories = sorted({c for c in await db["products"].distinct("category") if c})
+
+    products: list[dict] = []
+    cursor = db["products"].find({}, {"_id": 0, "platform": 1, "product_id": 1, "title": 1}).limit(500)
+    async for p in cursor:
+        products.append({"id": p.get("product_id"), "platform": p.get("platform"), "name": p.get("title")})
+
+    sellers: list[dict] = []
+    cursor = db["retailers"].find(
+        {}, {"_id": 0, "platform": 1, "retailer_id": 1, "retailer_name": 1, "seller": 1}
+    ).limit(500)
+    async for r in cursor:
+        seller_info = r.get("seller") or {}
+        name = seller_info.get("seller_name") or r.get("retailer_name") or r.get("platform")
+        sellers.append({"id": r.get("retailer_id"), "platform": r.get("platform"), "name": name})
+
+    return {"platforms": platforms, "brands": brands, "categories": categories,
+            "products": products, "sellers": sellers}
 
 
 # ── reports ─────────────────────────────────────────────────────────────────
@@ -177,6 +209,9 @@ async def get_report_metrics(report_id: str) -> dict:
         "topic_summary": summary.get("topic_summary", []),
         "complaint_summary": summary.get("complaint_summary", []),
         "risk_summary": summary.get("risk_summary", []),
+        "pricing_summary": summary.get("pricing_summary", []),
+        "availability_summary": summary.get("availability_summary", []),
+        "seller_summary": summary.get("seller_summary", []),
         "data_coverage": summary.get("data_coverage", {}),
         "data_quality": summary.get("data_quality", {}),
     }

@@ -17,14 +17,18 @@ from pathlib import Path
 from app.core.logging import get_logger
 from app.reporting.constants import (
     PALETTE,
+    PRICING_SUMMARY_TYPES,
+    SECTION_AVAILABILITY,
     SECTION_BRAND_COMPARISON,
     SECTION_CATEGORY,
     SECTION_COMPLAINT,
     SECTION_EXECUTIVE_SUMMARY,
     SECTION_INTROS,
+    SECTION_PRICE_COMPARISON,
     SECTION_RECOMMENDATIONS,
     SECTION_RISK,
     SECTION_SCORECARD,
+    SECTION_SELLER_COMPARISON,
     SECTION_SENTIMENT,
 )
 from app.reporting.schemas.report_summary import ReportSummary
@@ -73,10 +77,6 @@ class PptxReportGenerator:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
 
-        by_section: dict[str, list[dict]] = {}
-        for i in insights:
-            by_section.setdefault(i.get("section"), []).append(i)
-
         self._RGBColor = RGBColor
         self._MSO_SHAPE = MSO_SHAPE
         self._MSO_ANCHOR = MSO_ANCHOR
@@ -92,6 +92,22 @@ class PptxReportGenerator:
         self._prs = prs
         self._blank = prs.slide_layouts[6]
         self._sec_n = 0
+
+        if summary.summary_type in PRICING_SUMMARY_TYPES:
+            self._footer_note = "All figures computed from scraped product/retailer data"
+            self._build_pricing_slides(summary, title)
+        else:
+            self._footer_note = "All figures computed from scraped reviews"
+            self._build_review_slides(summary, insights, charts, title)
+
+        prs.save(str(path))
+        return str(path)
+
+    def _build_review_slides(self, summary: ReportSummary, insights: list[dict],
+                              charts: dict[str, bytes], title: str) -> None:
+        by_section: dict[str, list[dict]] = {}
+        for i in insights:
+            by_section.setdefault(i.get("section"), []).append(i)
 
         cov = summary.data_coverage
         ss = summary.sentiment_summary
@@ -161,8 +177,129 @@ class PptxReportGenerator:
             "How the data was collected and scored, and how far each number can be trusted.")
         self._appendix(slide, y, summary)
 
-        prs.save(str(path))
-        return str(path)
+    # ── pricing/availability/seller domain ──────────────────────────────────
+
+    def _build_pricing_slides(self, summary: ReportSummary, title: str) -> None:
+        cov = summary.data_coverage
+        pricing = summary.pricing_summary
+        spreads = [m.price_spread_pct for m in pricing if m.price_spread_pct is not None]
+        avg_spread = round(sum(spreads) / len(spreads), 2) if spreads else None
+
+        self._cover_slide_pricing(title, cov, pricing, avg_spread)
+
+        slide, y = self._section_slide(
+            "Report scope & coverage", "Exactly what is covered in the figures that follow.")
+        self._kv_table(slide, y, [
+            ["Products compared", str(len(pricing))],
+            ["Listings scanned", str(cov.total_products)],
+            ["Platforms", str(cov.platforms)],
+            ["Brands", str(cov.brands)],
+            ["Categories", str(cov.categories)],
+        ])
+
+        slide, y = self._section_slide(
+            "Price comparison across platforms & sellers", SECTION_INTROS.get(SECTION_PRICE_COMPARISON))
+        self._pricing_table(slide, y, pricing[:12])
+
+        slide, y = self._section_slide("Availability by platform", SECTION_INTROS.get(SECTION_AVAILABILITY))
+        self._availability_table(slide, y, summary.availability_summary)
+
+        slide, y = self._section_slide("Seller comparison", SECTION_INTROS.get(SECTION_SELLER_COMPARISON))
+        self._seller_table(slide, y, summary.seller_summary[:12])
+
+        slide, y = self._section_slide(
+            "Appendix: methodology & data caveats",
+            "How the data was collected, and how far each number can be trusted.")
+        self._appendix(slide, y, summary)
+
+    def _cover_slide_pricing(self, title, cov, pricing, avg_spread) -> None:
+        IN, Pt, RGB = self._Inches, self._Pt, self._RGBColor
+        slide = self._prs.slides.add_slide(self._blank)
+
+        bg = slide.shapes.add_shape(self._MSO_SHAPE.RECTANGLE, IN(0), IN(0), IN(_SLIDE_W_IN), IN(_SLIDE_H_IN))
+        bg.fill.solid()
+        bg.fill.fore_color.rgb = RGB.from_string(_hx(PALETTE["ink"]))
+        bg.line.fill.background()
+        bg.shadow.inherit = False
+
+        tb = slide.shapes.add_textbox(IN(0.8), IN(1.5), IN(_SLIDE_W_IN - 1.6), IN(4.0))
+        tf = tb.text_frame
+        tf.word_wrap = True
+        p0 = tf.paragraphs[0]
+        r0 = p0.add_run()
+        r0.text = "SAMPLE REPORT  |  GENERATED ANALYTICS"
+        r0.font.size, r0.font.name = Pt(11), _FONT_BODY
+        r0.font.color.rgb = RGB.from_string("B8BEC9")
+        p1 = tf.add_paragraph()
+        p1.space_before = Pt(10)
+        r1 = p1.add_run()
+        r1.text = title
+        r1.font.size, r1.font.bold, r1.font.name = Pt(34), True, _FONT_HEADING
+        r1.font.color.rgb = RGB.from_string("FFFFFF")
+        p2 = tf.add_paragraph()
+        p2.space_before = Pt(6)
+        r2 = p2.add_run()
+        r2.text = "Pricing & Competitive Intelligence Report"
+        r2.font.size, r2.font.name = Pt(16), _FONT_HEADING
+        r2.font.color.rgb = RGB.from_string("D7DCE3")
+        p3 = tf.add_paragraph()
+        p3.space_before = Pt(14)
+        r3 = p3.add_run()
+        r3.text = (f"Generated from {cov.total_products} product listing(s) across "
+                  f"{cov.platforms} platform(s) and {cov.brands} brand(s). "
+                  f"Period: {self._period_label}.")
+        r3.font.size, r3.font.name = Pt(12), _FONT_BODY
+        r3.font.color.rgb = RGB.from_string("C9CDD6")
+
+        self._scorecard_dark(slide, 4.2, [
+            ("Products compared", str(len(pricing))),
+            ("Listings scanned", str(cov.total_products)),
+            ("Avg price spread", f"{avg_spread}%" if avg_spread is not None else "—"),
+            ("Platforms", str(cov.platforms)),
+        ])
+
+        foot = slide.shapes.add_textbox(IN(0.8), IN(6.5), IN(_SLIDE_W_IN - 1.6), IN(0.7))
+        tf2 = foot.text_frame
+        tf2.word_wrap = True
+        p = tf2.paragraphs[0]
+        r = p.add_run()
+        r.text = ("All figures are computed in Python directly from scraped product and "
+                 "retailer data -- point-in-time, not a historical trend.")
+        r.font.size, r.font.name = Pt(10), _FONT_BODY
+        r.font.color.rgb = RGB.from_string("C9CDD6")
+
+    def _pricing_table(self, slide, top_in: float, pricing: list) -> None:
+        IN = self._Inches
+        head = ["Product", "Brand", "Listings", "Min", "Max", "Spread %", "Cheapest"]
+        rows = [[m.product_name or m.group_key, m.brand, m.listing_count, m.min_price,
+                 m.max_price, m.price_spread_pct, m.cheapest_platform] for m in pricing]
+        rows = rows or [["—", "—", "—", "—", "—", "—", "—"]]
+        n = len(rows) + 1
+        gframe = slide.shapes.add_table(n, len(head), IN(_MARGIN_IN), IN(top_in),
+                                        IN(_CONTENT_W_IN), IN(0.4 * n))
+        self._style_table(gframe.table, head, rows)
+
+    def _availability_table(self, slide, top_in: float, availability: list) -> None:
+        IN = self._Inches
+        head = ["Platform", "In stock", "Out of stock", "Partial", "Unknown", "In-stock %"]
+        rows = [[m.platform, m.in_stock, m.out_of_stock, m.partially_available,
+                 m.unknown, m.in_stock_pct] for m in availability]
+        rows = rows or [["—", "—", "—", "—", "—", "—"]]
+        n = len(rows) + 1
+        gframe = slide.shapes.add_table(n, len(head), IN(_MARGIN_IN), IN(top_in),
+                                        IN(_CONTENT_W_IN), IN(0.4 * n))
+        self._style_table(gframe.table, head, rows)
+
+    def _seller_table(self, slide, top_in: float, sellers: list) -> None:
+        IN = self._Inches
+        head = ["Seller", "Platform", "Listings", "Avg price", "Vs. group avg %", "Rating"]
+        rows = [[m.seller, m.platform, m.listing_count, m.average_price,
+                 m.price_competitiveness_pct, m.seller_rating] for m in sellers]
+        rows = rows or [["—", "—", "—", "—", "—", "—"]]
+        n = len(rows) + 1
+        gframe = slide.shapes.add_table(n, len(head), IN(_MARGIN_IN), IN(top_in),
+                                        IN(_CONTENT_W_IN), IN(0.4 * n))
+        self._style_table(gframe.table, head, rows)
 
     # ── slide-level helpers ─────────────────────────────────────────────
 
@@ -293,7 +430,8 @@ class PptxReportGenerator:
         tf = tb.text_frame
         p = tf.paragraphs[0]
         r = p.add_run()
-        r.text = f"{self._report_title} | {self._period_label} | All figures computed from scraped reviews"
+        r.text = (f"{self._report_title} | {self._period_label} | "
+                 f"{getattr(self, '_footer_note', 'All figures computed from scraped reviews')}")
         r.font.size, r.font.name = Pt(8), _FONT_BODY
         r.font.color.rgb = RGB.from_string(_hx(PALETTE["ink_muted"]))
 
@@ -539,9 +677,15 @@ class PptxReportGenerator:
 
         for note in summary.data_quality.notes:
             line(f"• {note}")
-        line("Unsupported sections (no backing data):", bold=True)
-        for name, need in summary.unsupported_sections.items():
-            line(f"• {name}: requires {need}")
-        line("KPI definitions: Net sentiment = positive% − negative% over classified "
-            "reviews. Share of voice = brand mentions / branded mentions. "
-            "Complaints counted on negative/mixed reviews only.")
+        if summary.unsupported_sections:
+            line("Unsupported sections (no backing data):", bold=True)
+            for name, need in summary.unsupported_sections.items():
+                line(f"• {name}: requires {need}")
+        if summary.summary_type in PRICING_SUMMARY_TYPES:
+            line("Note: prices are point-in-time (as of each listing's last scrape), not a "
+                "historical trend. Price spread % = (max - min) / min across matched "
+                "listings for the same grouped product.")
+        else:
+            line("KPI definitions: Net sentiment = positive% − negative% over classified "
+                "reviews. Share of voice = brand mentions / branded mentions. "
+                "Complaints counted on negative/mixed reviews only.")

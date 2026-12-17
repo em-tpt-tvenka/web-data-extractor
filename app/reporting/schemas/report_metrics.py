@@ -142,3 +142,42 @@ class CompetitiveInsight(BaseModel):
     leader: str | None = None
     laggard: str | None = None
     detail: str = ""
+
+
+class PricingMetric(BaseModel):
+    """One grouped product's price spread across platforms/sellers at the
+    time the summary was built (point-in-time, not a time series -- no
+    price-history collection exists yet)."""
+    model_config = _cfg
+    group_key: str               # canonical_product_id, or the (brand, model_number) fallback
+    product_name: str | None = None
+    brand: str | None = None
+    listing_count: int = 0
+    min_price: float | None = None
+    max_price: float | None = None
+    price_spread_pct: float | None = None  # (max - min) / min, None when listing_count < 2
+    cheapest_platform: str | None = None
+    cheapest_seller: str | None = None
+    most_expensive_platform: str | None = None
+    average_discount_pct: float | None = None
+    currency: str | None = None
+
+
+class AvailabilityMetric(BaseModel):
+    model_config = _cfg
+    platform: str
+    in_stock: int = 0
+    out_of_stock: int = 0
+    partially_available: int = 0
+    unknown: int = 0
+    in_stock_pct: float = 0.0
+
+
+class SellerMetric(BaseModel):
+    model_config = _cfg
+    seller: str
+    platform: str
+    listing_count: int = 0
+    average_price: float | None = None
+    price_competitiveness_pct: float | None = None  # vs. the group average; negative = cheaper
+    seller_rating: float | None = None

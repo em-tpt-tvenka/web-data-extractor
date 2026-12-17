@@ -145,6 +145,14 @@ def _product_doc(d: dict, product_id: str) -> dict:
         "sku": pe.get("sku"),
         "model_number": _first(attrs.get("model_number"), pe.get("model_number")),
         "product_url": _first(pe.get("product_url"), src.get("source_url") if is_listing else None),
+        # Cross-platform SKU-grouping keys -- previously computed by platform
+        # mappers onto entities.products[0] but never copied onto the
+        # flattened product document, so reporting.pricing_analytics (the
+        # only current reader) always saw them unset. canonical_product_id
+        # groups the same model line across platforms; variant_key pins the
+        # exact storage/color configuration within that group.
+        "canonical_product_id": pe.get("canonical_product_id"),
+        "variant_key": pe.get("variant_key"),
         "country_code": src.get("country_code"),
         # Product-level text and media only exist on listing records; review
         # records carry the review's own text and media instead.

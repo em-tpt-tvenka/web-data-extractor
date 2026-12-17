@@ -1,6 +1,7 @@
 import { get, post, downloadUrl } from "./client";
 
 export const getReportConfigSchema = () => get("/reports/config-schema");
+export const getReportScopeOptions = () => get("/reports/scope-options");
 export const createReport = (body) => post("/reports", body || {});
 export const listReports = () => get("/reports");
 export const getReport = (id) => get(`/reports/${id}`);
