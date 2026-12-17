@@ -114,6 +114,32 @@ class JobManager:
             error=doc.get("error"),
         )
 
+    async def list_jobs(self, limit: int = 200) -> list[dict]:
+        """Server-side job history for Jobs Monitor/Overview -- replaces the
+        old client-only (localStorage) tracking, which only ever showed jobs
+        started from one specific browser."""
+        docs = await self.jobs.list_all(limit)
+        return [self._to_list_item(d) for d in docs]
+
+    @staticmethod
+    def _to_list_item(doc: dict) -> dict:
+        search = ((doc.get("request") or {}).get("search") or {})
+        return {
+            "job_id": doc["job_id"],
+            "platform": doc["platform"],
+            # The product/keyword searched for, e.g. "vivo X500 Pro Max" --
+            # falls back to the platform name for an older/malformed request.
+            "label": search.get("product") or doc["platform"],
+            "status": doc["status"],
+            "created_at": doc.get("created_at"),
+            "started_at": doc.get("started_at"),
+            "finished_at": doc.get("finished_at"),
+            "products_scraped": doc.get("products_scraped", 0),
+            "records_written": doc.get("records_written", 0),
+            "error": doc.get("error"),
+            "execution_meta": doc.get("execution_meta"),
+        }
+
     async def reconcile_orphaned_jobs(self) -> int:
         """Called once at startup. Only meaningful for job_executor=inline:
         there, a job's execution *is* an asyncio task inside this API server

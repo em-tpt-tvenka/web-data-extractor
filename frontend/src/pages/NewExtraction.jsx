@@ -15,7 +15,6 @@ import {
   SOCIAL_PLATFORMS,
 } from "../api/platforms.js";
 import { createScrapeJob } from "../api/scraping.js";
-import { trackJob } from "../lib/jobTracker.js";
 import { DATE_RANGE_GROUPS, resolveDateRange } from "../lib/dateRange.js";
 
 function todayISO() {
@@ -95,13 +94,6 @@ export default function NewExtraction() {
         dateRange: resolveDateRange(dateRangeSelection, customStart, customEnd),
         formats,
         platformOptions: platformValues,
-      });
-      trackJob({
-        job_id: result.job_id,
-        platform: result.platform,
-        status: result.status,
-        created_at: result.created_at,
-        label: product || result.platform,
       });
       setSubmitted(result);
     } catch (err) {

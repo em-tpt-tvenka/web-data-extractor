@@ -5,11 +5,18 @@ const VARIANTS = {
   ghost: "text-plum/70 hover:bg-plum/5",
 };
 
-export default function Button({ variant = "primary", className = "", disabled, children, ...props }) {
+const SIZES = {
+  md: "gap-2 px-4 py-2 rounded-xl text-sm",
+  // For tight spots like a table's action column, where several buttons
+  // sit side by side -- same shape language, less footprint.
+  sm: "gap-1.5 px-3 py-1.5 rounded-lg text-xs",
+};
+
+export default function Button({ variant = "primary", size = "md", className = "", disabled, children, ...props }) {
   return (
     <button
       disabled={disabled}
-      className={`inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${VARIANTS[variant]} ${className}`}
+      className={`inline-flex items-center justify-center font-semibold whitespace-nowrap transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${SIZES[size]} ${VARIANTS[variant]} ${className}`}
       {...props}
     >
       {children}

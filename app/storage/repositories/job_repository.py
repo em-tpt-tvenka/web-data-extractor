@@ -56,3 +56,14 @@ class JobRepository:
         if not settings.use_mongodb:
             return local_state.job_list(statuses=statuses)
         return [doc async for doc in self._col.find({"status": {"$in": list(statuses)}}, {"_id": 0})]
+
+    async def list_all(self, limit: int = 200) -> list[dict]:
+        """Every job regardless of status, most recently created first --
+        server-side history backed by whichever store is active (local_data/
+        jobs/*.json or MongoDB), not a client-only list."""
+        if not settings.use_mongodb:
+            docs = local_state.job_list()
+        else:
+            docs = [doc async for doc in self._col.find({}, {"_id": 0})]
+        docs.sort(key=lambda d: d.get("created_at") or "", reverse=True)
+        return docs[:limit]

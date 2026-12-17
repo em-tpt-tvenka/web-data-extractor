@@ -6,7 +6,6 @@ import Badge from "../components/Badge.jsx";
 import Button from "../components/Button.jsx";
 import { useTrackedJobs } from "../lib/useJobPolling.js";
 import { cancelJob, CANCELABLE_STATUSES } from "../api/jobs.js";
-import { updateTrackedJob } from "../lib/jobTracker.js";
 
 function fmtTime(iso) {
   if (!iso) return "—";
@@ -26,15 +25,15 @@ function jobBadgeDetail(job) {
 }
 
 export default function JobsMonitor() {
-  const { jobs } = useTrackedJobs();
+  const { jobs, refresh } = useTrackedJobs();
   const [selected, setSelected] = useState(null);
   const [cancelling, setCancelling] = useState(null);
 
   async function handleCancel(jobId) {
     setCancelling(jobId);
     try {
-      const fresh = await cancelJob(jobId);
-      updateTrackedJob(jobId, fresh);
+      await cancelJob(jobId);
+      await refresh();
     } catch {
       // surfaced implicitly: next poll will show the job's real current status
     } finally {
@@ -50,7 +49,7 @@ export default function JobsMonitor() {
 
       <Card
         title="Extraction jobs"
-        subtitle="Showing jobs started from this app (no server-side job history API exists yet)"
+        subtitle="Full job history, most recently started first"
         className="mb-6"
       >
         <DataTable

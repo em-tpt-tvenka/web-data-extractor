@@ -1,9 +1,19 @@
-from fastapi import APIRouter
+from fastapi import APIRouter, Query
 
 from app.orchestrator.job_manager import job_manager as _manager
 from app.schemas.scraping import JobStatusResponse
 
 router = APIRouter(prefix="/jobs", tags=["jobs"])
+
+# Registered before the /{job_id} catch-all below, so "/jobs" (no id) isn't
+# swallowed as a job_id lookup.
+@router.get("")
+async def list_jobs(limit: int = Query(default=100, ge=1, le=500)) -> list[dict]:
+    """Server-side job history, most recently created first -- backed by the
+    same store GET /jobs/{job_id} reads (local_data/jobs/ or MongoDB,
+    depending on settings.use_mongodb). Replaces the old client-only
+    (browser localStorage) job list."""
+    return await _manager.list_jobs(limit)
 
 @router.get("/{job_id}", response_model=JobStatusResponse)
 async def get_job(job_id: str) -> JobStatusResponse:

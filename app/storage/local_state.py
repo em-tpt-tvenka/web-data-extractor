@@ -174,6 +174,36 @@ def anomaly_list(*, platform: str | None = None, status: str | None = None) -> l
     return out
 
 
+def _intervention_event_dir() -> Path:
+    d = Path(settings.jobs_dir).parent / "intervention_events"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _intervention_event_path(event_id: str) -> Path:
+    return _intervention_event_dir() / f"{re.sub(r'[^A-Za-z0-9._-]', '_', event_id)}.json"
+
+
+def intervention_event_put(doc: dict) -> None:
+    with _lock:
+        write_json(_intervention_event_path(doc["event_id"]), doc)
+
+
+def intervention_event_list(*, job_id: str | None = None,
+                            challenge_id: str | None = None) -> list[dict]:
+    out = []
+    for path in _intervention_event_dir().glob("*.json"):
+        doc = read_json(path)
+        if doc is None:
+            continue
+        if job_id is not None and doc.get("job_id") != job_id:
+            continue
+        if challenge_id is not None and doc.get("challenge_id") != challenge_id:
+            continue
+        out.append(doc)
+    return out
+
+
 def _baseline_path(platform: str) -> Path:
     d = Path(settings.jobs_dir).parent / "platform_baselines"
     d.mkdir(parents=True, exist_ok=True)
