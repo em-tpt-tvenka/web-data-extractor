@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 
-from app.captcha.models import CaptchaChallenge
+from app.captcha.models import CaptchaChallenge, InterventionType
 from app.core.config import settings
 
 
@@ -25,14 +25,37 @@ class LocalDesktopBrowserAccess(BrowserAccessProvider):
     already-open, already-visible local browser window for this platform."""
 
     async def describe_access(self, challenge: CaptchaChallenge) -> dict:
+        # Instagram's very first login (no stored session yet) runs through
+        # the headless Docker worker containers in this deployment, which
+        # have no window to show at all -- unlike every other challenge here,
+        # there is no already-open browser to switch to. The only way to
+        # clear it is the separate "Log in now" action (app.platforms.
+        # instagram.login_flow), which opens its own window from the API
+        # process (the one process in this deployment with a real desktop).
+        if challenge.platform == "instagram" and challenge.challenge_type == InterventionType.AUTHENTICATION_REQUIRED.value:
+            return {
+                "mode": "remote_trigger",
+                "platform": challenge.platform,
+                "profile_dir": settings.profile_for("instagram"),
+                "instructions": (
+                    "This job ran in a headless worker with no browser window to show. Click "
+                    "\"Log in now\" here (or POST /captcha/instagram/login) to open a real Chrome "
+                    "window and sign in directly in it -- this app never sees, stores, or logs "
+                    "what you type. Once you're logged in, close that window; the matching "
+                    "request(s) resolve automatically and the job retries on its own."
+                ),
+            }
         return {
             "mode": "local_desktop",
             "platform": challenge.platform,
             "profile_dir": settings.profile_for(challenge.platform),
             "instructions": (
                 f"The {challenge.platform} browser window is already open on this machine "
-                "(headed mode). Switch to it, solve the challenge, then mark this "
-                "challenge resolved via `python -m app.tools.captcha_review`."
+                "(headed mode). Switch to it and complete the request there -- type any "
+                "username/password/OTP directly into that window, never here. This app "
+                "never sees, stores, or logs what you type. Once it's done, come back and "
+                "click \"Mark resolved\" (CAPTCHA & Access, or `python -m "
+                "app.tools.captcha_review` from the CLI)."
             ),
         }
 

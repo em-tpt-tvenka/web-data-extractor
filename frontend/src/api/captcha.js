@@ -2,9 +2,14 @@ import { get, post } from "./client";
 
 export const listPendingChallenges = (jobId) =>
   get(`/captcha/pending${jobId ? `?job_id=${encodeURIComponent(jobId)}` : ""}`);
+export const listChallengeHistory = (limit) =>
+  get(`/captcha/history${limit ? `?limit=${limit}` : ""}`);
 export const getChallenge = (id) => get(`/captcha/${id}`);
 export const resolveChallenge = (id, note) => post(`/captcha/${id}/resolve`, note ? { note } : {});
 export const failChallenge = (id, note) => post(`/captcha/${id}/fail`, note ? { note } : {});
+
+export const getInstagramLoginStatus = () => get(`/captcha/instagram/login/status`);
+export const startInstagramLogin = () => post(`/captcha/instagram/login`);
 
 export const listAnomalies = (platform, status) => {
   const params = new URLSearchParams();

@@ -1,8 +1,10 @@
 import { useEffect, useState } from "react";
+import { useNavigate } from "react-router-dom";
 import { BellIcon, TrendUpIcon } from "./icons.jsx";
 
-export default function Header() {
+export default function Header({ interventionCount = 0 }) {
   const [healthy, setHealthy] = useState(null);
+  const navigate = useNavigate();
 
   useEffect(() => {
     let cancelled = false;
@@ -41,8 +43,19 @@ export default function Header() {
         >
           {healthy === null ? "CHECKING" : healthy ? "API ONLINE" : "API DOWN"}
         </span>
-        <button className="text-plum/60 hover:text-plum" aria-label="Notifications">
+        <button
+          className="relative text-plum/60 hover:text-plum"
+          aria-label={interventionCount > 0
+            ? `${interventionCount} action${interventionCount === 1 ? "" : "s"} needed`
+            : "Notifications"}
+          onClick={() => navigate("/captcha")}
+        >
           <BellIcon />
+          {interventionCount > 0 && (
+            <span className="absolute -top-1.5 -right-1.5 min-w-[18px] h-[18px] px-1 rounded-full bg-coral text-white text-[10px] font-bold flex items-center justify-center">
+              {interventionCount > 9 ? "9+" : interventionCount}
+            </span>
+          )}
         </button>
       </div>
     </header>

@@ -2,8 +2,11 @@ from fastapi import APIRouter, Query
 from pydantic import BaseModel
 
 from app.captcha.anomaly_repository import anomaly_repository as _anomalies
+from app.captcha.event_repository import event_repository as _events
+from app.captcha.state_repository import state_repository as _state_repo
 from app.core.exceptions import ChallengeNotFoundError
 from app.captcha.human_handler import human_handler as _handler
+from app.platforms.instagram import login_flow as _ig_login
 
 router = APIRouter(prefix="/captcha", tags=["captcha"])
 
@@ -15,6 +18,17 @@ class ChallengeActionRequest(BaseModel):
 @router.get("/pending")
 async def list_pending(job_id: str | None = Query(default=None)) -> list[dict]:
     return await _handler.list_pending(job_id=job_id)
+
+
+# Registered before the /{challenge_id} catch-all below, so "/captcha/history"
+# isn't swallowed as a challenge_id lookup.
+@router.get("/history")
+async def list_history(limit: int = Query(default=200, ge=1, le=1000)) -> list[dict]:
+    """Every challenge regardless of state (active + resolved/failed/timed
+    out/cancelled), most recently detected first -- "/pending" stays the
+    live/active-only list."""
+    challenges = await _state_repo.list_all(limit=limit)
+    return [c.to_doc() for c in challenges]
 
 
 # Anomaly routes are registered before the /{challenge_id} catch-all below,
@@ -46,6 +60,23 @@ async def acknowledge_anomaly(event_id: str) -> dict:
     return updated.to_doc()
 
 
+# Registered before the /{challenge_id} catch-all below, so "/captcha/instagram/login"
+# isn't swallowed as a challenge_id lookup.
+@router.get("/instagram/login/status")
+async def instagram_login_status() -> dict:
+    return _ig_login.status()
+
+
+@router.post("/instagram/login")
+async def instagram_login_start() -> dict:
+    """Opens a real, visible Chrome window from this (host) process and waits
+    for a human to log in to Instagram directly in it -- the only thing that
+    can resolve a headless worker's AUTHENTICATION_REQUIRED challenge, since
+    the worker container itself has no window to show. On success, every
+    matching pending challenge is resolved and its job retried automatically."""
+    return await _ig_login.start_interactive_login()
+
+
 @router.get("/{challenge_id}")
 async def get_challenge(challenge_id: str) -> dict:
     challenge = await _handler.get(challenge_id)
@@ -62,3 +93,18 @@ async def resolve_challenge(challenge_id: str, body: ChallengeActionRequest | No
 async def fail_challenge(challenge_id: str, body: ChallengeActionRequest | None = None) -> dict:
     challenge = await _handler.fail(challenge_id, reason=body.note if body else None)
     return challenge.to_doc()
+
+
+@router.post("/{challenge_id}/cancel")
+async def cancel_challenge(challenge_id: str, body: ChallengeActionRequest | None = None) -> dict:
+    """Cancels the *challenge* only -- cancelling the scraping job itself (if
+    the operator wants to give up on the job entirely, not just this one
+    wait) is a separate action via the existing jobs API."""
+    challenge = await _handler.cancel(challenge_id, reason=body.note if body else None)
+    return challenge.to_doc()
+
+
+@router.get("/{challenge_id}/events")
+async def list_challenge_events(challenge_id: str) -> list[dict]:
+    events = await _events.for_challenge(challenge_id)
+    return [e.to_doc() for e in events]

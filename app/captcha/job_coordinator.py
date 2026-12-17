@@ -7,7 +7,16 @@ from datetime import timedelta
 
 from app.captcha.classifier import classifier
 from app.captcha.detector import detector
-from app.captcha.models import CaptchaChallenge, CaptchaUnresolvedError, ChallengeState, RecoveryStrategy, utcnow
+from app.captcha.event_repository import InterventionEventRepository, event_repository
+from app.captcha.models import (
+    CaptchaChallenge,
+    CaptchaUnresolvedError,
+    ChallengeState,
+    InterventionEvent,
+    InterventionEventType,
+    RecoveryStrategy,
+    utcnow,
+)
 from app.captcha.notification_service import CaptchaNotificationService, notification_service
 from app.captcha.recovery_engine import CaptchaRecoveryEngine, recovery_engine
 from app.captcha.state_repository import CaptchaStateRepository, state_repository
@@ -46,6 +55,7 @@ class CaptchaJobCoordinator:
         recovery: CaptchaRecoveryEngine | None = None,
         strategy_registry: CaptchaStrategyRegistry | None = None,
         jobs: JobRepository | None = None,
+        events: InterventionEventRepository | None = None,
     ) -> None:
         self._repo = repo or state_repository
         self._notifier = notifier or notification_service
@@ -53,6 +63,7 @@ class CaptchaJobCoordinator:
         self._recovery = recovery or recovery_engine
         self._registry = strategy_registry or registry
         self._jobs = jobs or JobRepository()
+        self._events = events or event_repository
 
     async def handle_challenge(
         self,
@@ -69,15 +80,22 @@ class CaptchaJobCoordinator:
         max_retries: int = 0,
         cancel_requested: Callable[[], Awaitable[bool]] | None = None,
         wait_seconds: float | None = None,
+        notify_only: bool = False,
     ) -> bool:
         """Returns True once clear (or if nothing was blocking in the first
         place). Raises CaptchaUnresolvedError if genuinely stuck: headless
         with no one to hand off to, a human wait that timed out, or
         cancellation observed mid-wait. ``wait_seconds`` overrides
         ``settings.captcha_wait_seconds`` for this call (each platform's own
-        EngineConfig.captcha_wait_seconds, same as before migration)."""
+        EngineConfig.captcha_wait_seconds, same as before migration).
+        ``notify_only=True`` is for a headless caller that has an *out-of-band*
+        way for a human to resolve this later (today: Instagram's "Log in now"
+        action, which opens a real browser from the API process instead of the
+        headless worker) -- the challenge is still created, notified, and left
+        WAITING_FOR_HUMAN for that other flow to resolve, but this call returns
+        immediately (raising) since nothing in this process can wait on it."""
         profile = self._registry.get(platform)
-        detection, sub_type = detector.detect(
+        detection, sub_type, intervention_type = detector.detect(
             text=page_text, status=status_code, url=url,
             extra_captcha=profile.extra_captcha, extra_captcha_url=profile.extra_captcha_url,
             extra_rate_limit=profile.extra_rate_limit, extra_access_denied=profile.extra_access_denied,
@@ -89,20 +107,38 @@ class CaptchaJobCoordinator:
         challenge_id = identifiers.challenge_id()
         challenge = CaptchaChallenge(
             challenge_id=challenge_id, job_id=job_id, platform=platform,
-            challenge_type=detection.status.value, sub_type=sub_type, reason=detection.reason,
+            challenge_type=intervention_type, sub_type=sub_type, reason=detection.reason,
         )
         await self._repo.create(challenge)
         await self._repo.set_state(challenge_id, ChallengeState.CLASSIFIED.value, classified_at=utcnow())
+        await self._record_event(
+            challenge_id, job_id, platform, InterventionEventType.CHALLENGE_DETECTED.value,
+            {"challenge_type": intervention_type, "sub_type": sub_type, "reason": detection.reason},
+        )
         _log.warning("event=captcha_detected platform=%s job_id=%s challenge_id=%s type=%s sub_type=%s",
-                     platform, job_id, challenge_id, detection.status.value, sub_type)
+                     platform, job_id, challenge_id, intervention_type, sub_type)
 
         strategy = classifier.strategy_for(detection, profile)
         if strategy is RecoveryStrategy.RETRY_WITH_BACKOFF:
             return await self._auto_recovery(challenge_id, detection, platform, job_id, attempt, max_retries)
+        if notify_only:
+            return await self._notify_only(challenge_id, platform, job_id, intervention_type, wait_seconds)
         return await self._wait_for_human(
             challenge_id, platform, job_id, headless=headless, wait_for_clear=wait_for_clear,
-            cancel_requested=cancel_requested, wait_seconds=wait_seconds,
+            cancel_requested=cancel_requested, wait_seconds=wait_seconds, intervention_type=intervention_type,
         )
+
+    async def _record_event(
+        self, challenge_id: str, job_id: str, platform: str, event_type: str, details: dict,
+    ) -> None:
+        try:
+            await self._events.create(InterventionEvent(
+                event_id=identifiers.intervention_event_id(), job_id=job_id, challenge_id=challenge_id,
+                platform=platform, event_type=event_type, details=details,
+            ))
+        except Exception:
+            _log.exception("event=intervention_event_record_failed challenge_id=%s event_type=%s",
+                            challenge_id, event_type)
 
     async def _auto_recovery(
         self, challenge_id: str, detection, platform: str, job_id: str, attempt: int, max_retries: int,
@@ -121,38 +157,92 @@ class CaptchaJobCoordinator:
                                     resolution_method="auto_recovery")
         return True
 
+    async def _notify_only(
+        self, challenge_id: str, platform: str, job_id: str, intervention_type: str,
+        wait_seconds: float | None,
+    ) -> bool:
+        if wait_seconds is None:
+            wait_seconds = settings.captcha_ttl_overrides.get(intervention_type, settings.captcha_wait_seconds)
+        deadline_at = utcnow() + timedelta(seconds=wait_seconds)
+        await self._repo.set_state(
+            challenge_id, ChallengeState.WAITING_FOR_HUMAN.value, wait_deadline_at=deadline_at,
+        )
+        await self._record_event(
+            challenge_id, job_id, platform, InterventionEventType.INTERVENTION_CREATED.value,
+            {"challenge_type": intervention_type, "wait_seconds": wait_seconds},
+        )
+        await self._record_event(challenge_id, job_id, platform, InterventionEventType.JOB_PAUSED.value, {})
+        challenge = await self._repo.get(challenge_id)
+        if challenge is not None:
+            await self._notifier.notify(challenge)
+            await self._record_event(challenge_id, job_id, platform,
+                                      InterventionEventType.USER_NOTIFIED.value, {})
+        # This job attempt still fails right away -- there is no live browser
+        # in this process to keep waiting in. The challenge itself stays
+        # WAITING_FOR_HUMAN (visible in the Action Center/popup, time-bounded
+        # by the usual TTL sweep) for the out-of-band flow to resolve and
+        # retry the job once a human has acted.
+        raise CaptchaUnresolvedError(
+            f"{platform}: no visible browser in this worker to hand off to -- resolve from "
+            "CAPTCHA & Access (e.g. \"Log in now\"), then retry the job"
+        )
+
     async def _wait_for_human(
         self, challenge_id: str, platform: str, job_id: str, *, headless: bool,
         wait_for_clear: Callable[[], Awaitable[bool]] | None,
         cancel_requested: Callable[[], Awaitable[bool]] | None,
         wait_seconds: float | None,
+        intervention_type: str,
     ) -> bool:
         if headless or wait_for_clear is None:
             reason = ("headless; no visible browser to hand off to" if headless
                       else "no clearance check available")
             await self._repo.set_state(challenge_id, ChallengeState.FAILED.value, resolved_at=utcnow(),
                                         notes=reason)
+            await self._record_event(challenge_id, job_id, platform,
+                                      InterventionEventType.INTERVENTION_FAILED.value, {"reason": reason})
             raise CaptchaUnresolvedError(reason)
 
-        wait_seconds = wait_seconds if wait_seconds is not None else settings.captcha_wait_seconds
+        if wait_seconds is None:
+            wait_seconds = settings.captcha_ttl_overrides.get(intervention_type, settings.captcha_wait_seconds)
         deadline_at = utcnow() + timedelta(seconds=wait_seconds)
         await self._repo.set_state(
             challenge_id, ChallengeState.WAITING_FOR_HUMAN.value, wait_deadline_at=deadline_at,
         )
+        await self._record_event(
+            challenge_id, job_id, platform, InterventionEventType.INTERVENTION_CREATED.value,
+            {"challenge_type": intervention_type, "wait_seconds": wait_seconds},
+        )
+        await self._record_event(challenge_id, job_id, platform, InterventionEventType.JOB_PAUSED.value, {})
         challenge = await self._repo.get(challenge_id)
         if challenge is not None:
             await self._notifier.notify(challenge)
+            await self._record_event(challenge_id, job_id, platform,
+                                      InterventionEventType.USER_NOTIFIED.value, {})
         await self._mark_job_status(job_id, JobStatus.waiting_for_verification)
 
         try:
-            return await self._wait_loop(
+            result = await self._wait_loop(
                 challenge_id, platform, job_id, wait_for_clear, cancel_requested, wait_seconds,
             )
+        except CaptchaUnresolvedError as exc:
+            doc = await self._repo.get(challenge_id)
+            event_type = {
+                ChallengeState.TIMED_OUT.value: InterventionEventType.INTERVENTION_TIMED_OUT.value,
+                ChallengeState.CANCELLED.value: InterventionEventType.INTERVENTION_CANCELLED.value,
+            }.get(doc.state if doc else None, InterventionEventType.INTERVENTION_FAILED.value)
+            await self._record_event(challenge_id, job_id, platform, event_type, {"reason": str(exc)})
+            raise
         finally:
             # Whatever happened (resolved, timed out, cancelled, failed), the
             # job is no longer *waiting* -- run_job's own retry/terminal-status
             # logic takes over immediately after this call returns or raises.
             await self._mark_job_status(job_id, JobStatus.running)
+        await self._record_event(challenge_id, job_id, platform,
+                                  InterventionEventType.AUTHENTICATION_SUCCEEDED.value, {})
+        await self._record_event(challenge_id, job_id, platform,
+                                  InterventionEventType.JOB_RESUMED.value, {})
+        return result
 
     async def _mark_job_status(self, job_id: str, status: JobStatus) -> None:
         try:

@@ -59,6 +59,23 @@ class ChallengeSubType(str, Enum):
     UNKNOWN = "unknown"
 
 
+class InterventionType(str, Enum):
+    """Why a human is being asked to step in -- broader than ChallengeSubType
+    (which is only a CAPTCHA-vendor detail). Written into
+    CaptchaChallenge.challenge_type in place of the old blanket "CAPTCHA"
+    label for every checkpoint/login-wall case, so the Action Center can
+    show the operator what is actually being asked of them."""
+
+    AUTHENTICATION_REQUIRED = "AUTHENTICATION_REQUIRED"
+    OTP_REQUIRED = "OTP_REQUIRED"
+    CAPTCHA_REQUIRED = "CAPTCHA_REQUIRED"
+    ACCOUNT_CHECKPOINT = "ACCOUNT_CHECKPOINT"
+    ADDITIONAL_VERIFICATION_REQUIRED = "ADDITIONAL_VERIFICATION_REQUIRED"
+    ACCESS_RESTRICTED = "ACCESS_RESTRICTED"
+    RATE_LIMITED = "RATE_LIMITED"
+    SESSION_EXPIRED = "SESSION_EXPIRED"
+
+
 class RecoveryStrategy(str, Enum):
     """The only two legitimate automated responses to a detected challenge.
     There is deliberately no "solve"/"bypass" member anywhere in this system:
@@ -79,6 +96,24 @@ class CaptchaUnresolvedError(RuntimeError):
 
 def utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _parse_dt(value: Any) -> datetime | None:
+    """Mongo returns a native datetime already; the local-file store
+    round-trips every datetime through JSON (local_state.write_json's
+    ``_default``), so it comes back as an ISO string there -- parse it back
+    so callers can do datetime arithmetic (e.g. comparing against utcnow())
+    regardless of which backend is active. PyMongo's native datetimes are
+    offset-naive (BSON has no timezone concept) even though every datetime
+    this app ever writes is UTC (utcnow()) -- without re-attaching tzinfo,
+    comparing one against utcnow() raises "can't compare offset-naive and
+    offset-aware datetimes" (hit by app.captcha.tasks.expire_stale_interventions
+    the moment MongoDB is the active backend)."""
+    if value is None:
+        return value
+    if isinstance(value, datetime):
+        return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+    return datetime.fromisoformat(value)
 
 
 class AnomalySeverity(str, Enum):
@@ -156,6 +191,65 @@ class AnomalyEvent:
         )
 
 
+class InterventionEventType(str, Enum):
+    """The lifecycle events recorded for one challenge's history -- purely
+    observability, never a source of truth for state (ChallengeState is).
+    `details` on InterventionEvent is always built from fields already on
+    CaptchaChallenge (platform/type/reason) -- never from page text,
+    credentials, or OTP values."""
+
+    CHALLENGE_DETECTED = "CHALLENGE_DETECTED"
+    INTERVENTION_CREATED = "INTERVENTION_CREATED"
+    JOB_PAUSED = "JOB_PAUSED"
+    USER_NOTIFIED = "USER_NOTIFIED"
+    AUTHENTICATION_SUCCEEDED = "AUTHENTICATION_SUCCEEDED"
+    JOB_RESUMED = "JOB_RESUMED"
+    INTERVENTION_FAILED = "INTERVENTION_FAILED"
+    INTERVENTION_TIMED_OUT = "INTERVENTION_TIMED_OUT"
+    INTERVENTION_CANCELLED = "INTERVENTION_CANCELLED"
+
+
+@dataclass
+class InterventionEvent:
+    """One lifecycle event for a challenge, recorded in the
+    ``intervention_events`` collection (separate from
+    ``captcha_challenges``) so full history survives even after the active
+    challenge document moves on to a new state. Dual-mode repository
+    pattern, same shape as AnomalyEvent."""
+
+    event_id: str
+    job_id: str
+    challenge_id: str
+    platform: str
+    event_type: str
+    details: dict[str, Any] = field(default_factory=dict)
+    created_at: datetime = field(default_factory=utcnow)
+
+    def to_doc(self) -> dict[str, Any]:
+        return {
+            "_id": self.event_id,
+            "event_id": self.event_id,
+            "job_id": self.job_id,
+            "challenge_id": self.challenge_id,
+            "platform": self.platform,
+            "event_type": self.event_type,
+            "details": self.details,
+            "created_at": self.created_at,
+        }
+
+    @classmethod
+    def from_doc(cls, doc: dict[str, Any]) -> InterventionEvent:
+        return cls(
+            event_id=doc["event_id"],
+            job_id=doc["job_id"],
+            challenge_id=doc["challenge_id"],
+            platform=doc["platform"],
+            event_type=doc["event_type"],
+            details=doc.get("details") or {},
+            created_at=_parse_dt(doc.get("created_at")) or utcnow(),
+        )
+
+
 @dataclass
 class CaptchaChallenge:
     """One challenge instance. A job can accumulate more than one over its
@@ -207,11 +301,11 @@ class CaptchaChallenge:
             sub_type=doc.get("sub_type", ChallengeSubType.UNKNOWN.value),
             state=doc.get("state", ChallengeState.DETECTED.value),
             reason=doc.get("reason", ""),
-            detected_at=doc.get("detected_at") or utcnow(),
-            classified_at=doc.get("classified_at"),
-            resolved_at=doc.get("resolved_at"),
+            detected_at=_parse_dt(doc.get("detected_at")) or utcnow(),
+            classified_at=_parse_dt(doc.get("classified_at")),
+            resolved_at=_parse_dt(doc.get("resolved_at")),
             attempts=doc.get("attempts", 0),
-            wait_deadline_at=doc.get("wait_deadline_at"),
+            wait_deadline_at=_parse_dt(doc.get("wait_deadline_at")),
             resolution_method=doc.get("resolution_method"),
             notes=doc.get("notes"),
         )
@@ -219,6 +313,8 @@ class CaptchaChallenge:
 
 __all__ = [
     "ChallengeState", "NON_TERMINAL_STATES", "TERMINAL_STATES", "UNRESOLVED_TERMINAL_STATES",
-    "ChallengeSubType", "RecoveryStrategy", "CaptchaUnresolvedError", "CaptchaChallenge", "utcnow",
+    "ChallengeSubType", "InterventionType", "RecoveryStrategy", "CaptchaUnresolvedError",
+    "CaptchaChallenge", "utcnow",
     "AnomalySeverity", "AnomalyType", "AnomalyEvent",
+    "InterventionEventType", "InterventionEvent",
 ]

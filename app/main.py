@@ -6,6 +6,7 @@ from fastapi.responses import JSONResponse
 
 from app.api.v1 import captcha, jobs, platforms, records, scraping, social
 from app.captcha.anomaly_repository import anomaly_repository, baseline_repository
+from app.captcha.event_repository import event_repository
 from app.captcha.state_repository import state_repository as captcha_state_repository
 from app.core.config import settings
 from app.core.exceptions import AppError
@@ -27,6 +28,7 @@ async def lifespan(app: FastAPI):
             await captcha_state_repository.ensure_indexes()
             await anomaly_repository.ensure_indexes()
             await baseline_repository.ensure_indexes()
+            await event_repository.ensure_indexes()
         else:
             _log.info("event=mongodb_disabled msg=scraped data is saved to local JSON/Excel only")
     except Exception as exc:

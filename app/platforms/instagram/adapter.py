@@ -130,8 +130,6 @@ class InstagramAdapter(PlatformAdapter):
             captcha_wait_seconds=settings.captcha_wait_seconds,
             min_delay_seconds=settings.instagram_min_delay_seconds,
             max_delay_seconds=settings.instagram_max_delay_seconds,
-            username=settings.instagram_username,
-            password=settings.instagram_password,
             session_id=settings.instagram_sessionid,
             debug_dir=settings.debug_dir,
         )

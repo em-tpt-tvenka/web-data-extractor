@@ -31,6 +31,7 @@ class CaptchaManager:
         max_retries: int = 0,
         wait_seconds: float | None = None,
         cancel_requested: Callable[[], Awaitable[bool]] | None = None,
+        notify_only: bool = False,
     ) -> bool:
         async def _combined_cancel_requested() -> bool:
             # Always checks the orchestrator's own cross-process-safe
@@ -51,12 +52,16 @@ class CaptchaManager:
         # attempt (same as today's headless behaviour) instead of being
         # silently treated as cleared -- it never papers over a real block.
         effective_headless = headless or not settings.captcha_system_enabled
+        # Same kill switch applies to the notify-only path: disabled, there is
+        # no Action Center entry to resolve from either, so this collapses
+        # back to a plain immediate failure.
+        effective_notify_only = notify_only and settings.captcha_system_enabled
 
         return await self._coordinator.handle_challenge(
             platform=platform, job_id=job_id, page_text=page_text, status_code=status_code, url=url,
             headless=effective_headless, wait_for_clear=wait_for_clear, checkpoint_kind=checkpoint_kind,
             attempt=attempt, max_retries=max_retries, cancel_requested=_combined_cancel_requested,
-            wait_seconds=wait_seconds,
+            wait_seconds=wait_seconds, notify_only=effective_notify_only,
         )
 
 

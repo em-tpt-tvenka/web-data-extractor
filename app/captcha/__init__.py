@@ -9,5 +9,6 @@ from __future__ import annotations
 CAPTCHA_CHALLENGES = "captcha_challenges"
 ANOMALY_EVENTS = "anomaly_events"
 PLATFORM_BASELINES = "platform_baselines"
+INTERVENTION_EVENTS = "intervention_events"
 
-__all__ = ["CAPTCHA_CHALLENGES", "ANOMALY_EVENTS", "PLATFORM_BASELINES"]
+__all__ = ["CAPTCHA_CHALLENGES", "ANOMALY_EVENTS", "PLATFORM_BASELINES", "INTERVENTION_EVENTS"]

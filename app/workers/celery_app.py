@@ -15,6 +15,7 @@ celery_app = Celery(
         "app.workers.tasks",
         "app.reporting.workers.report_tasks",
         "app.ops.tasks",
+        "app.captcha.tasks",
     ],
 )
 
@@ -42,5 +43,9 @@ celery_app.conf.beat_schedule = {
     "mongo-disk-monitor": {
         "task": "ops.check_disk_usage",
         "schedule": crontab(minute="*/30"),
+    },
+    "captcha-expire-stale-interventions": {
+        "task": "captcha.expire_stale_interventions",
+        "schedule": crontab(minute="*/5"),
     },
 }

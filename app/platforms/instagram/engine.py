@@ -155,11 +155,6 @@ async ([url, appId]) => {
 """
 
 
-def _mask(value: str | None) -> str:
-    """Account name for logs: first two characters only (L1)."""
-    return f"{value[:2]}***" if value else "-"
-
-
 class LoginRequired(RuntimeError):
     pass
 
@@ -250,8 +245,6 @@ class EngineConfig:
     captcha_wait_seconds: int = 300
     min_delay_seconds: float = 3.0
     max_delay_seconds: float = 7.0
-    username: str | None = None
-    password: str | None = None
     session_id: str | None = None
     debug_dir: str | None = None
     # The orchestrator's job_id, so a CAPTCHA/checkpoint pause is attributable
@@ -448,82 +441,85 @@ class InstagramEngine:
             _log.info("event=session_ok")
             await self._check_blocked(page)
             return page
+        if await self._login_with_pending_handoff(page, ctx):
+            await self._check_blocked(page)
+            return page
         if cfg.session_id and await self._login_with_session_cookie(page, ctx):
             await self._check_blocked(page)
             return page
-        if cfg.username and cfg.password:
-            _log.info("event=login_attempt user=%s", _mask(cfg.username))
-            await self._goto(page, f"{BASE}/accounts/login/")
-            await self._dismiss(page)
-            try:
-                user_box = page.locator(
-                    'input[name="username"], input[name="email"], input[autocomplete="username"], '
-                    'input[aria-label*="username" i], input[aria-label*="email" i]').first
-                pass_box = page.locator(
-                    'input[name="password"], input[name="pass"], input[type="password"]').first
-                await user_box.wait_for(state="visible", timeout=25_000)
-                # Type like a person (some builds ignore programmatic fill()).
-                await user_box.click()
-                await user_box.press_sequentially(cfg.username, delay=random.randint(60, 140))
-                await pass_box.click()
-                await pass_box.press_sequentially(cfg.password, delay=random.randint(60, 140))
-                await page.wait_for_timeout(600)
-                submit = page.locator('button[type="submit"], div[role="button"]:has-text("Log in")').first
-                try:
-                    await submit.click(timeout=8_000)
-                except Exception:
-                    await pass_box.press("Enter")
-                # Wait for the session cookie rather than a fixed sleep.
-                for _ in range(15):
-                    await asyncio.sleep(2)
-                    if await self._logged_in(ctx):
-                        break
-            except Exception as exc:
-                _log.warning("event=login_form_failed error=%s", exc)
-                await self._save_debug(page, "login_form")
-            try:
-                body = (await page.locator("body").inner_text(timeout=4000))[:4000]
-            except Exception:
-                body = ""
-            if re.search(r"password (you entered )?(was|is) incorrect|incorrect password|"
-                         r"username you entered doesn.t belong", body, re.I):
-                await self._save_debug(page, "login_rejected")
-                raise LoginRequired("Instagram rejected the username/password in .env "
-                                    "(INSTAGRAM_USERNAME / INSTAGRAM_PASSWORD)")
-            await self._dismiss(page)
-            if await self._logged_in(ctx):
-                _log.info("event=login_ok")
-                return page
-        if cfg.headless:
-            raise LoginRequired("no Instagram session in the browser profile; run once with "
-                                "BROWSER_HEADLESS=false and log in, or set INSTAGRAM_USERNAME/PASSWORD")
-        _log.warning("event=login_wait seconds=%d msg=log in to Instagram (and finish any 2FA / "
-                     "checkpoint) in the opened browser window", cfg.captcha_wait_seconds)
+        # No stored session and no session-cookie login: this account has
+        # never been signed in here (or Instagram invalidated it). Credentials
+        # are never entered by this app -- hand off to a human via the same
+        # centralized CAPTCHA/intervention system every checkpoint already
+        # uses (app/captcha/), instead of a bespoke login flow here. A
+        # non-headless run shows the real, visible Instagram login page and
+        # waits right here for a human to sign in in that window. A headless
+        # run (the Docker worker containers) has no window to show at all --
+        # notify_only still creates a visible Action Center entry, but this
+        # attempt fails immediately; app.platforms.instagram.login_flow (run
+        # from the API process, which does have a desktop) is the out-of-band
+        # "Log in now" action that resolves it and retries the job.
         if checkpoint_kind(page.url) is None:  # already on a login/checkpoint page: stay there
             await self._goto(page, f"{BASE}/accounts/login/")
-        # Poll the browser's cookies, not the tab: logging in can replace or
-        # close the tab, which must not abort the run.
-        waited = 0
-        while waited < cfg.captcha_wait_seconds:
-            await asyncio.sleep(5)
-            waited += 5
-            if await self._logged_in(ctx):
-                _log.info("event=login_ok waited=%ds", waited)
-                await asyncio.sleep(3)
-                page = await self._live_page(ctx, page)
-                await self._dismiss(page)
-                return page
-            if page.is_closed():
-                if not await self._browser_alive(ctx):
-                    raise LoginRequired("the browser window was closed before the login finished")
-                page = await self._live_page(ctx, page)
-        raise LoginRequired(f"not logged in after waiting {cfg.captcha_wait_seconds}s")
+
+        async def _clear_check() -> bool:
+            return await self._logged_in(ctx)
+
+        try:
+            await captcha_manager.handle_challenge(
+                platform="instagram", job_id=cfg.job_id, checkpoint_kind="no_active_session",
+                headless=cfg.headless, wait_for_clear=(None if cfg.headless else _clear_check),
+                wait_seconds=cfg.captcha_wait_seconds, notify_only=cfg.headless,
+            )
+        except CaptchaUnresolvedError as exc:
+            raise LoginRequired(f"not logged in: {exc}") from exc
+
+        _log.info("event=login_ok method=human_in_the_loop")
+        await asyncio.sleep(3)
+        page = await self._live_page(ctx, page)
+        await self._dismiss(page)
+        await self._check_blocked(page)
+        return page
 
     async def _login_with_session_cookie(self, page: Page, ctx) -> bool:
         """Install the `sessionid` cookie from INSTAGRAM_SESSIONID (copied from
         a browser where the account is logged in) and verify it is accepted."""
         from urllib.parse import unquote
         value = unquote(self.cfg.session_id.strip().strip('"'))
+        return await self._install_session_cookie(page, ctx, value, method="session_cookie")
+
+    def _pending_login_handoff_path(self) -> Path | None:
+        if not self.cfg.chrome_profile_dir:
+            return None
+        return Path(self.cfg.chrome_profile_dir) / ".pending_sessionid.json"
+
+    async def _login_with_pending_handoff(self, page: Page, ctx) -> bool:
+        """Picks up a sessionid captured live by the separate "Log in now"
+        flow (app.platforms.instagram.login_flow) right when a human
+        finishes signing in. Instagram sometimes issues a session-only
+        cookie (no Expires/Max-Age) that Chrome drops from its on-disk
+        profile the moment that other browser closes -- so just sharing the
+        profile directory would silently lose it even though login just
+        succeeded. Consumes (deletes) the file either way, so a rejected/
+        stale value is never retried forever."""
+        path = self._pending_login_handoff_path()
+        if path is None or not path.exists():
+            return False
+        value = ""
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            value = (data.get("sessionid") or "").strip()
+        except Exception:
+            _log.warning("event=session_handoff_read_failed")
+        try:
+            path.unlink(missing_ok=True)
+        except Exception:
+            pass
+        if not value:
+            return False
+        return await self._install_session_cookie(page, ctx, value, method="login_now_handoff")
+
+    async def _install_session_cookie(self, page: Page, ctx, value: str, method: str) -> bool:
         try:
             await ctx.add_cookies([{
                 "name": "sessionid", "value": value, "domain": ".instagram.com", "path": "/",
@@ -535,21 +531,14 @@ class InstagramEngine:
             await page.wait_for_timeout(4000)
             await self._dismiss(page)
         except Exception as exc:
-            _log.warning("event=session_cookie_failed error=%s", exc)
+            _log.warning("event=session_cookie_failed method=%s error=%s", method, exc)
             return False
         # A rejected cookie is dropped by Instagram and the login wall returns.
         if await self._logged_in(ctx) and "/accounts/login" not in page.url:
-            _log.info("event=login_ok method=session_cookie")
+            _log.info("event=login_ok method=%s", method)
             return True
-        _log.warning("event=session_cookie_rejected msg=INSTAGRAM_SESSIONID is expired or invalid")
+        _log.warning("event=session_cookie_rejected method=%s", method)
         return False
-
-    async def _browser_alive(self, ctx) -> bool:
-        try:
-            await ctx.cookies(BASE)
-            return True
-        except Exception:
-            return False
 
     async def _live_page(self, ctx, page: Page) -> Page:
         if not page.is_closed():

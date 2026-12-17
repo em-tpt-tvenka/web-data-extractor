@@ -6,7 +6,9 @@ from datetime import datetime, timezone
 
 from app.captcha.anomaly_monitor import anomaly_monitor
 from app.captcha.failure_category import classify_anomaly, classify_challenge, classify_exception
-from app.captcha.models import ChallengeState, CaptchaUnresolvedError, UNRESOLVED_TERMINAL_STATES
+from app.captcha.models import (
+    ChallengeState, CaptchaUnresolvedError, NON_TERMINAL_STATES, UNRESOLVED_TERMINAL_STATES,
+)
 from app.captcha.state_repository import state_repository as captcha_state_repository
 from app.core.config import settings
 from app.core.exceptions import JobCancelledError, ScrapingError
@@ -52,16 +54,51 @@ _NON_RETRYABLE_MARKERS = (
 )
 
 
-def _is_non_retryable(exc: Exception) -> bool:
+def _unwrap_captcha_unresolved(exc: Exception) -> CaptchaUnresolvedError | None:
+    """Recovers a CaptchaUnresolvedError even if a platform engine wrapped it
+    in its own exception type (e.g. instagram.engine.LoginRequired wraps it
+    via `raise LoginRequired(...) from exc`, for a more specific message) --
+    an isinstance check on the outer exception alone would miss it, silently
+    turning an unresolved-CAPTCHA/notify-only failure back into an ordinary
+    retryable error."""
+    seen: BaseException | None = exc
+    while seen is not None:
+        if isinstance(seen, CaptchaUnresolvedError):
+            return seen
+        seen = seen.__cause__
+    return None
+
+
+async def _job_has_open_challenge(job_id: str) -> bool:
+    """Whether this job currently has a non-terminal captcha challenge (e.g.
+    WAITING_FOR_HUMAN from Instagram's notify_only path) -- the one signal
+    that survives even when a platform engine swallows the original
+    exception into a plain string before it ever reaches here. Instagram's
+    own engine.run() does exactly that: it catches LoginRequired internally,
+    stores it as text on `self.aborted`, and returns normally; its adapter
+    then raises a brand-new ScrapingError built from that string, with no
+    `__cause__` and no surviving exception identity to unwrap. Querying the
+    challenge this job's own attempt just created is the only way to still
+    recognize "a human/out-of-band flow owns resuming this" in that case."""
+    try:
+        challenges = await captcha_state_repository.for_job(job_id)
+    except Exception:
+        return False
+    return any(ChallengeState(c.state) in NON_TERMINAL_STATES for c in challenges)
+
+
+async def _is_non_retryable(job_id: str, exc: Exception) -> bool:
     # Any unresolved CAPTCHA/access-restriction (headless with no one to hand
     # off to, a human wait that timed out, or an operator/user giving up) --
     # isinstance check is robust regardless of the specific reason string,
     # unlike substring-matching the message (app.captcha.job_coordinator
     # raises this with many different reason texts).
-    if isinstance(exc, CaptchaUnresolvedError):
+    if _unwrap_captcha_unresolved(exc) is not None:
         return True
     text = str(exc).lower()
-    return any(marker in text for marker in _NON_RETRYABLE_MARKERS)
+    if any(marker in text for marker in _NON_RETRYABLE_MARKERS):
+        return True
+    return await _job_has_open_challenge(job_id)
 
 
 async def _failure_category_for(job_id: str, exc: Exception, final_status: JobStatus) -> str | None:
@@ -81,12 +118,12 @@ async def _failure_category_for(job_id: str, exc: Exception, final_status: JobSt
     return None
 
 
-def _status_for_exception(exc: Exception) -> JobStatus:
+async def _status_for_exception(job_id: str, exc: Exception) -> JobStatus:
     """Classify a terminal (non-retryable or retries-exhausted) job failure
     into a distinct outcome instead of a blanket `failed` -- so an access
     restriction and a genuine network failure are never conflated with each
     other or with an ordinary bug."""
-    if isinstance(exc, CaptchaUnresolvedError):
+    if _unwrap_captcha_unresolved(exc) is not None or await _job_has_open_challenge(job_id):
         return JobStatus.access_restricted
     if isinstance(exc, NetworkRouteError) or "net::err_" in str(exc).lower():
         return JobStatus.network_error
@@ -189,9 +226,9 @@ class Orchestrator:
             except Exception as exc:
                 _log.exception("event=job_attempt_failed job_id=%s attempt=%d/%d", job_id, attempt, max_attempts)
                 retry_history.append({"attempt": attempt, "error": str(exc)[:300]})
-                non_retryable = _is_non_retryable(exc)
+                non_retryable = await _is_non_retryable(job_id, exc)
                 if non_retryable or attempt >= max_attempts:
-                    final_status = _status_for_exception(exc)
+                    final_status = await _status_for_exception(job_id, exc)
                     failure_category = await _failure_category_for(job_id, exc, final_status)
                     await self._safe_mark_status(
                         job_id, final_status, finished_at=_now(),
@@ -372,6 +409,12 @@ class Orchestrator:
             job_id, final_status, finished_at=_now(),
             products_scraped=len(result.raw_products),
             records_written=written, quality=summary, exports=exports,
+            # Clears any `error` left over from an earlier failed attempt of
+            # this same job_id (e.g. a prior "no browser to hand off to"
+            # failure, retried via Instagram's "Log in now" and now actually
+            # succeeding) -- otherwise that stale text sits in the job
+            # document forever, showing up next to a genuine completion.
+            error=None,
             execution_meta={**(result.run_meta or {}),
                             "warnings": result.warnings or None,
                             "storage": {"mongodb": use_mongo, "files": sorted(exports)},

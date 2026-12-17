@@ -70,6 +70,19 @@ class CaptchaStateRepository:
             docs = await self._col.find({"job_id": job_id}, {"_id": 0}).to_list(length=1000)
         return [CaptchaChallenge.from_doc(d) for d in docs]
 
+    async def list_all(self, *, limit: int = 200) -> list[CaptchaChallenge]:
+        """Every challenge regardless of state, most recently detected first --
+        the cross-job history view (active + resolved/failed/timed out/
+        cancelled), unlike ``pending`` which filters to non-terminal only."""
+        if not settings.use_mongodb:
+            docs = local_state.captcha_list()
+            docs.sort(key=lambda d: d.get("detected_at") or "", reverse=True)
+            docs = docs[:limit]
+        else:
+            docs = await self._col.find({}, {"_id": 0}) \
+                .sort("detected_at", -1).to_list(length=limit)
+        return [CaptchaChallenge.from_doc(d) for d in docs]
+
 
 state_repository = CaptchaStateRepository()
 

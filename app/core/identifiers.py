@@ -60,6 +60,9 @@ def challenge_id() -> str:
 def anomaly_event_id() -> str:
     return f"anm_{_uuid7()}"
 
+def intervention_event_id() -> str:
+    return f"ive_{_uuid7()}"
+
 def content_hash(*parts: str) -> str:
     digest = hashlib.sha256("|".join(p or "" for p in parts).encode()).hexdigest()
     return f"sha256:{digest}"

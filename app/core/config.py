@@ -130,6 +130,18 @@ class Settings(BaseSettings):
     captcha_poll_interval_seconds: float = 3.0
     captcha_lock_release_during_wait: bool = True
     captcha_verification_recheck_attempts: int = 2
+    # Per-InterventionType wait budget (seconds), overriding captcha_wait_seconds
+    # for that type only. Keys are InterventionType values; any type not listed
+    # here falls back to captcha_wait_seconds. Configurable via env (JSON) without
+    # a code change, e.g. CAPTCHA_TTL_OVERRIDES='{"OTP_REQUIRED": 180}'.
+    captcha_ttl_overrides: dict[str, int] = {
+        "AUTHENTICATION_REQUIRED": 900,
+        "OTP_REQUIRED": 300,
+        "CAPTCHA_REQUIRED": 600,
+        "ACCOUNT_CHECKPOINT": 900,
+        "ADDITIONAL_VERIFICATION_REQUIRED": 600,
+        "SESSION_EXPIRED": 900,
+    }
 
     # ── Silent-block & anomaly monitoring (Layers 2 & 3, app/captcha/anomaly_monitor.py) ──
     anomaly_monitoring_enabled: bool = True
@@ -207,12 +219,11 @@ class Settings(BaseSettings):
 
     # Instagram (social media). Uses a persistent Chrome profile
     # (profile_base_dir/instagram): log in to the scraping account once in the
-    # opened window, or set the credentials below so an expired session is
-    # re-logged automatically. 2FA / checkpoints wait captcha_wait_seconds for a
-    # manual solve. Keep volumes low: accounts are rate-limited quickly.
-    instagram_username: str | None = None
-    instagram_password: str | None = None
-    # Alternative to username/password that avoids login checkpoints: the
+    # opened window (directly, never via stored credentials -- see
+    # app/captcha/ for the human-in-the-loop hand-off this routes through).
+    # 2FA / checkpoints wait captcha_wait_seconds for a manual solve. Keep
+    # volumes low: accounts are rate-limited quickly.
+    # Alternative to a manual login that avoids login checkpoints: the
     # `sessionid` cookie copied from a browser where the account is logged in.
     instagram_sessionid: str | None = None
     # Browser used for Instagram only (every other platform keeps
