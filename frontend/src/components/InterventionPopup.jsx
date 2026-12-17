@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import Button from "./Button.jsx";
-import { resolveChallenge, startInstagramLogin } from "../api/captcha.js";
+import { resolveChallenge, startInstagramLogin, startAmazonLogin } from "../api/captcha.js";
 import { cancelJob } from "../api/jobs.js";
 import { dismiss, isDismissed } from "../lib/interventionDismissal.js";
 import { interventionTypeLabel, remainingTime } from "../lib/interventionLabels.js";
@@ -75,6 +75,20 @@ export default function InterventionPopup({ interventions, onRefresh }) {
     }
   }
 
+  async function handleAmazonLogin() {
+    setBusy(true);
+    try {
+      await startAmazonLogin(current.access?.marketplace);
+    } catch {
+      // Best-effort -- the Chrome window still opens from CAPTCHA & Access
+      // (which also surfaces its own status) even if this toast can't.
+    } finally {
+      setBusy(false);
+      dismiss(current.challenge_id);
+      onRefresh?.();
+    }
+  }
+
   const remaining = remainingTime(current.wait_deadline_at);
 
   return (
@@ -108,6 +122,10 @@ export default function InterventionPopup({ interventions, onRefresh }) {
       <div className="flex flex-wrap gap-2">
         {current.platform === "instagram" && current.challenge_type === "AUTHENTICATION_REQUIRED" ? (
           <Button variant="primary" disabled={busy} onClick={handleInstagramLogin}>
+            Log in now
+          </Button>
+        ) : current.platform === "amazon" && current.challenge_type === "AUTHENTICATION_REQUIRED" ? (
+          <Button variant="primary" disabled={busy} onClick={handleAmazonLogin}>
             Log in now
           </Button>
         ) : (

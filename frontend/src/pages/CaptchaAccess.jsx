@@ -13,6 +13,8 @@ import {
   acknowledgeAnomaly,
   startInstagramLogin,
   getInstagramLoginStatus,
+  startAmazonLogin,
+  getAmazonLoginStatus,
 } from "../api/captcha.js";
 import { cancelJob } from "../api/jobs.js";
 import { interventionTypeLabel, remainingTime } from "../lib/interventionLabels.js";
@@ -50,6 +52,7 @@ export default function CaptchaAccess() {
   const [anomalies, setAnomalies] = useState([]);
   const [busy, setBusy] = useState(null);
   const [igLoginStatus, setIgLoginStatus] = useState(null);
+  const [amazonLoginStatus, setAmazonLoginStatus] = useState(null);
 
   function refresh() {
     listPendingChallenges().then(setChallenges).catch(() => setChallenges([]));
@@ -78,6 +81,22 @@ export default function CaptchaAccess() {
   async function handleInstagramLogin() {
     const s = await startInstagramLogin().catch((err) => ({ started: false, message: String(err) }));
     setIgLoginStatus(s);
+  }
+
+  useEffect(() => {
+    // Only poll the Amazon login window's status while it's open.
+    if (!amazonLoginStatus?.active) return;
+    const t = setInterval(async () => {
+      const s = await getAmazonLoginStatus().catch(() => null);
+      if (s) setAmazonLoginStatus(s);
+      if (s && !s.active) refresh();
+    }, 3000);
+    return () => clearInterval(t);
+  }, [amazonLoginStatus?.active]);
+
+  async function handleAmazonLogin(marketplace) {
+    const s = await startAmazonLogin(marketplace).catch((err) => ({ started: false, message: String(err) }));
+    setAmazonLoginStatus(s);
   }
 
   async function handleAction(id, action) {
@@ -118,6 +137,12 @@ export default function CaptchaAccess() {
       {igLoginStatus?.message && (
         <div className="mb-4 rounded-lg bg-plum/5 px-4 py-2 text-sm text-plum/80">
           Instagram login: {igLoginStatus.message}
+        </div>
+      )}
+
+      {amazonLoginStatus?.message && (
+        <div className="mb-4 rounded-lg bg-plum/5 px-4 py-2 text-sm text-plum/80">
+          Amazon login{amazonLoginStatus.marketplace ? ` (${amazonLoginStatus.marketplace})` : ""}: {amazonLoginStatus.message}
         </div>
       )}
 
@@ -217,6 +242,16 @@ export default function CaptchaAccess() {
                         onClick={handleInstagramLogin}
                       >
                         {igLoginStatus?.active ? "Browser open…" : "Log in now"}
+                      </Button>
+                    )}
+                    {r.platform === "amazon" && r.challenge_type === "AUTHENTICATION_REQUIRED" && (
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        disabled={amazonLoginStatus?.active}
+                        onClick={() => handleAmazonLogin(r.access?.marketplace)}
+                      >
+                        {amazonLoginStatus?.active ? "Browser open…" : "Log in now"}
                       </Button>
                     )}
                     <Button

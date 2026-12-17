@@ -6,6 +6,7 @@ from app.captcha.event_repository import event_repository as _events
 from app.captcha.state_repository import state_repository as _state_repo
 from app.core.exceptions import ChallengeNotFoundError
 from app.captcha.human_handler import human_handler as _handler
+from app.platforms.amazon import login_flow as _amazon_login
 from app.platforms.instagram import login_flow as _ig_login
 
 router = APIRouter(prefix="/captcha", tags=["captcha"])
@@ -13,6 +14,10 @@ router = APIRouter(prefix="/captcha", tags=["captcha"])
 
 class ChallengeActionRequest(BaseModel):
     note: str | None = None
+
+
+class AmazonLoginRequest(BaseModel):
+    marketplace: str = "amazon.in"
 
 
 @router.get("/pending")
@@ -75,6 +80,27 @@ async def instagram_login_start() -> dict:
     the worker container itself has no window to show. On success, every
     matching pending challenge is resolved and its job retried automatically."""
     return await _ig_login.start_interactive_login()
+
+
+# Registered before the /{challenge_id} catch-all below, so "/captcha/amazon/login"
+# isn't swallowed as a challenge_id lookup.
+@router.get("/amazon/login/status")
+async def amazon_login_status() -> dict:
+    return _amazon_login.status()
+
+
+@router.post("/amazon/login")
+async def amazon_login_start(body: AmazonLoginRequest | None = None) -> dict:
+    """Opens a real, visible Chrome window from this (host) process on the
+    requested marketplace domain and waits for a human to sign in to Amazon
+    directly in it -- the only thing that can resolve a headless worker's
+    AUTHENTICATION_REQUIRED challenge (Amazon reduces/caps reviews shown to a
+    signed-out visitor, so this also fires on a first-ever sign-in, not just
+    an expired session). On success, every pending challenge whose job
+    requested this same marketplace is resolved and retried automatically;
+    a different marketplace's pending challenges are untouched."""
+    marketplace = body.marketplace if body else "amazon.in"
+    return await _amazon_login.start_interactive_login(marketplace=marketplace)
 
 
 @router.get("/{challenge_id}")

@@ -4,6 +4,21 @@ from abc import ABC, abstractmethod
 
 from app.captcha.models import CaptchaChallenge, InterventionType
 from app.core.config import settings
+from app.storage.repositories.job_repository import JobRepository
+
+_jobs = JobRepository()
+
+
+async def _job_marketplace(job_id: str) -> str | None:
+    """Amazon has five marketplace domains sharing one Chrome profile
+    (cookies are domain-scoped) -- the operator needs to know which one a
+    stuck job actually requested before clicking "Log in now", since signing
+    in to the wrong domain won't clear this challenge."""
+    try:
+        job = await _jobs.get(job_id)
+        return ((job or {}).get("request") or {}).get("search", {}).get("marketplace")
+    except Exception:
+        return None
 
 
 class BrowserAccessProvider(ABC):
@@ -43,6 +58,27 @@ class LocalDesktopBrowserAccess(BrowserAccessProvider):
                     "window and sign in directly in it -- this app never sees, stores, or logs "
                     "what you type. Once you're logged in, close that window; the matching "
                     "request(s) resolve automatically and the job retries on its own."
+                ),
+            }
+        # Amazon reduces/caps the reviews shown to a signed-out visitor (not
+        # a block page), so a first-ever sign-in also runs through the
+        # headless worker with no window to show -- same "no browser to
+        # switch to" situation as Instagram's very first login above.
+        if challenge.platform == "amazon" and challenge.challenge_type == InterventionType.AUTHENTICATION_REQUIRED.value:
+            marketplace = await _job_marketplace(challenge.job_id)
+            return {
+                "mode": "remote_trigger",
+                "platform": challenge.platform,
+                "marketplace": marketplace,
+                "profile_dir": settings.profile_for("amazon"),
+                "instructions": (
+                    "This job ran in a headless worker with no browser window to show, and Amazon "
+                    f"limits reviews shown to signed-out visitors. Click \"Log in now\" here (or POST "
+                    f"/captcha/amazon/login) to open a real Chrome window on "
+                    f"{marketplace or 'the marketplace this job used'} and sign in directly in it -- "
+                    "this app never sees, stores, or logs what you type. Once you're signed in, close "
+                    "that window; the matching request(s) resolve automatically and the job retries "
+                    "on its own."
                 ),
             }
         return {

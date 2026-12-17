@@ -11,6 +11,10 @@ export const failChallenge = (id, note) => post(`/captcha/${id}/fail`, note ? { 
 export const getInstagramLoginStatus = () => get(`/captcha/instagram/login/status`);
 export const startInstagramLogin = () => post(`/captcha/instagram/login`);
 
+export const getAmazonLoginStatus = () => get(`/captcha/amazon/login/status`);
+export const startAmazonLogin = (marketplace) =>
+  post(`/captcha/amazon/login`, marketplace ? { marketplace } : {});
+
 export const listAnomalies = (platform, status) => {
   const params = new URLSearchParams();
   if (platform) params.set("platform", platform);

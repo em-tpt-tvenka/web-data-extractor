@@ -87,6 +87,16 @@ class ThrottledError(BlockedError):
     partial results are kept."""
 
 
+class AmazonLoginRequired(BlockedError):
+    """Amazon caps/reduces the reviews shown to a signed-out visitor (see
+    LISTING_CAP) -- unlike a CAPTCHA page this is never reported as an error,
+    so nothing short of a human signing in resolves it. Wraps the underlying
+    CaptchaUnresolvedError (via ``raise ... from exc``) so the orchestrator's
+    __cause__-unwrapping (app.orchestrator.engine._unwrap_captcha_unresolved)
+    still finds it and marks the job access_restricted instead of retrying it
+    as an ordinary failure -- mirrors instagram.engine.LoginRequired."""
+
+
 class RateLimitCooldown(Exception):
     """A previous run was rate-limited by Amazon less than ``cooldown_minutes``
     ago; this run stops before sending any request (sending more would only
@@ -557,6 +567,39 @@ class AmazonEngine:
         )
         _log.info("event=home_opened marketplace=%s session_status=%s signed_in=%s",
                   self.cfg.marketplace.domain, self.session_status.value, self.signed_in)
+
+    async def _ensure_signed_in(self, page: Page) -> None:
+        """Called once, right after ``_open_home``. Only acts on a confirmed
+        signed-out session (``signed_in is False``) -- an inconclusive read
+        (``None``, e.g. the nav selector didn't match) is left to the
+        existing per-listing ``is_signin_page`` check in ``_load_listing``
+        instead of blocking the whole run on an uncertain signal. Mirrors
+        ``instagram.engine.InstagramEngine._ensure_logged_in``'s hand-off
+        shape: ``notify_only`` in a headless worker (no window here to wait
+        in -- resolved out-of-band via ``amazon.login_flow``), an interactive
+        wait with a live re-check otherwise. By design this always raises
+        rather than falling back to signed-out, under-counted review
+        coverage -- see the "hard-fail until login succeeds" decision in
+        docs/CAPTCHA_SYSTEM.md."""
+        if self.signed_in is not False:
+            return
+
+        async def _recheck_signed_in() -> bool:
+            await self._open_home(page)
+            return self.signed_in is True
+
+        try:
+            await captcha_manager.handle_challenge(
+                platform="amazon", job_id=self.cfg.job_id, checkpoint_kind="no_active_session",
+                headless=self.cfg.headless,
+                wait_for_clear=(None if self.cfg.headless else _recheck_signed_in),
+                wait_seconds=self.cfg.captcha_wait_seconds, notify_only=self.cfg.headless,
+            )
+        except CaptchaUnresolvedError as exc:
+            raise AmazonLoginRequired(
+                f"amazon ({self.cfg.marketplace.domain}): a signed-in session is required to scrape "
+                "all reviews -- sign in from CAPTCHA & Access (\"Log in now\"), then retry the job"
+            ) from exc
 
     def _save_debug(self, name: str, html: str) -> None:
         if not self.cfg.debug_dir:
@@ -1274,10 +1317,7 @@ class AmazonEngine:
             try:
                 page = ctx.pages[0] if ctx.pages else await ctx.new_page()
                 await self._open_home(page)
-                if self.signed_in is False:
-                    _log.warning("event=not_signed_in message=review pages need a signed-in Amazon "
-                                 "session; sign in manually once in the scraper browser profile. "
-                                 "Only product-page reviews will be collected.")
+                await self._ensure_signed_in(page)
 
                 seen: set[str] = set()
                 sem = asyncio.Semaphore(max(1, cfg.detail_concurrency))
