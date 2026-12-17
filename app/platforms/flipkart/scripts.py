@@ -454,10 +454,18 @@ JS_VARIANTS = """
 
 JS_CLICK_MORE = """
 () => {
+  // Only on review-listing pages (_load_review_page) -- scoped to the two
+  // triggers that actually expand a truncated review body. The broader
+  // "view all"/"view all specifications"/"all details"/"show more"/"view
+  // details" patterns this used to also match have no review-truncation
+  // target here (that's _expand_sections' job, on product pages only); on a
+  // review page they risk clicking a "View Details"/"View All" button in an
+  // unrelated recommendations strip, which can open a modal this function
+  // never dismisses.
   let n = 0;
   document.querySelectorAll('span,a,div,button').forEach(e => {
     const t = (e.innerText || '').trim();
-    if (/^(more|read more|view all|view all specifications|all details|show more|view details)$/i.test(t)) {
+    if (/^(more|read more)$/i.test(t)) {
       const target = e.closest('button, a') || e;
       const href = target.getAttribute && target.getAttribute('href');
       if (href && !href.startsWith('#') && !href.startsWith('javascript')) return;

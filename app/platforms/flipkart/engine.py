@@ -1056,7 +1056,12 @@ class FlipkartEngine:
         sibling's block."""
         cfg = self.cfg
         total = summary.get("total_reviews")
-        sorts = [cfg.review_sort] + [s for s in parsing.REVIEW_SORT_ORDERS if s != cfg.review_sort]
+        # "all_sort_orders" (no starting preference) isn't itself a listing
+        # key in REVIEW_SORT_ORDERS -- fall back to its default order instead
+        # of prepending a non-existent 5th sort.
+        sorts = ([cfg.review_sort] if cfg.review_sort in parsing.REVIEW_SORT_ORDERS else []) + [
+            s for s in parsing.REVIEW_SORT_ORDERS if s != cfg.review_sort
+        ]
         seen: set = set()          # every review found (before verified filter)
         kept: list = []
         blocked = False
