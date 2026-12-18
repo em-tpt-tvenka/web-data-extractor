@@ -11,12 +11,13 @@ visible (Action Center / popup) for this module to resolve.
 This module only runs from the local API process (a real desktop), not a
 worker container. It opens a real, visible Chrome window on the same
 persistent profile (``settings.profile_for("amazon")``) the headless workers
-already use and navigates it once to the requested marketplace's home page,
-then leaves that tab alone for the human to sign in (and solve any
-verification Amazon shows) directly in it -- this module never sees
-credentials. Sign-in is detected by polling the same nav-bar label
-``AmazonEngine._open_home`` reads, but on a separate, invisible background
-tab (see ``_check_signed_in``), never on the human's own tab.
+already use, loads the requested marketplace's home page and follows its
+"Account & Lists" link to the sign-in form, then leaves that tab alone for
+the human to sign in (and solve any verification Amazon shows) directly in
+it -- this module never sees credentials. Sign-in is detected from the
+profile's auth cookies (no page reloads while the human types), confirmed
+once with the same nav-bar label ``AmazonEngine._open_home`` reads on a
+short-lived background tab (see ``_wait_for_signin``).
 
 Amazon has five marketplace domains sharing one Chrome profile (cookies are
 domain-scoped, so signing in to amazon.in does not sign in to amazon.com);
@@ -41,6 +42,7 @@ from app.core.logging import get_logger
 from app.platforms import session_manager
 from app.platforms.amazon.engine import AmazonEngine, AmazonEngineConfig
 from app.platforms.amazon.options import resolve_marketplace
+from app.platforms.browser_tasks import describe_launch_error, start_browser_task
 
 _log = get_logger("amazon.login_flow")
 
@@ -61,7 +63,7 @@ async def start_interactive_login(*, marketplace: str = "amazon.in", timeout_sec
     mp = resolve_marketplace(marketplace)  # raises ValueError for an unsupported domain
     _state.update(active=True, message="opening browser...", started_at=utcnow().isoformat(),
                   marketplace=mp.domain)
-    asyncio.create_task(_run(mp.domain, timeout_seconds))
+    start_browser_task(lambda: _run(mp.domain, timeout_seconds), name="amazon-login")
     return {"started": True, **_state}
 
 
@@ -92,21 +94,21 @@ async def _run(marketplace: str, timeout_seconds: float) -> None:
                     await page.goto(mp.base_url + "/", wait_until="domcontentloaded", timeout=30_000)
                 except Exception:
                     pass  # even on failure, leave the tab as-is for the human to navigate manually
-                _state["message"] = f"waiting for you to sign in to {mp.domain} in the opened window..."
-                # Polling re-checks sign-in status on its OWN background tab,
-                # never on `page` -- _open_home does a full navigation every
-                # call, which on the human's own tab was yanking them back to
-                # the homepage mid-login every _POLL_SECONDS (wiping out
-                # whatever page/form they were on).
-                poll_page = await ctx.new_page()
-                try:
+                if await _nav_says_signed_in(engine, page):
+                    signed_in = True  # profile already signed in: nothing to wait for
+                else:
+                    if await _open_signin_form(page):
+                        _state["message"] = f"sign in to {mp.domain} in the opened window..."
+                    else:
+                        _state["message"] = (f"click 'Hello, sign in' / 'Account & Lists' in the opened "
+                                             f"window and sign in to {mp.domain}...")
                     await page.bring_to_front()
-                    signed_in = await _wait_for_signin(engine, poll_page, timeout_seconds)
-                finally:
-                    try:
-                        await poll_page.close()
-                    except Exception:
-                        pass
+                    # Waiting watches the profile's cookies -- no page is
+                    # reloaded while the human types (an earlier version
+                    # re-navigated a second tab every _POLL_SECONDS, which
+                    # looked like the page refreshing on its own and could
+                    # steal focus mid-login).
+                    signed_in = await _wait_for_signin(engine, ctx, timeout_seconds)
             finally:
                 try:
                     await ctx.close()
@@ -118,15 +120,74 @@ async def _run(marketplace: str, timeout_seconds: float) -> None:
             await _resolve_and_retry(marketplace)
     except Exception as exc:
         _log.exception("event=amazon_login_flow_failed")
-        _state.update(active=False, message=f"failed to open the login window: {exc}")
+        _state.update(active=False, message=f"failed to open the login window: {describe_launch_error(exc)}")
 
 
-async def _wait_for_signin(engine: AmazonEngine, poll_page: Page, timeout_seconds: float) -> bool:
-    deadline = asyncio.get_running_loop().time() + timeout_seconds
-    while asyncio.get_running_loop().time() < deadline:
-        if await _check_signed_in(engine, poll_page):
-            return True
+async def _nav_says_signed_in(engine: AmazonEngine, page: Page) -> bool:
+    """Read the nav-bar label of the page already loaded (no navigation)."""
+    try:
+        label = await page.locator("#nav-link-accountList-nav-line-1").first.inner_text(timeout=5_000)
+    except Exception:
+        return False
+    engine.session_status = session_manager.status_from_nav_label(label)
+    engine.signed_in = engine.session_status is session_manager.SessionStatus.AUTHENTICATED
+    return engine.signed_in
+
+
+async def _open_signin_form(page: Page) -> bool:
+    """Take the human's tab to Amazon's sign-in form by following the nav bar's
+    own "Hello, sign in / Account & Lists" link: that link carries the
+    marketplace-specific sign-in parameters, which a hand-built /ap/signin URL
+    would have to duplicate per domain. False when the link isn't there (e.g.
+    Amazon showed a CAPTCHA first): the tab is then left as it is."""
+    try:
+        link = page.locator("#nav-link-accountList").first
+        await link.click(timeout=10_000)
+        await page.wait_for_load_state("domcontentloaded", timeout=30_000)
+    except Exception:
+        return False
+    return "/ap/" in page.url or await page.locator("#ap_email, #ap_email_login, input[name='email']").count() > 0
+
+
+def _auth_cookies(cookies: list[dict]) -> dict[str, str]:
+    """Amazon's signed-in cookies: at-<market> / sess-at-<market> (at-acbin on
+    amazon.in, at-main on amazon.com, ...). They are only issued by a
+    completed sign-in, unlike session-id/ubid, which every visitor gets."""
+    return {c["name"]: c.get("value", "") for c in cookies
+            if c.get("name", "").startswith(("at-", "sess-at-"))}
+
+
+async def _wait_for_signin(engine: AmazonEngine, ctx, timeout_seconds: float) -> bool:
+    """Wait without touching the human's tab: poll the context's cookies, and
+    only when the auth cookies change (a sign-in just completed) confirm it
+    once with a nav-bar read on a short-lived background tab. A stale auth
+    cookie left by an expired session is in the starting snapshot, so it
+    never counts as a new sign-in by itself."""
+    base = engine.cfg.marketplace.base_url
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_seconds
+    try:
+        seen = _auth_cookies(await ctx.cookies(base))
+    except Exception:
+        seen = {}
+    while loop.time() < deadline:
         await asyncio.sleep(_POLL_SECONDS)
+        try:
+            now = _auth_cookies(await ctx.cookies(base))
+        except Exception:
+            return False  # window/browser closed by the human
+        if not now or now == seen:
+            continue
+        seen = now
+        poll_page = await ctx.new_page()
+        try:
+            if await _check_signed_in(engine, poll_page):
+                return True
+        finally:
+            try:
+                await poll_page.close()
+            except Exception:
+                pass
     return False
 
 
