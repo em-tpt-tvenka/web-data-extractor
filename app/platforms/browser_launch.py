@@ -159,6 +159,12 @@ async def launch_direct_chrome(
         "--no-first-run",
         "--no-default-browser-check",
     ]
+    # Chrome's zygote host refuses to start at all as root without this flag
+    # ("Running as root without --no-sandbox is not supported") -- every
+    # worker container in this deployment runs as root, and this subprocess
+    # launch (unlike Playwright's own launcher) never adds it automatically.
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        args.append("--no-sandbox")
     if headless:
         args.append("--headless=new")
     if user_agent:

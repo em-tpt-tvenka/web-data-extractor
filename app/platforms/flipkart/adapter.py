@@ -34,12 +34,11 @@ class FlipkartAdapter(PlatformAdapter):
         warnings: list[str] = []
         if engine.reviews_incomplete:
             warnings.append(
-                f"{engine.reviews_incomplete} product(s) have fewer extracted reviews than Flipkart reports; "
-                "see review_summary.coverage_percent / incomplete_reason"
+                f"{engine.reviews_incomplete} product(s) have only partial reviews - Flipkart limits "
+                "how many it shows per product."
             )
         if engine.review_listings_failed:
-            warnings.append(f"{engine.review_listings_failed} review listing(s) failed to load (login "
-                            "redirect or page error) and were skipped; see review_summary.listings[].stop")
+            warnings.append(f"{engine.review_listings_failed} review page(s) failed to load and were skipped.")
         if engine.duplicate_listings_skipped:
             warnings.append(f"{engine.duplicate_listings_skipped} listing(s) skipped as another colour of a "
                             "phone already scraped (same reviews on Flipkart)")

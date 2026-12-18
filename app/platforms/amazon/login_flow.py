@@ -11,10 +11,12 @@ visible (Action Center / popup) for this module to resolve.
 This module only runs from the local API process (a real desktop), not a
 worker container. It opens a real, visible Chrome window on the same
 persistent profile (``settings.profile_for("amazon")``) the headless workers
-already use, navigates to the requested marketplace's home page, and polls
-the same nav-bar label ``AmazonEngine._open_home`` reads until it reports a
-signed-in session. Credentials are typed by the human directly into that
-real Amazon page -- this module never sees them.
+already use and navigates it once to the requested marketplace's home page,
+then leaves that tab alone for the human to sign in (and solve any
+verification Amazon shows) directly in it -- this module never sees
+credentials. Sign-in is detected by polling the same nav-bar label
+``AmazonEngine._open_home`` reads, but on a separate, invisible background
+tab (see ``_check_signed_in``), never on the human's own tab.
 
 Amazon has five marketplace domains sharing one Chrome profile (cookies are
 domain-scoped, so signing in to amazon.in does not sign in to amazon.com);
@@ -36,6 +38,7 @@ from app.captcha.state_repository import state_repository
 from app.core import identifiers
 from app.core.config import settings
 from app.core.logging import get_logger
+from app.platforms import session_manager
 from app.platforms.amazon.engine import AmazonEngine, AmazonEngineConfig
 from app.platforms.amazon.options import resolve_marketplace
 
@@ -78,8 +81,32 @@ async def _run(marketplace: str, timeout_seconds: float) -> None:
             ctx = await engine._launch(pw)
             try:
                 page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+                # Plain one-shot navigation, not engine._open_home()/_goto():
+                # _goto is the automated-scraping retry/throttle-detection
+                # loop (up to 3 attempts, each up to 90s, with backoff) -- on
+                # a human-facing window it silently reloaded past whatever
+                # Amazon actually showed (a throttle/verification page,
+                # e.g.) instead of ever leaving it on screen for the human to
+                # see and solve. A real sign-in/CAPTCHA page must stay put.
+                try:
+                    await page.goto(mp.base_url + "/", wait_until="domcontentloaded", timeout=30_000)
+                except Exception:
+                    pass  # even on failure, leave the tab as-is for the human to navigate manually
                 _state["message"] = f"waiting for you to sign in to {mp.domain} in the opened window..."
-                signed_in = await _wait_for_signin(engine, page, timeout_seconds)
+                # Polling re-checks sign-in status on its OWN background tab,
+                # never on `page` -- _open_home does a full navigation every
+                # call, which on the human's own tab was yanking them back to
+                # the homepage mid-login every _POLL_SECONDS (wiping out
+                # whatever page/form they were on).
+                poll_page = await ctx.new_page()
+                try:
+                    await page.bring_to_front()
+                    signed_in = await _wait_for_signin(engine, poll_page, timeout_seconds)
+                finally:
+                    try:
+                        await poll_page.close()
+                    except Exception:
+                        pass
             finally:
                 try:
                     await ctx.close()
@@ -94,17 +121,32 @@ async def _run(marketplace: str, timeout_seconds: float) -> None:
         _state.update(active=False, message=f"failed to open the login window: {exc}")
 
 
-async def _wait_for_signin(engine: AmazonEngine, page: Page, timeout_seconds: float) -> bool:
+async def _wait_for_signin(engine: AmazonEngine, poll_page: Page, timeout_seconds: float) -> bool:
     deadline = asyncio.get_running_loop().time() + timeout_seconds
     while asyncio.get_running_loop().time() < deadline:
-        try:
-            await engine._open_home(page)
-        except Exception:
-            pass
-        if engine.signed_in is True:
+        if await _check_signed_in(engine, poll_page):
             return True
         await asyncio.sleep(_POLL_SECONDS)
     return False
+
+
+async def _check_signed_in(engine: AmazonEngine, poll_page: Page) -> bool:
+    """Lightweight signed-in check for the background poll tab: a single
+    plain navigation + nav-bar read, never engine._open_home()/_goto()'s
+    automated-scraping retry/throttle/block handling (up to 3 attempts, each
+    up to 90s, with backoff) -- on every poll tick that could eat minutes of
+    the sign-in wait without ever re-checking, and on a transient Amazon
+    hiccup even raise BlockedError. This tab only reads a label; it never
+    needs that machinery."""
+    try:
+        await poll_page.goto(engine.cfg.marketplace.base_url + "/", wait_until="domcontentloaded", timeout=20_000)
+        label = await poll_page.locator("#nav-link-accountList-nav-line-1").first.inner_text(timeout=3_000)
+    except Exception:
+        return False
+    status = session_manager.status_from_nav_label(label)
+    engine.session_status = status
+    engine.signed_in = status is session_manager.SessionStatus.AUTHENTICATED
+    return engine.signed_in
 
 
 async def _resolve_and_retry(marketplace: str) -> None:

@@ -73,13 +73,13 @@ class AmazonAdapter(PlatformAdapter):
             )
         if engine.products_review_budget_reached:
             warnings.append(
-                f"review collection hit the per-product budget for {engine.products_review_budget_reached} "
-                "product(s) (amazon_review_max_listings_per_product / amazon_review_max_seconds_per_product)"
+                f"{engine.products_review_budget_reached} product(s) hit the review collection limit, "
+                "so not all reviews were collected."
             )
         if engine.reviews_incomplete:
             warnings.append(
-                f"{engine.reviews_incomplete} product(s) have fewer extracted reviews than Amazon reports; "
-                "see review_summary.coverage_percent / incomplete_reason"
+                f"{engine.reviews_incomplete} product(s) have only partial reviews - Amazon limits "
+                "how many it shows per product."
             )
         return ScrapeResult(
             raw_products=kept,

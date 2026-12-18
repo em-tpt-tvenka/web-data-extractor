@@ -351,15 +351,22 @@ class AmazonEngine:
         _log.info("event=browser_launching channel=%s headless=%s profile=%s",
                   cfg.browser_channel, cfg.headless, cfg.profile_dir)
 
+        # Keep Chrome's sandbox on: Playwright otherwise passes --no-sandbox,
+        # which shows "unsupported command-line flag" and weakens isolation.
+        # Chrome's own zygote host refuses to start AT ALL as root with the
+        # sandbox on ("Running as root without --no-sandbox is not
+        # supported") -- a hard crash, not a weaker-isolation tradeoff -- and
+        # every worker container in this deployment runs as root. So the
+        # sandbox can only be kept on when not running as root.
+        sandbox = not (hasattr(os, "geteuid") and os.geteuid() == 0)
+
         async def _do_launch():
-            # Keep Chrome's sandbox on: Playwright otherwise passes --no-sandbox,
-            # which shows "unsupported command-line flag" and weakens isolation.
             if cfg.profile_dir:
                 Path(cfg.profile_dir).mkdir(parents=True, exist_ok=True)
                 return await pw.chromium.launch_persistent_context(
-                    cfg.profile_dir, channel=cfg.browser_channel, chromium_sandbox=True, **opts)
+                    cfg.profile_dir, channel=cfg.browser_channel, chromium_sandbox=sandbox, **opts)
             browser = await pw.chromium.launch(
-                headless=cfg.headless, channel=cfg.browser_channel, chromium_sandbox=True,
+                headless=cfg.headless, channel=cfg.browser_channel, chromium_sandbox=sandbox,
                 args=launch_args)
             return await browser.new_context(**{k: v for k, v in opts.items() if k not in ("headless", "args")})
 

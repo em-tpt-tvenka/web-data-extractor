@@ -94,9 +94,8 @@ class AlibabaAdapter(PlatformAdapter):
         skipped = sum(1 for m in models if m.get("detail_status") == "skipped_run_stopped")
         if engine.reviews_incomplete:
             warnings.append(
-                f"{engine.reviews_incomplete} product(s) have fewer extracted reviews than Alibaba reports; "
-                "see review_summary.coverage_percent / incomplete_reason (product reviews) and "
-                "review_summary.store_reviews (supplier feedback)"
+                f"{engine.reviews_incomplete} product(s) have only partial reviews/feedback - Alibaba "
+                "limits how many it shows per product."
             )
         if skipped:
             warnings.append(f"{skipped} product(s) kept with search-card data only "
