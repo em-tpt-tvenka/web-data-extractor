@@ -15,6 +15,10 @@ import {
   getInstagramLoginStatus,
   startAmazonLogin,
   getAmazonLoginStatus,
+  startAlibabaVerify,
+  getAlibabaVerifyStatus,
+  startSamsungVerify,
+  getSamsungVerifyStatus,
 } from "../api/captcha.js";
 import { cancelJob } from "../api/jobs.js";
 import { interventionTypeLabel, remainingTime } from "../lib/interventionLabels.js";
@@ -53,6 +57,8 @@ export default function CaptchaAccess() {
   const [busy, setBusy] = useState(null);
   const [igLoginStatus, setIgLoginStatus] = useState(null);
   const [amazonLoginStatus, setAmazonLoginStatus] = useState(null);
+  const [alibabaVerifyStatus, setAlibabaVerifyStatus] = useState(null);
+  const [samsungVerifyStatus, setSamsungVerifyStatus] = useState(null);
 
   function refresh() {
     listPendingChallenges().then(setChallenges).catch(() => setChallenges([]));
@@ -99,6 +105,38 @@ export default function CaptchaAccess() {
     setAmazonLoginStatus(s);
   }
 
+  useEffect(() => {
+    // Only poll the Alibaba verification window's status while it's open.
+    if (!alibabaVerifyStatus?.active) return;
+    const t = setInterval(async () => {
+      const s = await getAlibabaVerifyStatus().catch(() => null);
+      if (s) setAlibabaVerifyStatus(s);
+      if (s && !s.active) refresh();
+    }, 3000);
+    return () => clearInterval(t);
+  }, [alibabaVerifyStatus?.active]);
+
+  async function handleAlibabaVerify() {
+    const s = await startAlibabaVerify().catch((err) => ({ started: false, message: String(err) }));
+    setAlibabaVerifyStatus(s);
+  }
+
+  useEffect(() => {
+    // Only poll the Samsung verification window's status while it's open.
+    if (!samsungVerifyStatus?.active) return;
+    const t = setInterval(async () => {
+      const s = await getSamsungVerifyStatus().catch(() => null);
+      if (s) setSamsungVerifyStatus(s);
+      if (s && !s.active) refresh();
+    }, 3000);
+    return () => clearInterval(t);
+  }, [samsungVerifyStatus?.active]);
+
+  async function handleSamsungVerify() {
+    const s = await startSamsungVerify().catch((err) => ({ started: false, message: String(err) }));
+    setSamsungVerifyStatus(s);
+  }
+
   async function handleAction(id, action) {
     setBusy(id);
     try {
@@ -143,6 +181,18 @@ export default function CaptchaAccess() {
       {amazonLoginStatus?.message && (
         <div className="mb-4 rounded-lg bg-plum/5 px-4 py-2 text-sm text-plum/80">
           Amazon login{amazonLoginStatus.marketplace ? ` (${amazonLoginStatus.marketplace})` : ""}: {amazonLoginStatus.message}
+        </div>
+      )}
+
+      {alibabaVerifyStatus?.message && (
+        <div className="mb-4 rounded-lg bg-plum/5 px-4 py-2 text-sm text-plum/80">
+          Alibaba verification: {alibabaVerifyStatus.message}
+        </div>
+      )}
+
+      {samsungVerifyStatus?.message && (
+        <div className="mb-4 rounded-lg bg-plum/5 px-4 py-2 text-sm text-plum/80">
+          Samsung verification: {samsungVerifyStatus.message}
         </div>
       )}
 
@@ -252,6 +302,26 @@ export default function CaptchaAccess() {
                         onClick={() => handleAmazonLogin(r.access?.marketplace)}
                       >
                         {amazonLoginStatus?.active ? "Browser open…" : "Log in now"}
+                      </Button>
+                    )}
+                    {r.platform === "alibaba" && r.challenge_type === "CAPTCHA_REQUIRED" && (
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        disabled={alibabaVerifyStatus?.active}
+                        onClick={handleAlibabaVerify}
+                      >
+                        {alibabaVerifyStatus?.active ? "Browser open…" : "Verify now"}
+                      </Button>
+                    )}
+                    {r.platform === "samsung" && r.challenge_type === "CAPTCHA_REQUIRED" && (
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        disabled={samsungVerifyStatus?.active}
+                        onClick={handleSamsungVerify}
+                      >
+                        {samsungVerifyStatus?.active ? "Browser open…" : "Verify now"}
                       </Button>
                     )}
                     <Button

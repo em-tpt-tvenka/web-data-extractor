@@ -107,7 +107,7 @@ class CaptchaJobCoordinator:
         challenge_id = identifiers.challenge_id()
         challenge = CaptchaChallenge(
             challenge_id=challenge_id, job_id=job_id, platform=platform,
-            challenge_type=intervention_type, sub_type=sub_type, reason=detection.reason,
+            challenge_type=intervention_type, sub_type=sub_type, reason=detection.reason, url=url,
         )
         await self._repo.create(challenge)
         await self._repo.set_state(challenge_id, ChallengeState.CLASSIFIED.value, classified_at=utcnow())

@@ -262,6 +262,15 @@ class CaptchaChallenge:
     sub_type: str = ChallengeSubType.UNKNOWN.value
     state: str = ChallengeState.DETECTED.value
     reason: str = ""
+    # The page that was actually blocked, when the engine supplied one (not
+    # every checkpoint_kind-only detection has a URL). An out-of-band
+    # verification window (e.g. alibaba/samsung login_flow) navigates here
+    # instead of a platform's generic homepage, since an anti-bot block is
+    # usually tied to the specific URL/request pattern that triggered it --
+    # a plain homepage visit from a fresh, non-headless window often doesn't
+    # reproduce it at all, "clearing" instantly with nothing for a human to
+    # actually solve.
+    url: str = ""
     detected_at: datetime = field(default_factory=utcnow)
     classified_at: datetime | None = None
     resolved_at: datetime | None = None
@@ -282,6 +291,7 @@ class CaptchaChallenge:
             "sub_type": self.sub_type,
             "state": self.state,
             "reason": self.reason,
+            "url": self.url,
             "detected_at": self.detected_at,
             "classified_at": self.classified_at,
             "resolved_at": self.resolved_at,
@@ -301,6 +311,7 @@ class CaptchaChallenge:
             sub_type=doc.get("sub_type", ChallengeSubType.UNKNOWN.value),
             state=doc.get("state", ChallengeState.DETECTED.value),
             reason=doc.get("reason", ""),
+            url=doc.get("url", ""),
             detected_at=_parse_dt(doc.get("detected_at")) or utcnow(),
             classified_at=_parse_dt(doc.get("classified_at")),
             resolved_at=_parse_dt(doc.get("resolved_at")),

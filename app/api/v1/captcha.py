@@ -6,8 +6,10 @@ from app.captcha.event_repository import event_repository as _events
 from app.captcha.state_repository import state_repository as _state_repo
 from app.core.exceptions import ChallengeNotFoundError
 from app.captcha.human_handler import human_handler as _handler
+from app.platforms.alibaba import login_flow as _alibaba_login
 from app.platforms.amazon import login_flow as _amazon_login
 from app.platforms.instagram import login_flow as _ig_login
+from app.platforms.samsung import login_flow as _samsung_login
 
 router = APIRouter(prefix="/captcha", tags=["captcha"])
 
@@ -101,6 +103,42 @@ async def amazon_login_start(body: AmazonLoginRequest | None = None) -> dict:
     a different marketplace's pending challenges are untouched."""
     marketplace = body.marketplace if body else "amazon.in"
     return await _amazon_login.start_interactive_login(marketplace=marketplace)
+
+
+# Registered before the /{challenge_id} catch-all below, so
+# "/captcha/alibaba/verify" isn't swallowed as a challenge_id lookup.
+@router.get("/alibaba/verify/status")
+async def alibaba_verify_status() -> dict:
+    return _alibaba_login.status()
+
+
+@router.post("/alibaba/verify")
+async def alibaba_verify_start() -> dict:
+    """Opens a real, visible Chrome window from this (host) process and waits
+    for a human to clear Alibaba's slider/CAPTCHA directly in it -- the only
+    thing that can resolve a headless worker's CAPTCHA_REQUIRED challenge,
+    since the worker container itself has no window to show. On success,
+    every matching pending challenge is resolved and its job retried
+    automatically."""
+    return await _alibaba_login.start_interactive_verification()
+
+
+# Registered before the /{challenge_id} catch-all below, so
+# "/captcha/samsung/verify" isn't swallowed as a challenge_id lookup.
+@router.get("/samsung/verify/status")
+async def samsung_verify_status() -> dict:
+    return _samsung_login.status()
+
+
+@router.post("/samsung/verify")
+async def samsung_verify_start() -> dict:
+    """Opens a real, visible Chrome window from this (host) process and waits
+    for a human to clear Samsung's bot-check directly in it -- the only
+    thing that can resolve a headless worker's CAPTCHA_REQUIRED challenge,
+    since the worker container itself has no window to show. On success,
+    every matching pending challenge is resolved and its job retried
+    automatically."""
+    return await _samsung_login.start_interactive_verification()
 
 
 @router.get("/{challenge_id}")

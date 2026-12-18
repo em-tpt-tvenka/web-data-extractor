@@ -72,3 +72,21 @@ def cancel_requested(job_id: str) -> bool:
 
 def clear_cancel_requested(job_id: str) -> None:
     _CANCEL_REQUESTED.discard(job_id)
+
+
+async def raise_if_cancelled(job_id: str | None) -> None:
+    """Call this from inside a platform engine's own run loop, at a safe
+    per-product/per-page boundary (nothing torn down mid-navigation).
+
+    ``app.orchestrator.engine.run_job`` only checks ``is_cancel_requested``
+    *between whole job attempts* -- once a single attempt's ``engine.run()``
+    actually starts, nothing previously re-checked it, so "Cancel job" (and
+    marking a CAPTCHA challenge failed/cancelled, which sets the very same
+    flag) had no way to stop an attempt already in progress; it could only
+    ever land after the engine finished or errored on its own. Platform
+    engines should call this once per product/page in their main loop so
+    cancellation actually takes effect promptly instead of being silently
+    deferred indefinitely."""
+    if await is_cancel_requested(job_id):
+        from app.core.exceptions import JobCancelledError
+        raise JobCancelledError(f"job '{job_id}' cancelled by request")

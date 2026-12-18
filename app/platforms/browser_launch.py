@@ -30,6 +30,7 @@ import shutil
 import socket
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 from app.core.logging import get_logger
@@ -122,6 +123,63 @@ async def _wait_cdp_ready(port: int, timeout: float = 20.0) -> None:
                 last_exc = exc
             await asyncio.sleep(0.3)
     raise RuntimeError(f"Chrome did not become CDP-ready on port {port} within {timeout}s: {last_exc}")
+
+
+def recover_quarantined_profile(profile_dir: str | None) -> None:
+    """Undo Chrome's own profile-downgrade quarantine before it is launched into.
+
+    When a Chrome binary OLDER than the one that last wrote a persistent
+    ``--user-data-dir`` launches against it, Chrome assumes the profile was
+    touched by a newer, incompatible version and moves the real profile data
+    into a sibling ``<name>.CHROME_DELETE`` folder (meaning to delete it
+    later), starting the browser on an empty, signed-out profile instead. On
+    a machine where Chrome auto-updates in place between separate launches
+    (e.g. a human's interactive login window vs. a worker's own launch, or
+    simply two launches on different days), this silently discards a just-
+    completed sign-in every time version resolution happens to pick an older
+    build than the one that ran last. Every platform here shares one
+    persistent profile per marketplace/site across many launches, so this
+    check runs before each one, restoring the quarantined copy if it is
+    newer than what is live -- the user never needs to notice this happened.
+    """
+    if not profile_dir:
+        return
+    profile_path = Path(profile_dir)
+    if not profile_path.is_dir():
+        return
+    quarantine = profile_path / f"{profile_path.name}.CHROME_DELETE"
+    quarantine_default = quarantine / "Default"
+    if not quarantine_default.is_dir():
+        return
+    live_default = profile_path / "Default"
+    try:
+        quarantine_mtime = quarantine_default.stat().st_mtime
+        live_mtime = live_default.stat().st_mtime if live_default.is_dir() else 0
+    except OSError:
+        return
+    if quarantine_mtime <= live_mtime:
+        return  # the quarantined copy isn't newer -- nothing real to recover
+    _log.warning(
+        "event=chrome_profile_quarantine_recovered profile=%s message=Chrome quarantined "
+        "this profile's session data (its own version-downgrade protection, usually "
+        "triggered by Chrome auto-updating between launches) -- restoring the quarantined "
+        "copy so a completed sign-in is not silently lost.",
+        profile_dir,
+    )
+    stamp = int(time.time())
+    try:
+        if live_default.is_dir():
+            live_default.rename(profile_path / f"Default.pre_recovery_{stamp}")
+        shutil.copytree(quarantine_default, live_default)
+        for fname in ("Last Version", "Local State"):
+            src = quarantine / fname
+            if src.is_file():
+                shutil.copy2(src, profile_path / fname)
+        # Mark it handled, not deleted, so the original is always still inspectable.
+        quarantine.rename(profile_path / f"{quarantine.name}.recovered_{stamp}")
+    except OSError as exc:
+        _log.warning("event=chrome_profile_quarantine_recovery_failed profile=%s error=%s",
+                     profile_dir, exc)
 
 
 async def launch_direct_chrome(
@@ -235,6 +293,7 @@ async def with_chrome_fallback(
     installed Google Chrome directly and attaching over CDP, so scraping can
     continue either way. ``launch_fn`` must be a zero-argument coroutine
     function returning a ``BrowserContext``."""
+    recover_quarantined_profile(profile_dir)
     try:
         return await launch_fn()
     except Exception as exc:

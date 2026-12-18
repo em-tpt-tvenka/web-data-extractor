@@ -10,7 +10,9 @@ from urllib.parse import quote_plus
 from playwright.async_api import Page, async_playwright
 
 from app.captcha.manager import CaptchaUnresolvedError, captcha_manager
+from app.core.exceptions import JobCancelledError
 from app.core.logging import get_logger
+from app.orchestrator.cancellation import raise_if_cancelled
 from app.platforms import access_challenge, common
 from app.platforms.browser import proxy_settings, random_user_agent
 from app.platforms.browser_launch import with_chrome_fallback
@@ -199,6 +201,14 @@ class SamsungEngine:
                     async with sem:
                         if blocked:
                             return None
+                        # A safe boundary -- nothing for this product has
+                        # opened yet. The orchestrator's own cancellation
+                        # check only runs between whole job *attempts*, so
+                        # without this, Cancel Job (and marking a CAPTCHA
+                        # challenge failed/cancelled, which sets the same
+                        # flag) would have no effect until every product
+                        # finished on its own.
+                        await raise_if_cancelled(self.cfg.job_id)
                         page = await ctx.new_page()
                         try:
                             model = await self._scrape_product(ctx, page, url)
@@ -210,6 +220,8 @@ class SamsungEngine:
                         except BlockedError as exc:
                             _log.error("event=product_blocked url=%s error=%s", url[:90], exc)
                             blocked.append(exc)
+                        except JobCancelledError:
+                            raise
                         except Exception as exc:
                             _log.error("event=product_failed url=%s error=%s", url[:90], exc)
                         finally:
@@ -368,9 +380,16 @@ class SamsungEngine:
 
         try:
             await captcha_manager.handle_challenge(
-                platform="samsung", job_id=self.cfg.job_id, page_text=html,
+                platform="samsung", job_id=self.cfg.job_id, page_text=html, url=page.url,
                 headless=self.cfg.headless, wait_for_clear=_clear_check,
                 wait_seconds=self.cfg.captcha_wait_seconds,
+                # A headless worker has no visible browser to wait on this
+                # in -- notify_only still creates and notifies a real,
+                # resolvable challenge (Action Center/popup) instead of
+                # silently failing with nothing for the user to see or act
+                # on. Resolved out-of-band via samsung.login_flow, mirroring
+                # amazon.engine._ensure_signed_in.
+                notify_only=self.cfg.headless,
             )
         except CaptchaUnresolvedError as exc:
             raise BlockedError(f"samsung blocked at {where}: {exc}") from exc

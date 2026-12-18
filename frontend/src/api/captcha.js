@@ -15,6 +15,12 @@ export const getAmazonLoginStatus = () => get(`/captcha/amazon/login/status`);
 export const startAmazonLogin = (marketplace) =>
   post(`/captcha/amazon/login`, marketplace ? { marketplace } : {});
 
+export const getAlibabaVerifyStatus = () => get(`/captcha/alibaba/verify/status`);
+export const startAlibabaVerify = () => post(`/captcha/alibaba/verify`);
+
+export const getSamsungVerifyStatus = () => get(`/captcha/samsung/verify/status`);
+export const startSamsungVerify = () => post(`/captcha/samsung/verify`);
+
 export const listAnomalies = (platform, status) => {
   const params = new URLSearchParams();
   if (platform) params.set("platform", platform);

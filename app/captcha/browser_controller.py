@@ -81,6 +81,23 @@ class LocalDesktopBrowserAccess(BrowserAccessProvider):
                     "on its own."
                 ),
             }
+        # Alibaba and Samsung scraping jobs also always run in the headless
+        # Docker workers, so a slider/bot-check CAPTCHA mid-run hits the same
+        # "no browser to switch to" situation -- resolved the same way, via
+        # their own out-of-band verification windows.
+        if challenge.platform in ("alibaba", "samsung") and challenge.challenge_type == InterventionType.CAPTCHA_REQUIRED.value:
+            return {
+                "mode": "remote_trigger",
+                "platform": challenge.platform,
+                "profile_dir": settings.profile_for(challenge.platform),
+                "instructions": (
+                    "This job ran in a headless worker with no browser window to show. Click "
+                    f"\"Verify now\" here (or POST /captcha/{challenge.platform}/verify) to open a "
+                    "real Chrome window and solve the verification directly in it -- this app never "
+                    "automates or solves it for you. Once it's cleared, close that window; the "
+                    "matching request(s) resolve automatically and the job retries on its own."
+                ),
+            }
         return {
             "mode": "local_desktop",
             "platform": challenge.platform,

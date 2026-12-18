@@ -33,6 +33,7 @@ from playwright.async_api import BrowserContext, Page, async_playwright
 
 from app.captcha.manager import CaptchaUnresolvedError, captcha_manager
 from app.core.logging import get_logger
+from app.orchestrator.cancellation import raise_if_cancelled
 from app.platforms import access_challenge, challenge_resolution, common, session_manager
 from app.platforms.amazon import parsing
 from app.platforms.browser import proxy_settings, random_user_agent
@@ -1332,6 +1333,7 @@ class AmazonEngine:
                 for page_num in range(1, page_limit + 1):
                     if url is None or (cfg.max_products > 0 and len(models) >= cfg.max_products):
                         break
+                    await raise_if_cancelled(cfg.job_id)
                     _log.info("event=page_start page=%d url=%s", page_num, url[:120])
                     try:
                         html = await self._goto(page, url, wait_for=_RESULT_SEL, scroll_steps=3)
@@ -1353,6 +1355,14 @@ class AmazonEngine:
                         async with sem:
                             if (cfg.max_products > 0 and len(models) >= cfg.max_products) or self.aborted:
                                 return
+                            # A safe boundary -- nothing for this product has
+                            # opened yet. The orchestrator's own cancellation
+                            # check only runs between whole job *attempts*, so
+                            # without this, Cancel Job (and marking a CAPTCHA
+                            # challenge failed/cancelled, which sets the same
+                            # flag) would have no effect until every product
+                            # on this page finished on its own.
+                            await raise_if_cancelled(cfg.job_id)
                             if await self._already_completed(card["asin"]):
                                 return
                             m = await self._scrape_product(ctx, card)

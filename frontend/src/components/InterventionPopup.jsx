@@ -1,18 +1,17 @@
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import Button from "./Button.jsx";
-import { resolveChallenge, startInstagramLogin, startAmazonLogin } from "../api/captcha.js";
-import { cancelJob } from "../api/jobs.js";
 import { dismiss, isDismissed } from "../lib/interventionDismissal.js";
 import { interventionTypeLabel, remainingTime } from "../lib/interventionLabels.js";
 
 /** A one-at-a-time toast for a newly-seen active intervention (login wall,
  * OTP prompt, CAPTCHA, ...). Shown once per challenge_id -- dismissing it
  * only hides the toast locally; the request stays fully live and actionable
- * from the CAPTCHA & Access page (the persistent Action Center). */
-export default function InterventionPopup({ interventions, onRefresh }) {
+ * from the CAPTCHA & Access page (the persistent Action Center), which is
+ * the only place with action buttons (Log in now / Verify now / Resolved /
+ * Cancel job) -- this toast is just a heads-up, so it stays simple. */
+export default function InterventionPopup({ interventions }) {
   const navigate = useNavigate();
-  const [busy, setBusy] = useState(false);
   const [, setTick] = useState(0);
 
   const current = useMemo(
@@ -34,59 +33,9 @@ export default function InterventionPopup({ interventions, onRefresh }) {
     setTick((n) => n + 1);
   }
 
-  async function handleResolve() {
-    setBusy(true);
-    try {
-      await resolveChallenge(current.challenge_id, "Resolved from popup");
-      dismiss(current.challenge_id);
-      onRefresh?.();
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleCancelJob() {
-    setBusy(true);
-    try {
-      await cancelJob(current.job_id);
-      dismiss(current.challenge_id);
-      onRefresh?.();
-    } finally {
-      setBusy(false);
-    }
-  }
-
   function handleOpenActionCenter() {
     dismiss(current.challenge_id);
     navigate("/captcha");
-  }
-
-  async function handleInstagramLogin() {
-    setBusy(true);
-    try {
-      await startInstagramLogin();
-    } catch {
-      // Best-effort -- the Chrome window still opens from CAPTCHA & Access
-      // (which also surfaces its own status) even if this toast can't.
-    } finally {
-      setBusy(false);
-      dismiss(current.challenge_id);
-      onRefresh?.();
-    }
-  }
-
-  async function handleAmazonLogin() {
-    setBusy(true);
-    try {
-      await startAmazonLogin(current.access?.marketplace);
-    } catch {
-      // Best-effort -- the Chrome window still opens from CAPTCHA & Access
-      // (which also surfaces its own status) even if this toast can't.
-    } finally {
-      setBusy(false);
-      dismiss(current.challenge_id);
-      onRefresh?.();
-    }
   }
 
   const remaining = remainingTime(current.wait_deadline_at);
@@ -120,24 +69,11 @@ export default function InterventionPopup({ interventions, onRefresh }) {
         </p>
       )}
       <div className="flex flex-wrap gap-2">
-        {current.platform === "instagram" && current.challenge_type === "AUTHENTICATION_REQUIRED" ? (
-          <Button variant="primary" disabled={busy} onClick={handleInstagramLogin}>
-            Log in now
-          </Button>
-        ) : current.platform === "amazon" && current.challenge_type === "AUTHENTICATION_REQUIRED" ? (
-          <Button variant="primary" disabled={busy} onClick={handleAmazonLogin}>
-            Log in now
-          </Button>
-        ) : (
-          <Button variant="primary" disabled={busy} onClick={handleResolve}>
-            I've resolved it
-          </Button>
-        )}
-        <Button variant="secondary" disabled={busy} onClick={handleOpenActionCenter}>
+        <Button variant="primary" onClick={handleOpenActionCenter}>
           Open Action Center
         </Button>
-        <Button variant="danger" disabled={busy} onClick={handleCancelJob}>
-          Cancel job
+        <Button variant="secondary" onClick={handleDismiss}>
+          Dismiss
         </Button>
       </div>
     </div>

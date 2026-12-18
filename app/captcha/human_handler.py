@@ -51,18 +51,36 @@ class CaptchaHumanHandler:
         return await self.get(challenge_id)
 
     async def fail(self, challenge_id: str, *, reason: str | None = None) -> CaptchaChallenge:
-        await self.get(challenge_id)
+        challenge = await self.get(challenge_id)
         await self._repo.set_state(challenge_id, ChallengeState.FAILED.value, resolved_at=utcnow(),
                                     notes=reason or "operator marked unresolved")
+        # A challenge still being actively waited on (CaptchaJobCoordinator's
+        # own _wait_loop) notices this via the challenge document itself and
+        # stops on its own. But a job whose attempt already failed past that
+        # point (e.g. a notify_only challenge -- the common case for a
+        # headless worker) has nothing left polling this document at all, so
+        # without this, "operator marked unresolved" here never reached the
+        # job: it could still be auto-retried later (e.g. by a login/verify
+        # flow resolving a *different*, stale pending challenge for the same
+        # job_id) as if this one had never been marked failed.
+        await self._request_job_cancel(challenge)
         _log.info("event=captcha_operator_fail challenge_id=%s reason=%s", challenge_id, reason)
         return await self.get(challenge_id)
 
     async def cancel(self, challenge_id: str, *, reason: str | None = None) -> CaptchaChallenge:
-        await self.get(challenge_id)
+        challenge = await self.get(challenge_id)
         await self._repo.set_state(challenge_id, ChallengeState.CANCELLED.value, resolved_at=utcnow(),
                                     notes=reason or "cancelled by operator")
+        await self._request_job_cancel(challenge)
         _log.info("event=captcha_operator_cancel challenge_id=%s reason=%s", challenge_id, reason)
         return await self.get(challenge_id)
+
+    @staticmethod
+    async def _request_job_cancel(challenge: CaptchaChallenge) -> None:
+        if not challenge.job_id:
+            return
+        from app.orchestrator.cancellation import request_cancel
+        await request_cancel(challenge.job_id)
 
 
 human_handler = CaptchaHumanHandler()

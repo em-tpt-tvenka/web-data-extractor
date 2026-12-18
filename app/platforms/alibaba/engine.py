@@ -18,7 +18,9 @@ from playwright.async_api import Page, async_playwright
 from playwright_stealth import Stealth
 
 from app.captcha.manager import CaptchaUnresolvedError, captcha_manager
+from app.core.exceptions import JobCancelledError
 from app.core.logging import get_logger
+from app.orchestrator.cancellation import raise_if_cancelled
 from app.platforms import access_challenge
 from app.platforms.alibaba import parsing, scripts
 from app.platforms.browser import proxy_settings
@@ -653,10 +655,17 @@ class AlibabaEngine:
         # from page text, so there's no risk of a mismatch between the two.
         try:
             await captcha_manager.handle_challenge(
-                platform="alibaba", job_id=self.cfg.job_id,
+                platform="alibaba", job_id=self.cfg.job_id, url=page.url,
                 checkpoint_kind="slider_or_punish_challenge",
                 headless=self.cfg.headless, wait_for_clear=_clear_check,
                 wait_seconds=self.cfg.captcha_wait_seconds,
+                # A headless worker has no visible browser to wait on this
+                # in -- notify_only still creates and notifies a real,
+                # resolvable challenge (Action Center/popup) instead of
+                # silently failing with nothing for the user to see or act
+                # on. Resolved out-of-band via alibaba.login_flow, mirroring
+                # amazon.engine._ensure_signed_in.
+                notify_only=self.cfg.headless,
             )
         except CaptchaUnresolvedError as exc:
             # Thin wrapper so downstream `except BlockedError` clauses elsewhere
@@ -1566,6 +1575,13 @@ class AlibabaEngine:
                 for page_num in range(1, page_limit + 1):
                     if self.aborted or (cfg.max_products > 0 and total >= cfg.max_products):
                         break
+                    # A safe boundary between pages -- nothing for this page
+                    # has opened yet. The orchestrator's own cancellation
+                    # check only runs between whole job *attempts*, so without
+                    # this, Cancel Job (and marking a CAPTCHA challenge
+                    # failed/cancelled, which sets the same flag) would have
+                    # no effect until this entire run finished on its own.
+                    await raise_if_cancelled(cfg.job_id)
                     url = _build_search_url(cfg, page_num)
                     _log.info("event=page_start page=%d url=%s", page_num, url[:90])
                     models: list[dict] = []
@@ -1626,6 +1642,13 @@ class AlibabaEngine:
                                 await self._fetch_reviews_for(ctx, models)
                     except _FATAL as exc:
                         self._abort(exc, f"search page {page_num}")
+                    except JobCancelledError:
+                        # Must reach run_job's own except (_JobCancelled,
+                        # JobCancelledError) clause so the job is marked
+                        # cancelled (not just aborted/failed) -- the bare
+                        # except Exception below would otherwise catch this
+                        # too and report it as an ordinary page error.
+                        raise
                     except Exception as exc:
                         if _is_closed_error(exc) or self._closed:
                             self._abort(BrowserClosedError("browser was closed"), f"search page {page_num}")
@@ -1793,6 +1816,12 @@ class AlibabaEngine:
                     m["detail_status"] = "skipped_run_stopped"
                     self._card_only_summary(m)
                     return
+                try:
+                    await raise_if_cancelled(self.cfg.job_id)
+                except JobCancelledError:
+                    m["detail_status"] = "skipped_run_stopped"
+                    self._card_only_summary(m)
+                    raise
                 accept = self.cfg.accept
                 precheck = (lambda rv: accept(self._preview(m, rv))) if accept else None
                 try:

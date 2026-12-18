@@ -278,6 +278,25 @@ async def _manual_auth_via_captcha_manager(
     return True
 
 
+async def _confirmation_value(page: Page, *, username: str, email: str | None) -> str:
+    """X's account-confirmation interstitial states on-screen which identifier
+    it wants (e.g. "Username" vs "Phone or email") -- read that text and
+    match the value to it instead of always preferring one configured
+    identifier, which sends the wrong value whenever the screen asks for the
+    other one and X just re-shows the same screen. Defaults to username: X
+    always accepts it here even when its generic copy doesn't name either
+    identifier explicitly."""
+    try:
+        text = (await page.inner_text("body"))[:800].lower()
+    except Exception:
+        text = ""
+    if "username" in text:
+        return username
+    if email and ("email" in text or "e-mail" in text or "phone" in text):
+        return email
+    return username
+
+
 async def login_with_credentials(
     ctx: BrowserContext,
     page: Page,
@@ -297,37 +316,65 @@ async def login_with_credentials(
     await _goto_classifying_blocks(page, login_url, job_id=job_id, headless=headless)
     await page.wait_for_timeout(2000)
 
+    # `:not([inert])` here too -- see the password field below for why: a
+    # stale, non-interactive copy of a previous step's input can otherwise be
+    # the one this ``.first`` picks.
     user_input = page.locator(
-        'input[name="username_or_email"], input[autocomplete="username"], input[name="text"]'
+        'input[name="username_or_email"]:not([inert]), input[autocomplete="username"]:not([inert]), '
+        'input[name="text"]:not([inert])'
     ).first
     await user_input.wait_for(state="visible", timeout=20_000)
     await user_input.fill(username)
     await user_input.press("Enter")
     await page.wait_for_timeout(2000)
 
-    # X sometimes prompts for email/phone confirmation before password.
-    challenge_input = page.locator('input[data-testid="ocfEnterTextTextInput"]').first
-    try:
-        if await challenge_input.is_visible(timeout=2500):
-            confirm_value = (email or username).strip()
-            await challenge_input.fill(confirm_value)
-            await challenge_input.press("Enter")
-            await page.wait_for_timeout(2000)
-    except Exception:
-        pass
+    # X sometimes prompts for identity confirmation before password -- and
+    # the prompt explicitly states which identifier it wants (its own
+    # on-screen label: "Username", "Phone or email", ...). Guessing wrong
+    # (e.g. always sending email when TWITTER_EMAIL is set, even on a screen
+    # that says "Username") gets the exact same screen shown again instead
+    # of the password step, which looks like the login flow silently never
+    # progressing. Loop a few times since X can chain more than one such
+    # screen (e.g. username confirmation, then a separate phone/email one).
+    challenge_selector = 'input[data-testid="ocfEnterTextTextInput"]:not([inert])'
+    for _ in range(3):
+        challenge_input = page.locator(challenge_selector).first
+        try:
+            if not await challenge_input.is_visible(timeout=4000):
+                break
+        except Exception:
+            break
+        confirm_value = await _confirmation_value(page, username=username, email=email)
+        await challenge_input.fill(confirm_value)
+        await challenge_input.press("Enter")
+        await page.wait_for_timeout(2000)
 
-    pass_input = page.locator('input[name="password"], input[autocomplete="current-password"]').first
+    # `:not([inert])` matters here -- X's SPA router leaves a stale copy of
+    # the previous step's DOM around (marked `inert`, non-interactive) during
+    # a screen transition, and the unqualified selector could match that
+    # leftover node instead of the real, active password field. An `inert`
+    # element still reports as CSS-"visible" (inert only blocks interaction,
+    # not rendering), so `wait_for(state="visible")` below was passing on the
+    # wrong element, and `fill()` then hung for the full timeout against an
+    # element that can never become fillable.
+    pass_input = page.locator(
+        'input[name="password"]:not([inert]), input[autocomplete="current-password"]:not([inert])'
+    ).first
     try:
         await pass_input.wait_for(state="visible", timeout=15_000)
+        await pass_input.fill(password, timeout=15_000)
+        await pass_input.press("Enter")
     except Exception:
-        # The password field never showed up -- X rejected/interrupted the
-        # flow at the identifier step (known rejection text, an unrecognized
-        # verification step, or anything else). In headed mode, this is never
-        # treated as a hard failure: stay on this exact page and hand off to
-        # whoever is sitting at the browser, since a human typing with their
-        # own keyboard does not hit the automation rejection a scripted
-        # fill()/type() does. Only headless mode (no one to hand off to) is a
-        # real failure.
+        # Either the password field never showed up (X rejected/interrupted
+        # the flow at the identifier step) or it showed up but genuinely
+        # could not be filled (e.g. still inert behind an overlay this
+        # selector didn't anticipate) -- both are the same situation from
+        # here: automation cannot proceed on this screen. In headed mode,
+        # this is never treated as a hard failure: stay on this exact page
+        # and hand off to whoever is sitting at the browser, since a human
+        # typing with their own keyboard does not hit the automation
+        # rejection a scripted fill()/type() does. Only headless mode (no one
+        # to hand off to) is a real failure.
         if headless:
             body = ""
             try:
@@ -335,7 +382,7 @@ async def login_with_credentials(
             except Exception:
                 pass
             raise ScrapingError(
-                "Twitter login did not reach the password step in headless mode "
+                "Twitter login did not reach a fillable password step in headless mode "
                 f"(page said: {body[:200]!r}). Re-run with browser_headless=false or run "
                 "`python -m app.platforms.twitter.auth` to complete dummy account sign-in "
                 "once in the persistent profile."
@@ -345,8 +392,6 @@ async def login_with_credentials(
             should_stop=should_stop,
         )
 
-    await pass_input.fill(password)
-    await pass_input.press("Enter")
     await page.wait_for_timeout(3500)
 
     if await is_logged_in(page, ctx):
