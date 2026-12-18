@@ -37,6 +37,7 @@ from app.core.config import settings
 from app.core.logging import get_logger
 from app.platforms import net_routing
 from app.platforms.browser import random_user_agent
+from app.platforms.browser_tasks import describe_launch_error, start_browser_task
 from app.platforms.instagram.engine import BASE, UA, _STEALTH
 
 _log = get_logger("instagram.login_flow")
@@ -57,7 +58,7 @@ async def start_interactive_login(*, timeout_seconds: float = 900.0) -> dict:
     if _state["active"]:
         return {"started": False, "reason": "a login window is already open", **_state}
     _state.update(active=True, message="opening browser...", started_at=utcnow().isoformat())
-    asyncio.create_task(_run(timeout_seconds))
+    start_browser_task(lambda: _run(timeout_seconds), name="instagram-login")
     return {"started": True, **_state}
 
 
@@ -104,7 +105,7 @@ async def _run(timeout_seconds: float) -> None:
             await _resolve_and_retry()
     except Exception as exc:
         _log.exception("event=login_flow_failed")
-        _state.update(active=False, message=f"failed to open the login window: {exc}")
+        _state.update(active=False, message=f"failed to open the login window: {describe_launch_error(exc)}")
 
 
 async def _wait_for_session(ctx, timeout_seconds: float) -> str | None:
