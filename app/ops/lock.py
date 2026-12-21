@@ -5,6 +5,7 @@ while Mongo itself is down or mid-restore.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import uuid
 
@@ -23,15 +24,28 @@ else
 end
 """
 
-_redis_client = None
+# One redis client per live event loop -- app.ops.tasks runs each scheduled
+# job in its own asyncio.run() loop, so a single cached client would have
+# its connections bound to whichever task's loop created it first, and the
+# next task's loop would hit "Event loop is closed" (same fix as
+# app.orchestrator.platform_locks / app.storage.database).
+_redis_clients: list[tuple[asyncio.AbstractEventLoop, "redis_asyncio.Redis"]] = []
 
 def _get_redis():
-    global _redis_client
-    if _redis_client is None:
-        import redis.asyncio as redis_asyncio
-        from app.core.config import settings
-        _redis_client = redis_asyncio.from_url(settings.celery_broker_url)
-    return _redis_client
+    import redis.asyncio as redis_asyncio
+    from app.core.config import settings
+    global _redis_clients
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = asyncio.get_event_loop()
+    _redis_clients = [(l, c) for l, c in _redis_clients if not l.is_closed()]
+    for existing_loop, client in _redis_clients:
+        if existing_loop is loop:
+            return client
+    client = redis_asyncio.from_url(settings.celery_broker_url)
+    _redis_clients.append((loop, client))
+    return client
 
 
 class OpsLockHeldError(RuntimeError):

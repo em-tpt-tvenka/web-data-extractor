@@ -32,14 +32,27 @@ def _inline_lock(platform: str) -> threading.Lock:
             _inline_locks[platform] = lock
         return lock
 
-_redis_client = None
+# One redis client per live event loop, same rationale as
+# app.storage.database.get_client(): Celery runs each task in its own
+# asyncio.run() loop, so a single cached client would have its connections
+# bound to whichever task's loop created it first -- the next task's loop
+# then hits "Event loop is closed" the moment it's used.
+_redis_clients: list[tuple[asyncio.AbstractEventLoop, "redis_asyncio.Redis"]] = []
 
 def _get_redis():
-    global _redis_client
-    if _redis_client is None:
-        import redis.asyncio as redis_asyncio  # local import: optional unless job_executor=celery
-        _redis_client = redis_asyncio.from_url(settings.celery_broker_url)
-    return _redis_client
+    import redis.asyncio as redis_asyncio  # local import: optional unless job_executor=celery
+    global _redis_clients
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = asyncio.get_event_loop()
+    _redis_clients = [(l, c) for l, c in _redis_clients if not l.is_closed()]
+    for existing_loop, client in _redis_clients:
+        if existing_loop is loop:
+            return client
+    client = redis_asyncio.from_url(settings.celery_broker_url)
+    _redis_clients.append((loop, client))
+    return client
 
 _REDIS_LOCK_TTL_SECONDS = 4 * 3600
 _REDIS_POLL_INTERVAL_SECONDS = 2.0

@@ -312,6 +312,42 @@ def parse_spec_text(block: str) -> dict:
     return specs
 
 
+_MAX_SPEC_LABEL_LEN = 50
+
+
+def clean_specs(specs: dict) -> dict:
+    """Two real corruption patterns seen in live Flipkart scrapes, both
+    handled here rather than in the page.evaluate() JS (one place to fix
+    instead of three nearly-identical extraction code paths in scripts.py):
+
+    1. The same section sometimes gets captured twice under a differently-
+       cased title (e.g. "OS & Processor Features" vs "Os & Processor
+       Features" -- Chromium's innerText reflects CSS text-transform, so two
+       DOM copies of the same header can render with different casing).
+       Section titles are merged case-insensitively here, keeping the
+       first-seen casing and letting the first-seen value win on any key
+       collision, instead of shipping two sections (and doubled-up values
+       like "Android Android 16") for what is really one.
+    2. A genuine spec *label* is always a short category name ("RAM",
+       "Operating System", ...) -- never a full sentence. The existing
+       scripts.py length guards (``< 80``) were too loose to catch a
+       mis-aligned row whose "label" is actually the previous row's long
+       value (observed: a 69-character sensor list ending up as a dict key).
+       Anything longer than a real label would ever plausibly be is dropped
+       instead of shipped as garbled data.
+    """
+    seen_titles: dict[str, str] = {}  # lowercased title -> first-seen casing
+    out: dict[str, dict] = {}
+    for title, rows in specs.items():
+        canonical = seen_titles.setdefault(title.strip().lower(), title)
+        section = out.setdefault(canonical, {})
+        for k, v in rows.items():
+            if not k or not v or len(k) > _MAX_SPEC_LABEL_LEN:
+                continue
+            section.setdefault(k, v)
+    return out
+
+
 def flatten_specs(specs: dict) -> dict:
     return {f"{sec} | {k}": v for sec, rows in specs.items() for k, v in rows.items()}
 

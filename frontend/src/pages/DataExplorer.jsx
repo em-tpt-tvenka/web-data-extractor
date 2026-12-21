@@ -10,8 +10,12 @@ import { ECOMMERCE_PLATFORMS, SOCIAL_PLATFORMS } from "../api/platforms.js";
 const PLATFORMS = ["all", ...ECOMMERCE_PLATFORMS, ...SOCIAL_PLATFORMS];
 const PAGE_SIZE = 20;
 
-function money(n) {
-  return n == null ? "—" : `$${Number(n).toLocaleString()}`;
+const CURRENCY_SYMBOLS = { USD: "$", INR: "₹", EUR: "€", GBP: "£", JPY: "¥" };
+
+function money(n, currency) {
+  if (n == null) return "—";
+  const symbol = CURRENCY_SYMBOLS[currency] ?? (currency ? `${currency} ` : "$");
+  return `${symbol}${Number(n).toLocaleString()}`;
 }
 
 export default function DataExplorer() {
@@ -87,8 +91,8 @@ export default function DataExplorer() {
               { key: "product", label: "Product" },
               { key: "platform", label: "Platform", render: (r) => <span className="capitalize">{r.platform || "—"}</span> },
               { key: "seller", label: "Seller" },
-              { key: "price", label: "Price", render: (r) => money(r.price) },
-              { key: "mrp", label: "MRP", render: (r) => money(r.mrp) },
+              { key: "price", label: "Price", render: (r) => money(r.price, r.currency) },
+              { key: "mrp", label: "MRP", render: (r) => money(r.mrp, r.currency) },
               { key: "discount_percentage", label: "Discount", render: (r) => (r.discount_percentage != null ? `${r.discount_percentage}%` : "—") },
               { key: "variants", label: "Variants" },
               { key: "reviews", label: "Reviews" },

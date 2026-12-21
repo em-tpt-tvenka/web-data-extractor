@@ -6,11 +6,9 @@ import Badge from "../components/Badge.jsx";
 import Button from "../components/Button.jsx";
 import { useTrackedJobs } from "../lib/useJobPolling.js";
 import { cancelJob, CANCELABLE_STATUSES } from "../api/jobs.js";
+import { formatIST } from "../lib/formatTime.js";
 
-function fmtTime(iso) {
-  if (!iso) return "—";
-  return new Date(iso).toLocaleString();
-}
+const fmtTime = formatIST;
 
 function jobWarnings(job) {
   const warnings = job?.execution_meta?.warnings;

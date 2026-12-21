@@ -38,7 +38,7 @@ from app.core import identifiers
 from app.core.config import settings
 from app.core.logging import get_logger
 from app.platforms.alibaba.engine import AlibabaEngine, EngineConfig
-from app.platforms.browser_launch import recover_quarantined_profile
+from app.platforms.browser_launch import clear_stale_singleton_lock, recover_quarantined_profile
 from app.platforms.browser_tasks import describe_launch_error, start_browser_task
 
 _log = get_logger("alibaba.login_flow")
@@ -73,6 +73,7 @@ async def _run(timeout_seconds: float) -> None:
     target_url = await _blocked_url() or _FALLBACK_URL
     try:
         recover_quarantined_profile(cfg.chrome_profile_dir)
+        clear_stale_singleton_lock(cfg.chrome_profile_dir)
         async with async_playwright() as pw:
             ctx = await pw.chromium.launch_persistent_context(
                 cfg.chrome_profile_dir, channel=cfg.browser_channel, headless=False,

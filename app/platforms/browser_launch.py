@@ -182,6 +182,79 @@ def recover_quarantined_profile(profile_dir: str | None) -> None:
                      profile_dir, exc)
 
 
+def _pids_holding_profile(profile_dir: str) -> list[int]:
+    """Chrome/Chromium processes whose command line actually names
+    ``profile_dir`` as their ``--user-data-dir``, i.e. a genuinely still-
+    running browser on this exact persistent profile (not just any Chrome
+    process)."""
+    try:
+        import psutil  # noqa: PLC0415 -- optional, only needed for this check
+    except ImportError:
+        return []
+    target = str(Path(profile_dir).resolve())
+    pids: list[int] = []
+    for proc in psutil.process_iter(["pid", "name", "cmdline"]):
+        try:
+            name = (proc.info.get("name") or "").lower()
+            if "chrome" not in name and "chromium" not in name:
+                continue
+            cmdline = proc.info.get("cmdline") or []
+            for arg in cmdline:
+                if arg.startswith("--user-data-dir="):
+                    try:
+                        if str(Path(arg.split("=", 1)[1]).resolve()) == target:
+                            pids.append(proc.info["pid"])
+                    except OSError:
+                        pass
+                    break
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    return pids
+
+
+def clear_stale_singleton_lock(profile_dir: str | None) -> None:
+    """Remove Chrome's own ``Singleton*`` instance-lock files from a
+    persistent profile when no Chrome process is actually still running on
+    it.
+
+    Chrome writes ``SingletonLock``/``SingletonCookie``/``SingletonSocket``
+    into a ``--user-data-dir`` while it runs, and deletes them again on a
+    clean exit. If the process that held them is killed/crashes instead
+    (e.g. this app's own background launch dies mid-navigation, or the host
+    machine loses power), they are left behind -- the next launch on that
+    same profile then finds what looks like "another instance already
+    running" and can fail outright (Playwright surfaces this as the
+    browser/context appearing to close immediately) even though nothing is
+    actually using the profile any more. Every platform here reuses one
+    persistent profile per marketplace/site across many separate launches
+    (a worker's own run, an interactive login window, a manual verification
+    click), so this is checked before each one, exactly like
+    :func:`recover_quarantined_profile` handles the sibling
+    version-downgrade-quarantine issue."""
+    if not profile_dir:
+        return
+    profile_path = Path(profile_dir)
+    if not profile_path.is_dir():
+        return
+    lock_names = ("SingletonLock", "SingletonCookie", "SingletonSocket")
+    locks = [profile_path / name for name in lock_names]
+    if not any(p.exists() for p in locks):
+        return
+    if _pids_holding_profile(profile_dir):
+        return  # a real, live Chrome process still owns this profile -- leave it alone
+    _log.warning(
+        "event=chrome_stale_singleton_lock_cleared profile=%s message=removed Chrome's "
+        "instance-lock files left behind by a previous browser process that did not exit "
+        "cleanly (no live process on this profile was found)",
+        profile_dir,
+    )
+    for p in locks:
+        try:
+            p.unlink()
+        except OSError:
+            pass
+
+
 async def launch_direct_chrome(
     pw,
     *,
@@ -294,6 +367,7 @@ async def with_chrome_fallback(
     continue either way. ``launch_fn`` must be a zero-argument coroutine
     function returning a ``BrowserContext``."""
     recover_quarantined_profile(profile_dir)
+    clear_stale_singleton_lock(profile_dir)
     try:
         return await launch_fn()
     except Exception as exc:

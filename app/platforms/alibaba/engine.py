@@ -403,6 +403,36 @@ def _classify_review_tab(label: str) -> str:
         return "store_reviews"
     return "product_reviews"
 
+_YEARS_ACTIVE_RE = re.compile(r"\d+\+?\s*yrs?", re.IGNORECASE)
+_PRICE_LIKE_RE = re.compile(r"[₹$€£¥]|\d[\d,]*\.\d")
+
+
+def _clean_years_active(raw: str) -> str:
+    """The card's "years active" element sometimes also contains a nested
+    country-flag/code node (e.g. a supplier badge rendering both in one
+    container) with no separating whitespace in the DOM text, so the plain
+    ``textContent`` read in scripts.py yields a mashed string like
+    "1 yrCN" instead of "1 yr". Keep only the leading "<n> yr(s)" portion,
+    discarding whatever (if anything) got concatenated onto it."""
+    if not raw or raw == "N/A":
+        return "N/A"
+    m = _YEARS_ACTIVE_RE.search(raw)
+    return m.group(0) if m else "N/A"
+
+
+def _clean_country(raw: str) -> str:
+    """The card's country selector (``[class*="origin"]`` etc.) occasionally
+    matches an unrelated "original price" element instead of a supplier's
+    country of origin -- that only ever happens on the generic fallback
+    selectors (a narrower, confirmed-correct match like
+    ``.search-card-e-company`` never collides with pricing markup), so a
+    result that looks like a price is discarded rather than stored as
+    nonsense data."""
+    if not raw or raw == "N/A":
+        return "N/A"
+    return "N/A" if _PRICE_LIKE_RE.search(raw) else raw
+
+
 def _build_model(r: dict, ts: str) -> dict:
     pid = product_id_from_href(r["href"])
     if r["verified"]:
@@ -434,8 +464,8 @@ def _build_model(r: dict, ts: str) -> dict:
         "supplier_details": {
             "card_name": r["supplier"],
             "verification_status": vstatus,
-            "country": r["country"],
-            "years_active": r["years_active"],
+            "country": _clean_country(r["country"]),
+            "years_active": _clean_years_active(r["years_active"]),
             "gold_supplier": r["gold"],
         },
         "is_sponsored": r.get("is_sponsored", False),

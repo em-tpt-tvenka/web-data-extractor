@@ -4,6 +4,7 @@ import Card from "../components/Card.jsx";
 import DataTable from "../components/DataTable.jsx";
 import Button from "../components/Button.jsx";
 import Tooltip from "../components/Tooltip.jsx";
+import { formatIST } from "../lib/formatTime.js";
 import {
   listPendingChallenges,
   listChallengeHistory,
@@ -236,8 +237,8 @@ export default function CaptchaAccess() {
                   </span>
                 ),
               },
-              { key: "detected_at", label: "Detected", render: (r) => (r.detected_at ? new Date(r.detected_at).toLocaleString() : "—") },
-              { key: "resolved_at", label: "Resolved", render: (r) => (r.resolved_at ? new Date(r.resolved_at).toLocaleString() : "—") },
+              { key: "detected_at", label: "Detected", render: (r) => formatIST(r.detected_at) },
+              { key: "resolved_at", label: "Resolved", render: (r) => formatIST(r.resolved_at) },
             ]}
             rows={history}
           />

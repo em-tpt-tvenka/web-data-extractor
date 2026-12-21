@@ -18,6 +18,7 @@ class RecordSummary(BaseModel):
     seller: str | None = None
     price: float | None = None
     mrp: float | None = None
+    currency: str | None = None
     discount_percentage: float | None = None
     variants: int | None = None
     reviews: int | None = None
@@ -54,16 +55,18 @@ def _summarize(doc: dict[str, Any]) -> RecordSummary:
     product_attrs = doc.get("product_attributes") or {}
 
     variants = product_attrs.get("variant_details") or product_attrs.get("variants")
-    selling_price = (price.get("selling_price") or {}).get("amount")
-    listed_price = (price.get("listed_price") or {}).get("amount")
+    selling_price = price.get("selling_price") or {}
+    listed_price = price.get("listed_price") or {}
+    main_price = selling_price if selling_price.get("amount") is not None else listed_price
 
     return RecordSummary(
         id=str(doc.get("_id")),
         platform=source.get("platform"),
         product=(products[0].get("product_name") if products else None) or content.get("title"),
         seller=retailer.get("retailer_name") or author.get("display_name"),
-        price=selling_price if selling_price is not None else listed_price,
+        price=main_price.get("amount"),
         mrp=(price.get("original_price") or {}).get("amount"),
+        currency=main_price.get("currency") or (price.get("original_price") or {}).get("currency"),
         discount_percentage=price.get("discount_percentage"),
         variants=len(variants) if isinstance(variants, list) else None,
         reviews=metrics.get("total_reviews") or metrics.get("review_count") or review_summary.get("total_reviews"),

@@ -7,6 +7,7 @@ import DataTable from "../components/DataTable.jsx";
 import LoadingSpinner from "../components/LoadingSpinner.jsx";
 import WizardSteps from "../components/WizardSteps.jsx";
 import MultiSelectPicker from "../components/MultiSelectPicker.jsx";
+import { formatIST } from "../lib/formatTime.js";
 import {
   getReportConfigSchema,
   getReportScopeOptions,
@@ -347,7 +348,7 @@ export default function AnalyticsReports() {
             {
               key: "created_at",
               label: "Created",
-              render: (r) => (r.created_at ? new Date(r.created_at).toLocaleString() : "—"),
+              render: (r) => formatIST(r.created_at),
             },
             {
               key: "actions",

@@ -227,7 +227,7 @@ class PptxReportGenerator:
         tf.word_wrap = True
         p0 = tf.paragraphs[0]
         r0 = p0.add_run()
-        r0.text = "SAMPLE REPORT  |  GENERATED ANALYTICS"
+        r0.text = "GENERATED REPORT  |  LIVE ANALYTICS"
         r0.font.size, r0.font.name = Pt(11), _FONT_BODY
         r0.font.color.rgb = RGB.from_string("B8BEC9")
         p1 = tf.add_paragraph()
@@ -318,7 +318,7 @@ class PptxReportGenerator:
         tf.word_wrap = True
         p0 = tf.paragraphs[0]
         r0 = p0.add_run()
-        r0.text = "SAMPLE REPORT  |  GENERATED ANALYTICS"
+        r0.text = "GENERATED REPORT  |  LIVE ANALYTICS"
         r0.font.size, r0.font.name = Pt(11), _FONT_BODY
         r0.font.color.rgb = RGB.from_string("B8BEC9")
         p1 = tf.add_paragraph()

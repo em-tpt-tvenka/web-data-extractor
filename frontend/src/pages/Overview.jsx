@@ -12,6 +12,7 @@ import { useTrackedJobs } from "../lib/useJobPolling.js";
 import { TERMINAL_STATUSES } from "../api/jobs.js";
 import { PlusCircleIcon } from "../components/icons.jsx";
 import { getRecordStats } from "../api/records.js";
+import { formatISTWeekday } from "../lib/formatTime.js";
 
 const TERMINAL_FAILURE_STATUSES = new Set([
   "failed", "access_restricted", "network_error", "cancelled",
@@ -48,7 +49,7 @@ export default function Overview() {
     if (!stats) return [];
     const max = Math.max(...stats.daily.map((d) => d.count), 0);
     return stats.daily.map((d) => ({
-      day: new Date(d.date).toLocaleDateString(undefined, { weekday: "short" }),
+      day: formatISTWeekday(d.date),
       records: d.count,
       peak: max > 0 && d.count === max,
     }));

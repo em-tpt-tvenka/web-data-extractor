@@ -241,7 +241,7 @@ class PdfReportGenerator:
         cov = summary.data_coverage
         cov_ss = summary.sentiment_summary
         story.append(Spacer(1, 70))
-        story.append(Paragraph("SAMPLE REPORT &nbsp;|&nbsp; GENERATED ANALYTICS", S["cover_eyebrow"]))
+        story.append(Paragraph("GENERATED REPORT &nbsp;|&nbsp; LIVE ANALYTICS", S["cover_eyebrow"]))
         story.append(Paragraph(_esc(title), S["cover_title"]))
         story.append(Paragraph("Retail Review Analytics Report", S["cover_subtitle"]))
         story.append(Spacer(1, 16))
@@ -530,7 +530,7 @@ class PdfReportGenerator:
         avg_spread = round(sum(spreads) / len(spreads), 2) if spreads else None
 
         story.append(Spacer(1, 70))
-        story.append(Paragraph("SAMPLE REPORT &nbsp;|&nbsp; GENERATED ANALYTICS", S["cover_eyebrow"]))
+        story.append(Paragraph("GENERATED REPORT &nbsp;|&nbsp; LIVE ANALYTICS", S["cover_eyebrow"]))
         story.append(Paragraph(_esc(title), S["cover_title"]))
         story.append(Paragraph("Pricing & Competitive Intelligence Report", S["cover_subtitle"]))
         story.append(Spacer(1, 16))

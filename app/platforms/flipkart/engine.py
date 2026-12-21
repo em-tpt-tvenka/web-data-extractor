@@ -952,6 +952,7 @@ class FlipkartEngine:
                 for name, rows in text_specs.items():
                     if name not in specs:
                         specs[name] = rows
+        specs = parsing.clean_specs(specs)
         # The variant picker ("Available Variants: 128 GB + 6 GB, ...") is
         # read by the spec scan too; it is not a specification of this SKU.
         specs = {k: v for k, v in specs.items() if k.strip().lower() != "available variants"}
