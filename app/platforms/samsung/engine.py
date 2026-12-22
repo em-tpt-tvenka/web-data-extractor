@@ -116,6 +116,12 @@ class SamsungEngine:
         # independently. This flag makes every call after the first fail
         # fast instead.
         self._captcha_block_confirmed = False
+        # Serializes the detect-and-notify sequence in _check_blocked so
+        # concurrently-scraped candidates can't all observe
+        # _captcha_block_confirmed as False and each run their own full
+        # handle_challenge() call before the first one has set it -- see the
+        # identical fix/comment on AlibabaEngine._captcha_lock.
+        self._captcha_lock = asyncio.Lock()
 
     async def _already_completed(self, product_id: str) -> bool:
         """Resume: a product an earlier run finished (recently) is not
@@ -390,25 +396,38 @@ class SamsungEngine:
         if not detection.blocked:
             return html
 
-        async def _clear_check() -> bool:
-            return not (await self._detect_challenge(page)).blocked
+        # Several `await`s sit between the _captcha_block_confirmed check
+        # above and it actually being set below -- without serializing this
+        # section, concurrently-scraped candidates that each hit a block at
+        # nearly the same moment could all pass that check and each run their
+        # own full handle_challenge() call (see AlibabaEngine._captcha_lock
+        # for the observed incident this mirrors).
+        async with self._captcha_lock:
+            if self._captcha_block_confirmed:
+                raise BlockedError(f"samsung: session already confirmed CAPTCHA-blocked this run (at {where})")
+            detection = await self._detect_challenge(page)
+            if not detection.blocked:
+                return html
 
-        try:
-            await captcha_manager.handle_challenge(
-                platform="samsung", job_id=self.cfg.job_id, page_text=html, url=page.url,
-                headless=self.cfg.headless, wait_for_clear=_clear_check,
-                wait_seconds=self.cfg.captcha_wait_seconds,
-                # A headless worker has no visible browser to wait on this
-                # in -- notify_only still creates and notifies a real,
-                # resolvable challenge (Action Center/popup) instead of
-                # silently failing with nothing for the user to see or act
-                # on. Resolved out-of-band via samsung.login_flow, mirroring
-                # amazon.engine._ensure_signed_in.
-                notify_only=self.cfg.headless,
-            )
-        except CaptchaUnresolvedError as exc:
-            self._captcha_block_confirmed = True
-            raise BlockedError(f"samsung blocked at {where}: {exc}") from exc
+            async def _clear_check() -> bool:
+                return not (await self._detect_challenge(page)).blocked
+
+            try:
+                await captcha_manager.handle_challenge(
+                    platform="samsung", job_id=self.cfg.job_id, page_text=html, url=page.url,
+                    headless=self.cfg.headless, wait_for_clear=_clear_check,
+                    wait_seconds=self.cfg.captcha_wait_seconds,
+                    # A headless worker has no visible browser to wait on this
+                    # in -- notify_only still creates and notifies a real,
+                    # resolvable challenge (Action Center/popup) instead of
+                    # silently failing with nothing for the user to see or act
+                    # on. Resolved out-of-band via samsung.login_flow, mirroring
+                    # amazon.engine._ensure_signed_in.
+                    notify_only=self.cfg.headless,
+                )
+            except CaptchaUnresolvedError as exc:
+                self._captcha_block_confirmed = True
+                raise BlockedError(f"samsung blocked at {where}: {exc}") from exc
         return await self._html(page)
 
     async def _detect_challenge(self, page: Page) -> access_challenge.DetectionResult:

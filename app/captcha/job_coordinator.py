@@ -64,6 +64,15 @@ class CaptchaJobCoordinator:
         self._registry = strategy_registry or registry
         self._jobs = jobs or JobRepository()
         self._events = events or event_repository
+        # Serializes the "is there already a pending challenge for this
+        # job/platform/type?" check against the "create one" branch below --
+        # without it, two concurrent callers (e.g. two products scraped at
+        # once, each independently hitting a block at nearly the same
+        # moment) can both see "no existing pending challenge" before either
+        # has finished creating one, each minting its own challenge_id. Keyed
+        # per (job_id, platform, intervention_type) so unrelated challenges
+        # never wait on each other.
+        self._dedup_locks: dict[tuple[str, str, str], asyncio.Lock] = {}
 
     async def handle_challenge(
         self,
@@ -104,33 +113,36 @@ class CaptchaJobCoordinator:
         if not detection.blocked:
             return True
 
-        existing = await self._existing_pending(job_id, platform, intervention_type)
-        if existing is not None:
-            # Same job/platform/type already has a live, unresolved challenge
-            # (e.g. Alibaba re-detecting the same CAPTCHA every ~30s while a
-            # human hasn't cleared it yet) -- reuse it instead of minting a
-            # fresh challenge_id every time. Without this, each detection
-            # created a brand-new Action Center entry, so the frontend popup
-            # (keyed by challenge_id) looked like it "wouldn't dismiss": the
-            # human was in fact dismissing each one, but a new, different one
-            # kept appearing seconds later.
-            challenge_id = existing.challenge_id
-            _log.info("event=captcha_duplicate_suppressed platform=%s job_id=%s challenge_id=%s type=%s",
-                      platform, job_id, challenge_id, intervention_type)
-        else:
-            challenge_id = identifiers.challenge_id()
-            challenge = CaptchaChallenge(
-                challenge_id=challenge_id, job_id=job_id, platform=platform,
-                challenge_type=intervention_type, sub_type=sub_type, reason=detection.reason, url=url,
-            )
-            await self._repo.create(challenge)
-            await self._repo.set_state(challenge_id, ChallengeState.CLASSIFIED.value, classified_at=utcnow())
-            await self._record_event(
-                challenge_id, job_id, platform, InterventionEventType.CHALLENGE_DETECTED.value,
-                {"challenge_type": intervention_type, "sub_type": sub_type, "reason": detection.reason},
-            )
-            _log.warning("event=captcha_detected platform=%s job_id=%s challenge_id=%s type=%s sub_type=%s",
-                         platform, job_id, challenge_id, intervention_type, sub_type)
+        lock_key = (job_id, platform, intervention_type)
+        lock = self._dedup_locks.setdefault(lock_key, asyncio.Lock())
+        async with lock:
+            existing = await self._existing_pending(job_id, platform, intervention_type)
+            if existing is not None:
+                # Same job/platform/type already has a live, unresolved challenge
+                # (e.g. Alibaba re-detecting the same CAPTCHA every ~30s while a
+                # human hasn't cleared it yet) -- reuse it instead of minting a
+                # fresh challenge_id every time. Without this, each detection
+                # created a brand-new Action Center entry, so the frontend popup
+                # (keyed by challenge_id) looked like it "wouldn't dismiss": the
+                # human was in fact dismissing each one, but a new, different one
+                # kept appearing seconds later.
+                challenge_id = existing.challenge_id
+                _log.info("event=captcha_duplicate_suppressed platform=%s job_id=%s challenge_id=%s type=%s",
+                          platform, job_id, challenge_id, intervention_type)
+            else:
+                challenge_id = identifiers.challenge_id()
+                challenge = CaptchaChallenge(
+                    challenge_id=challenge_id, job_id=job_id, platform=platform,
+                    challenge_type=intervention_type, sub_type=sub_type, reason=detection.reason, url=url,
+                )
+                await self._repo.create(challenge)
+                await self._repo.set_state(challenge_id, ChallengeState.CLASSIFIED.value, classified_at=utcnow())
+                await self._record_event(
+                    challenge_id, job_id, platform, InterventionEventType.CHALLENGE_DETECTED.value,
+                    {"challenge_type": intervention_type, "sub_type": sub_type, "reason": detection.reason},
+                )
+                _log.warning("event=captcha_detected platform=%s job_id=%s challenge_id=%s type=%s sub_type=%s",
+                             platform, job_id, challenge_id, intervention_type, sub_type)
 
         strategy = classifier.strategy_for(detection, profile)
         if strategy is RecoveryStrategy.RETRY_WITH_BACKOFF:
