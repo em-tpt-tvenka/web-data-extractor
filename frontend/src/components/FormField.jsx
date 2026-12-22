@@ -6,7 +6,7 @@ export default function FormField({ field, value, onChange }) {
   const inputId = `field-${name}`;
 
   const wrapper = (control) => (
-    <div className="mb-4">
+    <div className="mb-3">
       <label htmlFor={inputId} className="block text-sm font-medium text-plum mb-1">
         {label}
         {validation?.required && <span className="text-coral"> *</span>}
@@ -18,7 +18,7 @@ export default function FormField({ field, value, onChange }) {
 
   if (type === "boolean") {
     return (
-      <label className="flex items-center gap-2.5 mb-4 cursor-pointer">
+      <label className="flex items-center gap-2 mb-3 cursor-pointer">
         <input
           id={inputId}
           type="checkbox"
@@ -38,7 +38,7 @@ export default function FormField({ field, value, onChange }) {
         id={inputId}
         value={value ?? ""}
         onChange={(e) => onChange(e.target.value)}
-        className="w-full rounded-lg border border-violet/25 bg-white px-3 py-2 text-sm text-plum focus:outline-none focus:ring-2 focus:ring-violet/40"
+        className="w-full rounded-lg border border-violet/25 bg-white px-3 py-1.5 text-sm text-plum focus:outline-none focus:ring-2 focus:ring-violet/40"
       >
         <option value="" disabled>
           Select…
@@ -62,7 +62,7 @@ export default function FormField({ field, value, onChange }) {
         max={validation?.maximum ?? undefined}
         step={type === "decimal" ? "any" : 1}
         onChange={(e) => onChange(e.target.value === "" ? null : Number(e.target.value))}
-        className="w-full rounded-lg border border-violet/25 bg-white px-3 py-2 text-sm text-plum focus:outline-none focus:ring-2 focus:ring-violet/40"
+        className="w-full rounded-lg border border-violet/25 bg-white px-3 py-1.5 text-sm text-plum focus:outline-none focus:ring-2 focus:ring-violet/40"
       />
     );
   }
@@ -82,7 +82,7 @@ export default function FormField({ field, value, onChange }) {
               .filter(Boolean)
           )
         }
-        className="w-full rounded-lg border border-violet/25 bg-white px-3 py-2 text-sm text-plum focus:outline-none focus:ring-2 focus:ring-violet/40"
+        className="w-full rounded-lg border border-violet/25 bg-white px-3 py-1.5 text-sm text-plum focus:outline-none focus:ring-2 focus:ring-violet/40"
       />
     );
   }
@@ -95,7 +95,7 @@ export default function FormField({ field, value, onChange }) {
       value={value ?? ""}
       maxLength={validation?.max_length ?? undefined}
       onChange={(e) => onChange(e.target.value)}
-      className="w-full rounded-lg border border-violet/25 bg-white px-3 py-2 text-sm text-plum focus:outline-none focus:ring-2 focus:ring-violet/40"
+      className="w-full rounded-lg border border-violet/25 bg-white px-3 py-1.5 text-sm text-plum focus:outline-none focus:ring-2 focus:ring-violet/40"
     />
   );
 }

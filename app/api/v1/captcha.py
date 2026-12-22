@@ -10,6 +10,7 @@ from app.platforms.alibaba import login_flow as _alibaba_login
 from app.platforms.amazon import login_flow as _amazon_login
 from app.platforms.instagram import login_flow as _ig_login
 from app.platforms.samsung import login_flow as _samsung_login
+from app.platforms.twitter import login_flow as _twitter_login
 
 router = APIRouter(prefix="/captcha", tags=["captcha"])
 
@@ -139,6 +140,24 @@ async def samsung_verify_start() -> dict:
     every matching pending challenge is resolved and its job retried
     automatically."""
     return await _samsung_login.start_interactive_verification()
+
+
+# Registered before the /{challenge_id} catch-all below, so
+# "/captcha/twitter/login" isn't swallowed as a challenge_id lookup.
+@router.get("/twitter/login/status")
+async def twitter_login_status() -> dict:
+    return _twitter_login.status()
+
+
+@router.post("/twitter/login")
+async def twitter_login_start() -> dict:
+    """Opens a real, visible Chrome window from this (host) process and waits
+    for a human to log in to the dummy Twitter/X account directly in it --
+    the only thing that can resolve a headless worker's AUTHENTICATION_REQUIRED
+    challenge, since the worker container itself has no window to show. On
+    success, every matching pending challenge is resolved and its job retried
+    automatically."""
+    return await _twitter_login.start_interactive_login()
 
 
 @router.get("/{challenge_id}")

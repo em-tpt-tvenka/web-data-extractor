@@ -36,8 +36,8 @@ export default function Platforms() {
       <PageHeader title="Platforms" breadcrumb="Workspace / Platforms" />
 
       {Object.entries(groups).map(([group, names]) => (
-        <Card key={group} title={group} className="mb-6">
-          <div className="grid grid-cols-2 md:grid-cols-3 gap-4">
+        <Card key={group} title={group} className="mb-4">
+          <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
             {names.map((name) => {
               const status = statusByPlatform[name];
               return (

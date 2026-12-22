@@ -479,6 +479,20 @@ class AlibabaEngine:
         self.skipped: dict[str, int] = {"sponsored": 0, "excluded_keyword": 0, "duplicate": 0}
         self.aborted: str | None = None  # why the run stopped early, if it did
         self._closed = False
+        # Set the first time a CAPTCHA/block is actually confirmed+handled
+        # this run (see _wait_for_captcha_clear). Once Alibaba's anti-bot
+        # flags this browser session, it blocks essentially every subsequent
+        # request from it, not just the one page/product that first tripped
+        # it -- without this flag, every other independent checkpoint (the
+        # product detail page, bulk feedback-API pagination, store-feedback
+        # DOM pagination, ...), and every concurrently-running sibling
+        # product (review_concurrency > 1), each separately rediscovers the
+        # same block and runs the full detect-notify-handle cycle again,
+        # which is how 2 products ended up surfacing 15+ separate CAPTCHA
+        # prompts for what is really one block. Once set, every later call
+        # fails fast with no extra DOM check, no extra notification, and no
+        # extra request against an already-hostile session.
+        self._captcha_block_confirmed = False
         self._feedback_cache: dict = {}
         self._feedback_inflight: dict = {}
         self._feedback_sem = asyncio.Semaphore(max(1, cfg.feedback_concurrency))
@@ -692,6 +706,17 @@ class AlibabaEngine:
         ).status is access_challenge.AccessStatus.CAPTCHA
 
     async def _wait_for_captcha_clear(self, page) -> None:
+        if self._captcha_block_confirmed:
+            # Already confirmed blocked once this run (any checkpoint, any
+            # product) -- Alibaba's anti-bot blocks essentially every
+            # subsequent request from this same browser session once
+            # triggered, so there is nothing to gain by re-checking this
+            # page's DOM or re-running the full detect-notify-handle cycle
+            # again: that only produced one more (duplicate-suppressed, but
+            # still logged/re-waited) CAPTCHA prompt per checkpoint, which is
+            # exactly how 2 products turned into 15+ prompts. Fail fast
+            # instead, with no extra request or notification.
+            raise BlockedError("alibaba: session already confirmed CAPTCHA-blocked this run")
         if not await self._has_captcha(page):
             return
         _log.warning("event=captcha_detected url=%s", page.url[:90])
@@ -723,6 +748,13 @@ class AlibabaEngine:
                 notify_only=self.cfg.headless,
             )
         except CaptchaUnresolvedError as exc:
+            # Confirmed unresolved (headless notify_only always lands here;
+            # headed mode lands here too once the human's wait times out or
+            # they give up) -- latch the breaker so every other checkpoint
+            # and every other concurrently-running product stops hitting
+            # Alibaba and re-reporting the same block for the rest of this
+            # run, instead of each rediscovering it independently.
+            self._captcha_block_confirmed = True
             # Thin wrapper so downstream `except BlockedError` clauses elsewhere
             # in this engine don't need to change.
             raise BlockedError(str(exc)) from exc
@@ -1869,6 +1901,14 @@ class AlibabaEngine:
             async with sem:
                 if self.aborted:
                     m["detail_status"] = "skipped_run_stopped"
+                    self._card_only_summary(m)
+                    return
+                if self._captcha_block_confirmed:
+                    # Some other product (or this same page earlier) already
+                    # confirmed the session is CAPTCHA-blocked -- don't even
+                    # start a request for this one, it would just fail-fast
+                    # the same way (see _wait_for_captcha_clear).
+                    m["detail_status"] = "skipped_captcha_blocked"
                     self._card_only_summary(m)
                     return
                 try:

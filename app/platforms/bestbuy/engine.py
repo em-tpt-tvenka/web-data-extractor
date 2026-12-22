@@ -421,6 +421,8 @@ class BestBuyEngine:
     async def _load_search_links(self, page: Page, url: str):
         cfg = self.cfg
         attempts = 3
+        any_page_loaded = False
+        last_nav_error: Exception | None = None
         # Cap per-attempt navigation so an unreachable/timed-out Best Buy fails fast
         # instead of hanging the full nav timeout on every retry.
         goto_timeout = min(cfg.nav_timeout_ms, 30_000)
@@ -428,6 +430,7 @@ class BestBuyEngine:
             try:
                 await page.goto(url, wait_until="domcontentloaded", timeout=goto_timeout)
                 self.requests_sent += 1
+                any_page_loaded = True
                 if await self._ensure_us_region(page):
                     await page.goto(url, wait_until="domcontentloaded", timeout=goto_timeout)
                     self.requests_sent += 1
@@ -451,6 +454,7 @@ class BestBuyEngine:
                 await page.wait_for_timeout(1800)
             except Exception as exc:
                 _log.warning("event=search_page_failed attempt=%d/%d error=%s", attempt, attempts, exc)
+                last_nav_error = exc
                 await asyncio.sleep(random.uniform(1.5, 2.5))
                 continue
             if access_challenge.classify_text(await self._text(page), extra_captcha=_EXTRA_CAPTCHA_TEXT).blocked:
@@ -466,6 +470,16 @@ class BestBuyEngine:
         _log.warning("event=bestbuy_unreachable_or_empty url=%s hint=%s", url[:90],
                      "bestbuy.com may be timing out / geo-blocked from this network; "
                      "a US IP (VPN/proxy) is usually required")
+        if not any_page_loaded and last_nav_error is not None:
+            # Every attempt failed to even load the page (proxy down/timed
+            # out, DNS, connection reset, ...) -- previously this fell
+            # through to `return [], False` just like a query that genuinely
+            # has no results, so the job finished "completed" with 0
+            # products and no visible sign anything went wrong. Re-raising
+            # lets it reach Orchestrator._status_for_exception, which
+            # already classifies a "net::err_*" message as
+            # JobStatus.network_error instead of a false completed/failed.
+            raise last_nav_error
         return [], False
 
     async def _ensure_us_region(self, page: Page) -> bool:

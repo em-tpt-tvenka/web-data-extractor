@@ -6,7 +6,7 @@ const VARIANTS = {
 };
 
 const SIZES = {
-  md: "gap-2 px-4 py-2 rounded-xl text-sm",
+  md: "gap-1.5 px-3.5 py-1.5 rounded-lg text-sm",
   // For tight spots like a table's action column, where several buttons
   // sit side by side -- same shape language, less footprint.
   sm: "gap-1.5 px-3 py-1.5 rounded-lg text-xs",

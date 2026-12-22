@@ -6,12 +6,12 @@ export default function DataTable({ columns, rows, keyField = "id", emptyMessage
     return <EmptyState message={emptyMessage} />;
   }
   return (
-    <div className="overflow-x-auto -mx-6">
+    <div className="overflow-x-auto -mx-5">
       <table className="w-full text-sm">
         <thead>
           <tr className="text-left text-plum/50 text-xs uppercase tracking-wide border-b border-violet/15">
             {columns.map((col) => (
-              <th key={col.key} className="px-6 py-2.5 font-semibold whitespace-nowrap">
+              <th key={col.key} className="px-5 py-2 font-semibold whitespace-nowrap">
                 {col.label}
               </th>
             ))}
@@ -32,8 +32,8 @@ export default function DataTable({ columns, rows, keyField = "id", emptyMessage
                 // squeeze a row of buttons into a sliver and force them
                 // onto wrapped stacked lines instead of a tidy row.
                 const cellClassName = col.key === "actions"
-                  ? "px-6 py-3 align-middle"
-                  : "px-6 py-3 align-middle max-w-[220px] truncate";
+                  ? "px-5 py-2 align-middle"
+                  : "px-5 py-2 align-middle max-w-[220px] truncate";
                 return (
                   <td key={col.key} className={cellClassName}>
                     {content ? <Tooltip content={content}>{cell}</Tooltip> : cell}

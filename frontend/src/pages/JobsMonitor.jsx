@@ -54,7 +54,7 @@ export default function JobsMonitor() {
       <Card
         title="Extraction jobs"
         subtitle="Full job history, most recently started first"
-        className="mb-6"
+        className="mb-4"
       >
         <DataTable
           keyField="job_id"
@@ -108,7 +108,7 @@ export default function JobsMonitor() {
             </Button>
           }
         >
-          <div className="grid grid-cols-2 gap-4 text-sm">
+          <div className="grid grid-cols-2 gap-3 text-sm">
             <div>
               <div className="text-plum/50">Status</div>
               <Badge status={selectedJob.status} title={jobBadgeDetail(selectedJob)} />

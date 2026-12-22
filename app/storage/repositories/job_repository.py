@@ -43,6 +43,13 @@ class JobRepository:
             "last_heartbeat_at": None,
             "execution_version": 1,
             "recovery_count": 0,
+            # Stamped by mark_status() every time status becomes `queued` --
+            # app.orchestrator.recovery's "stuck_queued" check ages off this,
+            # not created_at, so a job redispatched (or retried after a
+            # resolved CAPTCHA/login challenge) long after its original
+            # creation gets a fresh grace period instead of looking
+            # immediately "stuck" again on the very next recovery pass.
+            "last_queued_at": None,
         }
         if not settings.use_mongodb:
             local_state.job_put(doc)
@@ -62,7 +69,10 @@ class JobRepository:
             await self._col.update_one({"job_id": job_id}, {"$set": fields})
 
     async def mark_status(self, job_id: str, status: JobStatus, **extra: Any) -> None:
-        await self.update(job_id, status=status.value, **extra)
+        fields = dict(extra)
+        if status is JobStatus.queued:
+            fields.setdefault("last_queued_at", _now())
+        await self.update(job_id, status=status.value, **fields)
 
     async def heartbeat(self, job_id: str) -> None:
         """Liveness signal written periodically while a job is running (see

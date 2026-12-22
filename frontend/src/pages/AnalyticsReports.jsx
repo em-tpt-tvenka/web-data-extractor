@@ -173,12 +173,12 @@ export default function AnalyticsReports() {
     <div>
       <PageHeader title="Analytics & Reports" breadcrumb="Workspace / Analytics & Reports" />
 
-      <Card title="Create a new report" className="mb-6">
+      <Card title="Create a new report" className="mb-4">
         {!schema ? (
           <LoadingSpinner label="Loading report options…" />
         ) : submitted ? (
-          <div className="py-4">
-            <p className="text-sm text-plum mb-3">
+          <div className="py-3">
+            <p className="text-sm text-plum mb-2.5">
               Report queued. It will appear in "Generated reports" below once processing finishes.
             </p>
             <Button onClick={startAnother}>Create another report</Button>
@@ -195,7 +195,7 @@ export default function AnalyticsReports() {
                 <select
                   value={reportType}
                   onChange={(e) => handleReportTypeChange(e.target.value)}
-                  className="w-full rounded-lg border border-violet/25 bg-white px-3 py-2 text-sm"
+                  className="w-full rounded-lg border border-violet/25 bg-white px-3 py-1.5 text-sm"
                 >
                   {schema.report_types.map((t) => (
                     <option key={t} value={t}>{humanize(t)}</option>
@@ -218,7 +218,7 @@ export default function AnalyticsReports() {
                 <p className="text-xs text-plum/50 mb-4">
                   Leave a field empty to include everything currently stored for that dimension.
                 </p>
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-x-6">
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-x-5">
                   <MultiSelectPicker label="Products" options={productOptions} value={products} onChange={setProducts} />
                   <MultiSelectPicker label="Brands" options={brandOptions} value={brands} onChange={setBrands} />
                   <MultiSelectPicker label="Platforms" options={platformOptions} value={platforms} onChange={setPlatforms} />
@@ -382,8 +382,8 @@ export default function AnalyticsReports() {
       </Card>
 
       {Object.entries(metricsByReport).map(([reportId, metrics]) => (
-        <Card key={reportId} title={`Metrics — ${reportId}`} className="mt-6">
-          <pre className="text-xs bg-lilac/50 rounded-xl p-4 overflow-x-auto">
+        <Card key={reportId} title={`Metrics — ${reportId}`} className="mt-4">
+          <pre className="text-xs bg-lilac/50 rounded-xl p-3 overflow-x-auto">
             {JSON.stringify(metrics, null, 2)}
           </pre>
         </Card>

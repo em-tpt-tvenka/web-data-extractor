@@ -21,7 +21,7 @@ export default function MultiSelectPicker({ label, description, options, value, 
   }
 
   return (
-    <div className="mb-4">
+    <div className="mb-3">
       <label className="block text-sm font-medium text-plum mb-1">{label}</label>
       {description && <p className="text-xs text-plum/50 mb-2">{description}</p>}
 
@@ -51,7 +51,7 @@ export default function MultiSelectPicker({ label, description, options, value, 
         value={query}
         onChange={(e) => setQuery(e.target.value)}
         placeholder={placeholder || `Search ${label.toLowerCase()}…`}
-        className="w-full rounded-lg border border-violet/25 bg-white px-3 py-2 text-sm text-plum mb-1.5 focus:outline-none focus:ring-2 focus:ring-violet/40"
+        className="w-full rounded-lg border border-violet/25 bg-white px-3 py-1.5 text-sm text-plum mb-1.5 focus:outline-none focus:ring-2 focus:ring-violet/40"
       />
       <div className="max-h-40 overflow-y-auto rounded-lg border border-violet/15 bg-white divide-y divide-violet/10">
         {filtered.length === 0 && (

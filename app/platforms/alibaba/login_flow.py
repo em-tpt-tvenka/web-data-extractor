@@ -45,6 +45,7 @@ from app.platforms.alibaba.engine import AlibabaEngine, EngineConfig
 from app.platforms.browser_launch import (
     clear_gpu_shader_caches,
     clear_stale_singleton_lock,
+    pids_holding_profile,
     recover_quarantined_profile,
 )
 from app.platforms.browser_tasks import describe_launch_error, start_browser_task
@@ -64,9 +65,44 @@ def status() -> dict:
 async def start_interactive_verification(*, timeout_seconds: float = 900.0) -> dict:
     if _state["active"]:
         return {"started": False, "reason": "a verification window is already open", **_state}
+    profile_dir = settings.profile_for("alibaba")
+    if pids_holding_profile(profile_dir):
+        # A real, live Chrome process -- almost always a headless worker's
+        # own in-progress scrape, not an interactive window the human could
+        # see or close -- already owns this profile. Launching a second one
+        # on the same --user-data-dir just gets silently forwarded to it and
+        # exits right away (Playwright surfaces that as a generic
+        # TargetClosedError, exit code 21), which looks like a random
+        # browser bug rather than what it actually is.
+        busy_job = await _active_alibaba_job()
+        reason = (
+            f"a running scrape job ({busy_job}) currently has the Alibaba browser profile open "
+            "in the background -- stop that job or wait for it to finish, then try Verify now again"
+            if busy_job else
+            "another Chrome process is already running on the Alibaba browser profile -- stop it "
+            "(or the scrape job using it), then try Verify now again"
+        )
+        return {"started": False, "reason": reason, **_state}
     _state.update(active=True, message="opening browser...", started_at=utcnow().isoformat())
     start_browser_task(lambda: _run(timeout_seconds), name="alibaba-verify")
     return {"started": True, **_state}
+
+
+async def _active_alibaba_job() -> str | None:
+    """Best-effort: the alibaba profile is only ever used by alibaba jobs, so
+    any non-terminal one is almost certainly the process holding it (there is
+    no per-PID job_id to confirm against directly)."""
+    from app.storage.repositories.job_repository import JobRepository
+
+    jobs = JobRepository()
+    try:
+        for status in ("running", "queued", "waiting_for_verification"):
+            for doc in await jobs.list_by_status({status}):
+                if doc.get("platform") == "alibaba":
+                    return doc.get("job_id")
+    except Exception:
+        pass
+    return None
 
 
 async def _run(timeout_seconds: float) -> None:

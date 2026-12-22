@@ -53,7 +53,7 @@ export default function DataExplorer() {
       <PageHeader title="Data Explorer" breadcrumb="Workspace / Data Explorer" />
 
       <Card title="Collected records" subtitle="Browse, search and filter extracted product data">
-        <div className="flex gap-3 mb-4">
+        <div className="flex gap-2.5 mb-3">
           <input
             type="text"
             placeholder="Search product name…"
@@ -62,7 +62,7 @@ export default function DataExplorer() {
               setSkip(0);
               setQuery(e.target.value);
             }}
-            className="flex-1 rounded-lg border border-violet/25 bg-white px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-violet/40"
+            className="flex-1 rounded-lg border border-violet/25 bg-white px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-violet/40"
           />
           <select
             value={platform}
@@ -70,7 +70,7 @@ export default function DataExplorer() {
               setSkip(0);
               setPlatform(e.target.value);
             }}
-            className="rounded-lg border border-violet/25 bg-white px-3 py-2 text-sm capitalize focus:outline-none focus:ring-2 focus:ring-violet/40"
+            className="rounded-lg border border-violet/25 bg-white px-3 py-1.5 text-sm capitalize focus:outline-none focus:ring-2 focus:ring-violet/40"
           >
             {PLATFORMS.map((p) => (
               <option key={p} value={p} className="capitalize">
@@ -80,7 +80,7 @@ export default function DataExplorer() {
           </select>
         </div>
 
-        {error && <p className="text-sm text-coral mb-4">Could not load records: {error}</p>}
+        {error && <p className="text-sm text-coral mb-3">Could not load records: {error}</p>}
         {loading ? (
           <LoadingSpinner label="Loading records…" />
         ) : (
@@ -103,7 +103,7 @@ export default function DataExplorer() {
         )}
 
         {!loading && total > PAGE_SIZE && (
-          <div className="flex items-center justify-between mt-4">
+          <div className="flex items-center justify-between mt-3">
             <p className="text-xs text-plum/50">
               {skip + 1}–{Math.min(skip + PAGE_SIZE, total)} of {total}
             </p>

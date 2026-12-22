@@ -18,19 +18,19 @@ export default function Header({ interventionCount = 0 }) {
   }, []);
 
   return (
-    <header className="flex items-center justify-between bg-lavender/40 border-b border-violet/20 px-8 py-5">
-      <div className="flex items-center gap-3">
-        <div className="w-11 h-11 rounded-2xl bg-violet/20 flex items-center justify-center text-plum">
-          <TrendUpIcon width={22} height={22} />
+    <header className="flex items-center justify-between bg-lavender/40 border-b border-violet/20 px-6 py-3">
+      <div className="flex items-center gap-2.5">
+        <div className="w-9 h-9 rounded-xl bg-violet/20 flex items-center justify-center text-plum">
+          <TrendUpIcon width={18} height={18} />
         </div>
         <div>
-          <h1 className="text-xl font-bold leading-tight text-plum">DATAVANTIS AI</h1>
-          <p className="text-[11px] tracking-widest text-plum/60 font-medium">
+          <h1 className="text-base font-bold leading-tight text-plum">DATAVANTIS AI</h1>
+          <p className="text-[10px] tracking-widest text-plum/60 font-medium">
             DATA INTELLIGENCE PLATFORM
           </p>
         </div>
       </div>
-      <div className="flex items-center gap-4">
+      <div className="flex items-center gap-3">
         <span
           className={`text-[11px] font-semibold px-2.5 py-1 rounded-full ${
             healthy === null
