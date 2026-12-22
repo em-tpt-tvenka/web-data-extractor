@@ -15,6 +15,7 @@ from app.core import identifiers
 from app.core.logging import get_logger
 from app.core.periods import in_window, resolve_window
 from app.platforms.common import canonical_ids, infer_industry
+from app.platforms.instagram.parsing import influencer_tier
 from app.processing.language import detect_language
 from app.schemas.record import (
     AuthorBlock,
@@ -266,6 +267,40 @@ def _transcripts(post: dict) -> list[dict]:
         })
     return out
 
+def _author_block(
+    *, author_user_id: str | None, handle: str | None, post: dict, profile: dict,
+    followers: int | None, is_verified: bool, detect_influencer: bool,
+) -> AuthorBlock:
+    """Builds the author block, propagating the engine's own influencer
+    classification (post["influencer_details"]/post["account_classification"],
+    set in twitter/engine.py's classify_account() pass) onto it -- it used to
+    be computed and then silently dropped here, so collection_splitter had
+    nothing to copy onto instagram_posts/twitter_posts even though Instagram's
+    mapper already does the equivalent. Same extra-attribute style Instagram's
+    mapper.author() uses (AuthorBlock has extra="allow")."""
+    author = AuthorBlock(
+        source_author_id_hash=_sha(author_user_id or handle),
+        display_name=post.get("author_name"),
+        author_type="brand" if profile.get("verified_type") == "Business" else "user",
+        is_verified_purchase=None,
+        profile_url=f"https://x.com/{handle}" if handle else None,
+        follower_count=followers,
+        seller_rating=None,
+        badge=None,
+        location=profile.get("location") or None,
+        author_id=author_user_id,
+        username=_handle(handle),
+        avatar_url=profile.get("profile_image_url"),
+        verified=is_verified,
+    )
+    if detect_influencer:
+        details = post.get("influencer_details") or {}
+        author.author_type = (post.get("account_classification") or author.author_type or "user").lower()
+        author.is_influencer = bool(details.get("is_influencer", False))
+        author.influencer_tier = influencer_tier(followers)
+    return author
+
+
 def build_records(
     posts: list[dict], request: ScrapeJobRequest, run_id: str
 ) -> list[SocialMentionRecord]:
@@ -487,20 +522,10 @@ def build_records(
                 total_reviews=engagement.get("comments"),
                 rating_distribution=None,
             ),
-            author=AuthorBlock(
-                source_author_id_hash=_sha(author_user_id or handle),
-                display_name=post.get("author_name"),
-                author_type="brand" if profile.get("verified_type") == "Business" else "user",
-                is_verified_purchase=None,
-                profile_url=f"https://x.com/{handle}" if handle else None,
-                follower_count=followers,
-                seller_rating=None,
-                badge=None,
-                location=profile.get("location") or None,
-                author_id=author_user_id,
-                username=_handle(handle),
-                avatar_url=profile.get("profile_image_url"),
-                verified=is_verified,
+            author=_author_block(
+                author_user_id=author_user_id, handle=handle, post=post, profile=profile,
+                followers=followers, is_verified=is_verified,
+                detect_influencer=bool(options.get("detect_influencer", True)),
             ),
             campaign=CampaignBlock(),
             deduplication=DeduplicationBlock(

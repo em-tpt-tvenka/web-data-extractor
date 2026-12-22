@@ -5,7 +5,7 @@ RECORD_TYPE_LISTING = "product_listing"
 
 LISTING_RECORD_TYPES = {RECORD_TYPE_LISTING}
 
-SOCIAL_PLATFORMS = {"youtube", "instagram", "twitter", "facebook"}
+SOCIAL_PLATFORMS = {"youtube", "instagram", "twitter", "facebook", "google_news"}
 
 
 def is_social_platform(platform: str | None) -> bool:
@@ -19,6 +19,7 @@ class MentionKind:
     ACCOUNT_PROFILE = "account_profile"
     YOUTUBE_VIDEO = "youtube_video"
     YOUTUBE_COMMENT = "youtube_comment"
+    NEWS_MENTION = "news_mention"
 
 _CLASSIFICATION = {
     MentionKind.CUSTOMER_REVIEW: ("review", "ecommerce_review", "review"),
@@ -28,6 +29,7 @@ _CLASSIFICATION = {
     MentionKind.SOCIAL_POST: ("tweet", "social_media", "social_post"),
     MentionKind.SOCIAL_COMMENT: ("comment", "social_media", "social_comment"),
     MentionKind.ACCOUNT_PROFILE: ("account_profile", "social_media", "account_profile"),
+    MentionKind.NEWS_MENTION: ("news_mention", "news_media", "news_article"),
 }
 
 def classify_mention(kind: str) -> tuple[str, str, str]:

@@ -112,6 +112,7 @@ class JobManager:
             exports=doc.get("exports"),
             execution_meta=doc.get("execution_meta"),
             error=doc.get("error"),
+            recovery_count=doc.get("recovery_count", 0),
         )
 
     async def list_jobs(self, limit: int = 200) -> list[dict]:
@@ -138,6 +139,7 @@ class JobManager:
             "records_written": doc.get("records_written", 0),
             "error": doc.get("error"),
             "execution_meta": doc.get("execution_meta"),
+            "recovery_count": doc.get("recovery_count", 0),
         }
 
     async def reconcile_orphaned_jobs(self) -> int:

@@ -27,6 +27,23 @@ celery_app.conf.update(
     broker_connection_retry_on_startup=True,
     worker_hijack_root_logger=False,
     worker_redirect_stdouts=False,
+    # Last-resort kill for a truly hung task -- generous because a real
+    # scrape (many products x reviews) can legitimately run 20+ minutes; this
+    # is not a normal job duration bound (job_auto_retry_* handles those).
+    task_time_limit=settings.job_hard_time_limit_seconds,
+    task_soft_time_limit=settings.job_soft_time_limit_seconds,
+    # Maintenance tasks (recovery, backups, disk/captcha housekeeping) go on
+    # their own queue so a stuck/long-running scrape can never delay them --
+    # in particular, jobs.recover_stuck_jobs must keep running even while a
+    # scraping.run_job task is wedged. A single worker can still consume both
+    # queues (`-Q celery,maintenance`, the default), or a second low-
+    # concurrency worker can be pointed at just `-Q maintenance` later.
+    task_routes={
+        "jobs.recover_stuck_jobs": {"queue": "maintenance"},
+        "ops.*": {"queue": "maintenance"},
+        "captcha.*": {"queue": "maintenance"},
+        "news.*": {"queue": "maintenance"},
+    },
 )
 
 # Requires `celery -A app.workers.celery_app beat` running as a second,
@@ -47,5 +64,18 @@ celery_app.conf.beat_schedule = {
     "captcha-expire-stale-interventions": {
         "task": "captcha.expire_stale_interventions",
         "schedule": crontab(minute="*/5"),
+    },
+    "recover-stuck-scraping-jobs": {
+        "task": "jobs.recover_stuck_jobs",
+        "schedule": 60.0,
+        "options": {"queue": "maintenance"},
+    },
+    # No-op (dispatches zero jobs) when settings.google_news_tracked_brands
+    # is empty, so this is harmless to leave scheduled even before any brand
+    # is configured.
+    "refresh-tracked-news": {
+        "task": "news.refresh_tracked_brands",
+        "schedule": crontab(hour=5, minute=0),
+        "options": {"queue": "maintenance"},
     },
 }

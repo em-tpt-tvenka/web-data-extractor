@@ -10,20 +10,28 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.reporting.schemas.report_metrics import (
+    AfterSalesMetric,
     AvailabilityMetric,
     BrandMetric,
+    ChannelMetric,
     CompetitiveInsight,
     ComplaintMetric,
     DataCoverage,
     DataQuality,
+    EngagementSummary,
+    InfluencerSummary,
+    MediaVoiceSummary,
+    OutlookSummary,
     PlatformMetric,
     PricingMetric,
     ProductMetric,
+    PromotionMetric,
     RiskItem,
     SellerMetric,
     SentimentSummary,
     TopicMetric,
     TrendSummary,
+    WhiteSpaceGap,
 )
 
 
@@ -86,6 +94,22 @@ class ReportSummary(BaseModel):
     pricing_summary: list[PricingMetric] = Field(default_factory=list)
     availability_summary: list[AvailabilityMetric] = Field(default_factory=list)
     seller_summary: list[SellerMetric] = Field(default_factory=list)
+
+    # Social/promotion/influencer/forecast domain -- sourced from data already
+    # scraped (instagram_posts/twitter_posts/youtube_videos, product.promotion,
+    # the review taxonomy's "After-sales" theme) plus a trailing-average
+    # projection over monthly_trends. All default-empty.
+    engagement_summary: EngagementSummary = Field(default_factory=EngagementSummary)
+    channel_summary: list[ChannelMetric] = Field(default_factory=list)
+    influencer_summary: InfluencerSummary = Field(default_factory=InfluencerSummary)
+    promotion_summary: list[PromotionMetric] = Field(default_factory=list)
+    aftersales_summary: list[AfterSalesMetric] = Field(default_factory=list)
+    whitespace_summary: list[WhiteSpaceGap] = Field(default_factory=list)
+    outlook_summary: OutlookSummary = Field(default_factory=OutlookSummary)
+
+    # Media/news voice (summary_type review domain only; sourced from the
+    # Google News RSS adapter's news_mentions collection).
+    media_summary: MediaVoiceSummary = Field(default_factory=MediaVoiceSummary)
 
     # Flat {metric_id: value} map used by the response validator to confirm that
     # any number an LLM cites actually exists and matches.

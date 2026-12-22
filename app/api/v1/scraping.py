@@ -57,6 +57,32 @@ _EXAMPLES = {
         "summary": "Twitter/X electronics social media scrape",
         "value": _TWITTER_REQUEST_EXAMPLE,
     },
+    "google_news": {
+        "summary": "Google News RSS brand/product mentions (media voice)",
+        "value": {
+            "platform": "google_news",
+            "search": {
+                "product": "Galaxy S26 Ultra",
+                "brand": "Samsung",
+                "keywords": ["review", "launch"],
+                "marketplace": "news.google.com",
+                "language": "en",
+            },
+            "scraping_options": {
+                "max_products": 50,
+                "max_pages": 1,
+                "date_range": {"type": "last_1_year"},
+            },
+            "platform_options": {
+                "google_news": {
+                    # No max_articles: every article the RSS feed returns in
+                    # date_range is fetched. Add it to cap.
+                    "language": "en",
+                    "country": "US",
+                }
+            },
+        },
+    },
 }
 
 @router.post("/jobs", response_model=JobCreatedResponse, status_code=status.HTTP_202_ACCEPTED)

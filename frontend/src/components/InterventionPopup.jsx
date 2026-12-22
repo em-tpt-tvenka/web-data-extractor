@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import Button from "./Button.jsx";
 import { dismiss, isDismissed } from "../lib/interventionDismissal.js";
@@ -14,11 +14,13 @@ export default function InterventionPopup({ interventions }) {
   const navigate = useNavigate();
   const [, setTick] = useState(0);
 
-  const current = useMemo(
-    () => interventions.find((c) => !isDismissed(c.challenge_id)),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [interventions]
-  );
+  // Not memoized: must recompute on every render (including the dismiss
+  // button's own setTick-triggered one), since isDismissed() reads
+  // localStorage state that dismiss() just changed -- the "interventions"
+  // prop reference itself doesn't change until the next poll, so a memo
+  // keyed only on it would keep showing an already-dismissed toast until
+  // then.
+  const current = interventions.find((c) => !isDismissed(c.challenge_id));
 
   useEffect(() => {
     if (!current) return;

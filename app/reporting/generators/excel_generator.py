@@ -69,6 +69,14 @@ class ExcelReportGenerator:
             self._products(wb, summary)
             self._platforms(wb, summary)
             self._complaints(wb, summary)
+            self._engagement(wb, summary)
+            self._channels(wb, summary)
+            self._influencers(wb, summary)
+            self._promotions(wb, summary)
+            self._aftersales(wb, summary)
+            self._whitespace(wb, summary)
+            self._outlook(wb, summary)
+            self._media_voice(wb, summary)
             self._recommendations(wb, insights)
             self._quality(wb, summary)
 
@@ -146,6 +154,85 @@ class ExcelReportGenerator:
         ws = _sheet(wb, "Complaint Analysis")
         rows = [[c.category, c.count, c.share_of_complaints_pct] for c in s.complaint_summary]
         _table(ws, ["Category", "Count", "Share of complaints %"], rows)
+
+    def _engagement(self, wb, s: ReportSummary) -> None:
+        ws = _sheet(wb, "Engagement KPIs")
+        es = s.engagement_summary
+        rows = [
+            ["Total posts", es.total_posts], ["Total likes", es.total_likes],
+            ["Total comments", es.total_comments], ["Total shares", es.total_shares],
+            ["Total views", es.total_views],
+            ["Avg. engagement per post", es.average_engagement_per_post],
+            ["Engagement rate %", es.engagement_rate_pct],
+        ]
+        _table(ws, ["Metric", "Value"], rows)
+
+    def _channels(self, wb, s: ReportSummary) -> None:
+        ws = _sheet(wb, "Social Channel Mix")
+        rows = [[c.platform, c.posts, c.share_of_posts_pct, c.likes, c.comments,
+                 c.shares, c.net_sentiment, c.average_engagement_per_post]
+                for c in s.channel_summary]
+        _table(ws, ["Platform", "Posts", "Share of posts %", "Likes", "Comments",
+                    "Shares", "Net sentiment", "Avg. engagement/post"], rows)
+
+    def _influencers(self, wb, s: ReportSummary) -> None:
+        ws = _sheet(wb, "Influencer Voice")
+        inf = s.influencer_summary
+        meta = [
+            ["Influencer posts", inf.influencer_posts],
+            ["Influencer share %", inf.influencer_share_pct],
+            ["Verified posts", inf.verified_posts],
+            ["Verified share %", inf.verified_share_pct],
+        ]
+        nxt = _table(ws, ["Metric", "Value"], meta, start_row=3)
+        rows = [[m.tier, m.posts, m.total_followers, m.net_sentiment] for m in inf.by_tier]
+        _table(ws, ["Tier", "Posts", "Total followers", "Net sentiment"], rows, start_row=nxt)
+
+    def _promotions(self, wb, s: ReportSummary) -> None:
+        ws = _sheet(wb, "Promotion Analysis")
+        rows = [[p.promotion_type, p.product_count, p.review_count,
+                 p.average_discount_pct, p.net_sentiment] for p in s.promotion_summary]
+        _table(ws, ["Promotion type", "Products", "Reviews", "Avg discount %",
+                    "Net sentiment"], rows)
+
+    def _aftersales(self, wb, s: ReportSummary) -> None:
+        ws = _sheet(wb, "After-sales (Proxy)")
+        if s.aftersales_summary:
+            ws.cell(row=1, column=1, value=s.aftersales_summary[0].proxy_note)
+        rows = [[m.category, m.mentions, m.negative_share_pct, m.net_sentiment]
+                for m in s.aftersales_summary]
+        _table(ws, ["Theme", "Mentions", "Negative share %", "Net sentiment"], rows, start_row=3)
+
+    def _whitespace(self, wb, s: ReportSummary) -> None:
+        ws = _sheet(wb, "Competitive White Space")
+        rows = [[g.theme, g.category, g.client_brand, g.client_mentions,
+                 g.client_net_sentiment, g.competitor_mentions,
+                 g.competitor_net_sentiment, g.gap_score, g.rationale]
+                for g in s.whitespace_summary]
+        _table(ws, ["Theme", "Category", "Client brand", "Client mentions",
+                    "Client net sentiment", "Competitor mentions",
+                    "Competitor net sentiment", "Gap score", "Rationale"], rows)
+
+    def _outlook(self, wb, s: ReportSummary) -> None:
+        ws = _sheet(wb, "Next-Quarter Outlook")
+        ws.cell(row=1, column=1, value=s.outlook_summary.caveat)
+        rows = [[p.dimension, p.period, p.projected_value, p.trailing_delta_pct,
+                 p.method, p.zone, p.note] for p in s.outlook_summary.points]
+        _table(ws, ["Dimension", "Period", "Projected value", "Trailing delta %",
+                    "Method", "Zone", "Note"], rows, start_row=3)
+
+    def _media_voice(self, wb, s: ReportSummary) -> None:
+        ws = _sheet(wb, "Media & News Voice")
+        ms = s.media_summary
+        meta = [
+            ["Total mentions", ms.total_mentions], ["Net sentiment", ms.net_sentiment],
+            ["Positive %", ms.positive_pct], ["Negative %", ms.negative_pct],
+            ["Top keyword", ms.top_keyword], ["Top keyword mentions", ms.top_keyword_mentions],
+        ]
+        nxt = _table(ws, ["Metric", "Value"], meta, start_row=3)
+        rows = [[src.source_name, src.mentions, src.share_of_mentions_pct, src.net_sentiment]
+                for src in ms.by_source]
+        _table(ws, ["Source", "Mentions", "Share %", "Net sentiment"], rows, start_row=nxt)
 
     def _recommendations(self, wb, insights: list[dict]) -> None:
         ws = _sheet(wb, "Recommendations")

@@ -36,7 +36,11 @@ from app.captcha.state_repository import state_repository
 from app.core import identifiers
 from app.core.config import settings
 from app.core.logging import get_logger
-from app.platforms.browser_launch import clear_stale_singleton_lock, recover_quarantined_profile
+from app.platforms.browser_launch import (
+    clear_gpu_shader_caches,
+    clear_stale_singleton_lock,
+    recover_quarantined_profile,
+)
 from app.platforms.browser_tasks import describe_launch_error, start_browser_task
 from app.platforms.samsung.engine import EngineConfig, SamsungEngine
 
@@ -73,6 +77,7 @@ async def _run(timeout_seconds: float) -> None:
     try:
         recover_quarantined_profile(cfg.chrome_profile_dir)
         clear_stale_singleton_lock(cfg.chrome_profile_dir)
+        clear_gpu_shader_caches(cfg.chrome_profile_dir)
         async with async_playwright() as pw:
             ctx = await pw.chromium.launch_persistent_context(
                 cfg.chrome_profile_dir, channel=cfg.browser_channel, headless=False,

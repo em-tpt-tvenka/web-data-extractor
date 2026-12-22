@@ -182,6 +182,42 @@ def recover_quarantined_profile(profile_dir: str | None) -> None:
                      profile_dir, exc)
 
 
+# Pure, regenerable GPU/shader caches Chrome keeps inside a persistent
+# profile. On every version change of the installed Chrome binary (which
+# happens silently via auto-update between separate launches -- the same
+# condition recover_quarantined_profile handles for the rest of the
+# profile), Chrome tries to invalidate these by moving them into a sibling
+# "<profile>.CHROME_DELETE" directory before deleting them. That move can
+# itself fail with "Access is denied" (seen in practice against
+# GPUPersistentCache/ShaderCache/DawnGraphiteCache -- most likely a
+# still-open handle from a GPU process, antivirus scan, or search indexer),
+# which aborts the whole Chrome launch outright rather than just skipping
+# the cache. Since every one of these directories is a disk cache Chrome
+# recreates from scratch on first use, removing them ourselves before each
+# launch is always safe and means Chrome never has to perform that
+# failure-prone move in the first place.
+_GPU_CACHE_DIR_NAMES = ("GPUPersistentCache", "ShaderCache", "GrShaderCache", "DawnGraphiteCache")
+
+
+def clear_gpu_shader_caches(profile_dir: str | None) -> None:
+    """Remove ``profile_dir``'s on-disk GPU/shader caches so a Chrome-version
+    change can't abort the launch trying (and failing) to migrate them."""
+    if not profile_dir:
+        return
+    profile_path = Path(profile_dir)
+    if not profile_path.is_dir():
+        return
+    for name in _GPU_CACHE_DIR_NAMES:
+        cache_dir = profile_path / name
+        if not cache_dir.is_dir():
+            continue
+        try:
+            shutil.rmtree(cache_dir)
+        except OSError as exc:
+            _log.warning("event=gpu_shader_cache_clear_failed profile=%s dir=%s error=%s",
+                         profile_dir, name, exc)
+
+
 def _pids_holding_profile(profile_dir: str) -> list[int]:
     """Chrome/Chromium processes whose command line actually names
     ``profile_dir`` as their ``--user-data-dir``, i.e. a genuinely still-
@@ -368,6 +404,7 @@ async def with_chrome_fallback(
     function returning a ``BrowserContext``."""
     recover_quarantined_profile(profile_dir)
     clear_stale_singleton_lock(profile_dir)
+    clear_gpu_shader_caches(profile_dir)
     try:
         return await launch_fn()
     except Exception as exc:

@@ -28,6 +28,7 @@ _log = get_logger("reporting.data")
 _PRODUCT_FIELDS = {
     "_id": 0, "platform": 1, "product_id": 1, "brand": 1, "brands": 1,
     "title": 1, "category": 1, "subcategory": 1, "product_type": 1, "industry": 1,
+    "promotion": 1, "discount_percentage": 1,
 }
 
 
@@ -145,6 +146,8 @@ class ReportDataService:
                 "subcategory": product.get("subcategory"),
                 "product_type": product.get("product_type"),
                 "industry": product.get("industry"),
+                "promotion": product.get("promotion"),
+                "discount_percentage": product.get("discount_percentage"),
                 "product_name": rv.get("product_name") or product.get("title"),
                 "rating": rating,
                 "title": rv.get("title"),

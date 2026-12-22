@@ -1,0 +1,59 @@
+"""Media/news voice: coverage volume, per-source breakdown, sentiment split
+and the most-covered keyword, over Google News RSS mentions --
+metric_index prefix ``media.*``."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+
+from app.reporting.schemas.report_metrics import MediaSourceMetric, MediaVoiceSummary
+from app.reporting.utils.report_helpers import group_sentiment, safe_pct
+
+
+def media_voice_summary(mentions: list[dict]) -> tuple[MediaVoiceSummary, dict]:
+    total = len(mentions)
+    gs = group_sentiment(mentions)
+
+    by_source: dict[str, list[dict]] = defaultdict(list)
+    for m in mentions:
+        by_source[m.get("source_name") or "Unknown"].append(m)
+    source_metrics = []
+    for source_name, rows in by_source.items():
+        row_gs = group_sentiment(rows)
+        source_metrics.append(MediaSourceMetric(
+            source_name=source_name, mentions=len(rows),
+            share_of_mentions_pct=safe_pct(len(rows), total),
+            net_sentiment=row_gs["net_sentiment"],
+        ))
+    source_metrics.sort(key=lambda m: m.mentions, reverse=True)
+
+    by_keyword: dict[str, int] = defaultdict(int)
+    for m in mentions:
+        if m.get("keyword"):
+            by_keyword[m["keyword"]] += 1
+    top_keyword, top_keyword_mentions = (None, 0)
+    if by_keyword:
+        top_keyword, top_keyword_mentions = max(by_keyword.items(), key=lambda kv: kv[1])
+
+    summary = MediaVoiceSummary(
+        total_mentions=total,
+        net_sentiment=gs["net_sentiment"],
+        positive_pct=gs["positive_pct"],
+        negative_pct=gs["negative_pct"],
+        top_keyword=top_keyword,
+        top_keyword_mentions=top_keyword_mentions,
+        by_source=source_metrics,
+    )
+    index: dict = {
+        "media.total_mentions": summary.total_mentions,
+        "media.net_sentiment": summary.net_sentiment,
+        "media.positive_pct": summary.positive_pct,
+        "media.negative_pct": summary.negative_pct,
+    }
+    if top_keyword:
+        index["media.top_keyword"] = top_keyword
+        index["media.top_keyword_mentions"] = top_keyword_mentions
+    for m in source_metrics:
+        index[f"media.source.{m.source_name}.mentions"] = m.mentions
+        index[f"media.source.{m.source_name}.net_sentiment"] = m.net_sentiment
+    return summary, index

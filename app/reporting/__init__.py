@@ -17,5 +17,5 @@ Design rules (see the implementation prompt):
     unavailable, never fabricated.
 """
 
-AGGREGATION_VERSION = "1.0"
+AGGREGATION_VERSION = "1.1"
 PROMPT_VERSION = "1.0"

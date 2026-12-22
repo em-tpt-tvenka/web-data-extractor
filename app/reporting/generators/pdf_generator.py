@@ -1,39 +1,71 @@
-"""PDF report via ReportLab Platypus. Imported lazily; ``available`` is False
-when ReportLab is not installed (the service then still produces Excel).
-
-Visual design matches the reference social-listening report: a dark cover
+"""PDF report via ReportLab Platypus, built as a landscape slide deck (not a
+flowing portrait document) to match the reference social-listening report: a
+dark cover page with a full-bleed double-chevron graphic, one section per
 page, colored chevron section marks, a light-gray "What it tells the
 client:" callout under every section header, chevron-bulleted insights,
 Poppins/Carlito typography and a composed footer. ``PALETTE`` in
-constants.py is the single source of truth for every color used here.
+constants.py is the single source of truth for every color used here. Page
+geometry (13.333in x 7.5in) matches ``pptx_generator.py``'s slide size, so
+the PDF and PPTX outputs are visually the same deck in two file formats.
 """
 
 from __future__ import annotations
 
 import io
+from datetime import datetime, timezone
 from pathlib import Path
 
 from app.core.logging import get_logger
 from app.reporting.constants import (
     PALETTE,
     PRICING_SUMMARY_TYPES,
+    SECTION_AFTERSALES,
     SECTION_AVAILABILITY,
     SECTION_BRAND_COMPARISON,
     SECTION_CATEGORY,
+    SECTION_CHANNEL_MIX,
     SECTION_COMPLAINT,
+    SECTION_ENGAGEMENT_KPIS,
     SECTION_EXECUTIVE_SUMMARY,
+    SECTION_INFLUENCER_VOICE,
     SECTION_INTROS,
+    SECTION_MEDIA_VOICE,
+    SECTION_OUTLOOK,
     SECTION_PRICE_COMPARISON,
+    SECTION_PROMOTION,
     SECTION_RECOMMENDATIONS,
     SECTION_RISK,
     SECTION_SCORECARD,
     SECTION_SELLER_COMPARISON,
     SECTION_SENTIMENT,
+    SECTION_WHITESPACE,
 )
 from app.reporting.schemas.report_summary import ReportSummary
 
 _log = get_logger("reporting.pdf")
 _FONT_DIR = Path(__file__).resolve().parent.parent / "assets" / "fonts"
+
+# Cover double-chevron graphic, traced from the reference report's own cover
+# (pixel-sampled per color region, not hand-built from a formula) so it is a
+# faithful match rather than an approximation. Coordinates are in PDF points
+# on a 960x540 (13.333x7.5in) page -- the exact page size _cover_motif draws
+# on -- each tuple is (palette_hue_name, [(x, y), ...]) for one filled
+# polygon; several polygons share a hue, matching the reference's own
+# two-chevron, six-facet construction.
+_COVER_MOTIF_TRIANGLES: list[tuple[str, list[tuple[float, float]]]] = [
+    ('purple', [(540.2, 425.5), (658.69, 277.29), (640.75, 425.5)]),
+    ('purple', [(795.77, 277.39), (682.9, 134.2), (679.1, 128.7), (778.35, 128.4)]),
+    ('coral', [(658.69, 277.29), (541.5, 127.4), (641.4, 127.75)]),
+    ('coral', [(658.69, 277.29), (700.05, 349.95), (640.75, 425.5)]),
+    ('orange', [(700.05, 349.95), (658.69, 277.29), (758.05, 277.8)]),
+    ('orange', [(658.69, 277.29), (641.4, 127.75), (698.8, 201.9)]),
+    ('yellow', [(836.35, 349.95), (795.77, 277.39), (894.7, 277.45)]),
+    ('yellow', [(658.69, 277.29), (698.8, 201.9), (758.05, 277.8)]),
+    ('green', [(777.4, 425.5), (795.77, 277.39), (836.35, 349.95)]),
+    ('green', [(795.77, 277.39), (835.4, 201.55), (894.7, 277.45)]),
+    ('blue', [(676.6, 425.5), (779.3, 295.4), (795.77, 277.39), (777.4, 425.5)]),
+    ('blue', [(795.77, 277.39), (778.35, 128.4), (835.4, 201.55)]),
+]
 
 
 class PdfReportGenerator:
@@ -48,13 +80,18 @@ class PdfReportGenerator:
     def _load(self) -> None:
         from reportlab.lib import colors  # noqa: PLC0415
         from reportlab.lib.enums import TA_LEFT  # noqa: PLC0415
-        from reportlab.lib.pagesizes import A4  # noqa: PLC0415
         from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet  # noqa: PLC0415
         from reportlab.lib.units import inch, mm  # noqa: PLC0415
         self._colors = colors
-        self._A4 = A4
         self._inch = inch
         self._mm = mm
+
+        # Landscape slide geometry -- matches pptx_generator.py's 13.333x7.5in
+        # widescreen slide exactly, so PDF and PPTX are the same deck.
+        self._pagesize = (13.333 * inch, 7.5 * inch)
+        self._margin_in = 0.55
+        self._content_w_in = 13.333 - 2 * self._margin_in
+        self._cover_col_in = 6.3
 
         self._fonts = {
             "heading": "Helvetica", "heading_bold": "Helvetica-Bold",
@@ -93,16 +130,18 @@ class PdfReportGenerator:
         white = colors.white
         self._styles = {
             "cover_eyebrow": ParagraphStyle("ce", parent=base["BodyText"], fontName=F["body"],
-                                           fontSize=9, textColor=colors.HexColor("#B8BEC9"),
+                                           fontSize=10, textColor=colors.HexColor("#B8BEC9"),
                                            alignment=TA_LEFT, spaceAfter=10),
             "cover_title": ParagraphStyle("ct", parent=base["Title"], fontName=F["heading_bold"],
-                                         fontSize=28, leading=33, textColor=white,
+                                         fontSize=34, leading=40, textColor=white,
                                          alignment=TA_LEFT, spaceAfter=4),
             "cover_subtitle": ParagraphStyle("cs", parent=base["BodyText"], fontName=F["heading"],
-                                            fontSize=13, leading=18, textColor=colors.HexColor("#D7DCE3"),
+                                            fontSize=16, leading=21, textColor=colors.HexColor("#D7DCE3"),
                                             spaceAfter=10),
             "cover_body": ParagraphStyle("cb", parent=base["BodyText"], fontName=F["body"],
-                                        fontSize=9.5, leading=14, textColor=colors.HexColor("#C9CDD6")),
+                                        fontSize=11.5, leading=16.5, textColor=colors.HexColor("#C9CDD6")),
+            "cover_caption": ParagraphStyle("cc", parent=base["BodyText"], fontName=F["body"],
+                                           fontSize=9.5, leading=13, textColor=colors.HexColor("#9AA1AE")),
             "label": ParagraphStyle("lb", parent=base["BodyText"], fontName=F["body"], fontSize=16,
                                     leading=16, textColor=ink),
             "h3": ParagraphStyle("h3", parent=base["Heading3"], fontName=F["heading"],
@@ -117,6 +156,8 @@ class PdfReportGenerator:
                                   fontSize=9, leading=23, textColor=ink, alignment=TA_LEFT),
             "small": ParagraphStyle("s", parent=base["BodyText"], fontName=F["body"], fontSize=7.5,
                                     textColor=ink_muted),
+            "table_cell": ParagraphStyle("tc", parent=base["BodyText"], fontName=F["body"],
+                                        fontSize=8, leading=10, textColor=ink),
             "intro": ParagraphStyle("in", parent=base["BodyText"], fontName=F["body"],
                                     fontSize=8.5, leading=12, textColor=ink),
         }
@@ -128,7 +169,7 @@ class PdfReportGenerator:
         if not self.available:
             raise RuntimeError("ReportLab is not installed")
         if summary.summary_type in PRICING_SUMMARY_TYPES:
-            return self._generate_pricing(summary, path, title)
+            return self._generate_pricing(summary, path, title, charts)
         return self._generate_review(summary, insights, charts, path, title)
 
     def _generate_review(self, summary: ReportSummary, insights: list[dict],
@@ -151,6 +192,7 @@ class PdfReportGenerator:
         S = self._styles
         F = self._fonts
         inch = self._inch
+        cw = self._content_w_in
         story: list = []
         sec = _Counter()
 
@@ -160,32 +202,54 @@ class PdfReportGenerator:
                 story.append(Image(io.BytesIO(data), width=w * inch, height=h * inch))
                 story.append(Spacer(1, 6))
 
+        def img_row(specs):
+            cells, widths, found = [], [], False
+            for name, w, h in specs:
+                data = charts.get(name)
+                widths.append(w * inch)
+                if data:
+                    cells.append(Image(io.BytesIO(data), width=w * inch, height=h * inch))
+                    found = True
+                else:
+                    cells.append("")
+            if found:
+                t = Table([cells], colWidths=widths)
+                t.setStyle(TableStyle([
+                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 12),
+                    ("TOPPADDING", (0, 0), (-1, -1), 0), ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
+                ]))
+                story.append(t)
+                story.append(Spacer(1, 6))
+
         def para(text, style="body"):
             story.append(Paragraph(text, S[style]))
 
         def heading(text, intro=None):
             n = sec.next()
+            if n > 1:
+                story.append(PageBreak())
             mark = self._chevron_mark()
             label = Paragraph(
                 f'<font color="{PALETTE["ink_muted"]}" size=8>SECTION {n:02d}</font><br/>'
                 f'<font name="{F["heading_bold"]}" color="{PALETTE["ink"]}" size=14>{_esc(text)}</font>',
                 S["label"],
             )
-            tbl = Table([[mark, label]], colWidths=[0.3 * inch, 6.38 * inch])
+            tbl = Table([[mark, label]], colWidths=[0.35 * inch, (cw - 0.35) * inch])
             tbl.setStyle(TableStyle([
                 ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
                 ("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0),
                 ("TOPPADDING", (0, 0), (-1, -1), 0), ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
             ]))
-            story.append(Spacer(1, 12))
+            story.append(Spacer(1, 10))
             story.append(tbl)
             story.append(Spacer(1, 5))
             if intro:
                 story.append(self._section_intro(intro))
             story.append(Spacer(1, 8))
 
-        def points(section):
-            items = by_section.get(section, [])[:3]
+        def points(section, limit=3):
+            items = by_section.get(section, [])[:limit]
             if not items:
                 return
             cycle = [PALETTE["coral"], PALETTE["blue"], PALETTE["green"]]
@@ -198,7 +262,7 @@ class PdfReportGenerator:
                     text += f" {_esc(p['business_implication'])}"
                 text += flag
                 rows.append([self._bullet_mark(cycle[idx % len(cycle)]), Paragraph(text, S["bullet"])])
-            t = Table(rows, colWidths=[0.22 * inch, 6.46 * inch])
+            t = Table(rows, colWidths=[0.25 * inch, (cw - 0.25) * inch])
             t.setStyle(TableStyle([
                 ("VALIGN", (0, 0), (-1, -1), "TOP"),
                 ("TOPPADDING", (0, 0), (-1, -1), 5), ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
@@ -211,6 +275,7 @@ class PdfReportGenerator:
             items = by_section.get(section, [])[:6]
             if not items:
                 return
+            col_w = cw / 2 - 0.15
             cards = []
             for i, p in enumerate(items, start=1):
                 txt = (f'<font name="{F["heading_bold"]}" size=10 color="{PALETTE["ink"]}">'
@@ -218,7 +283,7 @@ class PdfReportGenerator:
                 if p.get("business_implication"):
                     txt += (f'<br/><br/><font color="{PALETTE["ink_muted"]}">'
                            f'<b>So what:</b> {_esc(p["business_implication"])}</font>')
-                inner = Table([[Paragraph(txt, S["card"])]], colWidths=[3.2 * inch])
+                inner = Table([[Paragraph(txt, S["card"])]], colWidths=[(col_w - 0.3) * inch])
                 inner.setStyle(TableStyle([
                     ("BACKGROUND", (0, 0), (-1, -1), self._colors.HexColor(PALETTE["surface"])),
                     ("TOPPADDING", (0, 0), (-1, -1), 10), ("BOTTOMPADDING", (0, 0), (-1, -1), 10),
@@ -228,7 +293,7 @@ class PdfReportGenerator:
             rows = [cards[i:i + 2] for i in range(0, len(cards), 2)]
             if rows and len(rows[-1]) == 1:
                 rows[-1].append("")
-            grid = Table(rows, colWidths=[3.3 * inch, 3.3 * inch])
+            grid = Table(rows, colWidths=[col_w * inch, col_w * inch])
             grid.setStyle(TableStyle([
                 ("VALIGN", (0, 0), (-1, -1), "TOP"),
                 ("TOPPADDING", (0, 0), (-1, -1), 4), ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
@@ -240,42 +305,37 @@ class PdfReportGenerator:
         # ── cover page ──────────────────────────────────────────────────
         cov = summary.data_coverage
         cov_ss = summary.sentiment_summary
-        story.append(Spacer(1, 70))
-        story.append(Paragraph("GENERATED REPORT &nbsp;|&nbsp; LIVE ANALYTICS", S["cover_eyebrow"]))
-        story.append(Paragraph(_esc(title), S["cover_title"]))
-        story.append(Paragraph("Retail Review Analytics Report", S["cover_subtitle"]))
-        story.append(Spacer(1, 16))
-        story.append(Paragraph(
+        story.append(Spacer(1, 55))
+        story.append(self._cover_block(
+            title, "Retail Review Analytics Report",
             f"Generated from {cov.total_reviews} marketplace reviews across "
             f"{cov.platforms} platform(s) and {cov.brands} brand(s). "
-            f"Period: {self._period_label}.", S["cover_body"]))
-        story.append(Spacer(1, 22))
-        story.append(self._scorecard([
-            ("Reviews analysed", str(cov.total_reviews)),
-            ("Net sentiment", str(cov_ss.net_sentiment)),
-            ("Avg rating", str(cov_ss.average_rating)),
-            ("Platforms", str(cov.platforms)),
-        ], col_width=1.6))
-        story.append(Spacer(1, 16))
-        story.append(Paragraph(
+            f"Period: {self._period_label}.",
+            [("Reviews analysed", str(cov.total_reviews)),
+             ("Net sentiment", str(cov_ss.net_sentiment)),
+             ("Avg rating", str(cov_ss.average_rating)),
+             ("Platforms", str(cov.platforms))],
             "All figures are computed in Python from scraped reviews; narrative is "
-            "validated against those figures.", S["cover_body"]))
+            "validated against those figures.",
+        ))
         story.append(PageBreak())
 
         # ── body ────────────────────────────────────────────────────────
         heading("Report scope & coverage",
                "Exactly what is covered in the figures that follow, so every number "
                "that follows can be read in context.")
-        scope_rows = [
-            ["Reviews analysed", str(cov.total_reviews)],
-            ["Unique reviews", str(cov.unique_reviews)],
-            ["Products", str(cov.total_products)],
-            ["Brands", str(cov.brands)],
-            ["Platforms", str(cov.platforms)],
-            ["With rating / text / date",
-             f"{cov.reviews_with_rating} / {cov.reviews_with_text} / {cov.reviews_with_date}"],
-        ]
-        story.append(self._kv_table(scope_rows))
+        story.append(self._scorecard([
+            ("Reviews analysed", str(cov.total_reviews)),
+            ("Unique reviews", str(cov.unique_reviews)),
+            ("Products", str(cov.total_products)),
+            ("Brands", str(cov.brands)),
+            ("Platforms", str(cov.platforms)),
+        ], col_width=cw / 5 - 0.12))
+        story.append(Spacer(1, 10))
+        para(
+            f"With rating: {cov.reviews_with_rating} &nbsp;|&nbsp; "
+            f"With text: {cov.reviews_with_text} &nbsp;|&nbsp; "
+            f"With date: {cov.reviews_with_date}", "small")
         story.append(Spacer(1, 8))
 
         heading("Executive summary", SECTION_INTROS.get(SECTION_EXECUTIVE_SUMMARY))
@@ -289,31 +349,97 @@ class PdfReportGenerator:
             ("Negative %", str(ss.negative_pct)),
             ("Avg rating", str(ss.average_rating)),
         ]))
-        img("sentiment_donut", 3.8, 2.9)
+        img("sentiment_donut", 4.2, 3.0)
 
         heading("Brand comparison", SECTION_INTROS.get(SECTION_BRAND_COMPARISON))
         if summary.brand_metrics:
-            img("share_of_voice", 3.8, 2.9)
-            img("brand_net_sentiment", 5.0, 3.0)
+            img_row([("share_of_voice", 4.4, 2.7), ("brand_net_sentiment", 6.0, 2.7)])
             story.append(self._brand_table(summary))
-        points(SECTION_BRAND_COMPARISON)
+        points(SECTION_BRAND_COMPARISON, limit=2)
 
         heading("Sentiment analysis", SECTION_INTROS.get(SECTION_SENTIMENT))
-        img("monthly_trend", 5.4, 2.8)
+        img("monthly_trend", 8.5, 3.2)
         points(SECTION_SENTIMENT)
 
         heading("Category & topic insights", SECTION_INTROS.get(SECTION_CATEGORY))
-        img("theme_bubbles", 4.6, 3.0)
-        img("topic_bar", 5.0, 3.0)
-        points(SECTION_CATEGORY)
+        img_row([("theme_bubbles", 5.0, 2.8), ("topic_bar", 5.8, 2.8)])
+        points(SECTION_CATEGORY, limit=2)
 
         heading("Complaint analysis", SECTION_INTROS.get(SECTION_COMPLAINT))
-        img("complaint_bar", 5.0, 2.9)
-        points(SECTION_COMPLAINT)
+        img("complaint_bar", 7.5, 3.0)
+        points(SECTION_COMPLAINT, limit=2)
 
         heading("Risk & crisis watch", SECTION_INTROS.get(SECTION_RISK))
-        img("risk_quadrant", 5.0, 3.2)
-        points(SECTION_RISK)
+        img("risk_quadrant", 6.8, 3.3)
+        points(SECTION_RISK, limit=2)
+
+        heading("Engagement KPIs", SECTION_INTROS.get(SECTION_ENGAGEMENT_KPIS))
+        es = summary.engagement_summary
+        story.append(self._scorecard([
+            ("Posts", str(es.total_posts)),
+            ("Likes", str(es.total_likes)),
+            ("Comments", str(es.total_comments)),
+            ("Shares", str(es.total_shares)),
+            ("Avg. engagement/post", str(es.average_engagement_per_post)),
+        ], col_width=cw / 5 - 0.12))
+
+        heading("Social channel mix", SECTION_INTROS.get(SECTION_CHANNEL_MIX))
+        if summary.channel_summary:
+            img_row([("channel_mix_bar", 4.4, 2.7), ("engagement_trend", 4.4, 2.7)])
+            story.append(self._channel_table(summary))
+
+        heading("Influencer voice", SECTION_INTROS.get(SECTION_INFLUENCER_VOICE))
+        inf = summary.influencer_summary
+        story.append(self._scorecard([
+            ("Influencer posts", str(inf.influencer_posts)),
+            ("Influencer share %", str(inf.influencer_share_pct)),
+            ("Verified posts", str(inf.verified_posts)),
+            ("Verified share %", str(inf.verified_share_pct)),
+        ], col_width=cw / 4 - 0.12))
+        if inf.by_tier:
+            story.append(Spacer(1, 8))
+            story.append(self._influencer_tier_table(summary))
+
+        heading("Promotion & campaign analysis", SECTION_INTROS.get(SECTION_PROMOTION))
+        if summary.promotion_summary:
+            story.append(self._promotion_table(summary))
+        else:
+            para("No promotional products were observed in the scraped data for this period.", "small")
+
+        heading("After-sales experience (review-derived proxy)", SECTION_INTROS.get(SECTION_AFTERSALES))
+        if summary.aftersales_summary:
+            para(f"<i>{_esc(summary.aftersales_summary[0].proxy_note)}</i>", "small")
+            story.append(Spacer(1, 6))
+            story.append(self._aftersales_table(summary))
+        else:
+            para("No installation/repair/spares/warranty mentions found in the scraped reviews.", "small")
+
+        heading("Competitive white space", SECTION_INTROS.get(SECTION_WHITESPACE))
+        if summary.whitespace_summary:
+            story.append(self._whitespace_table(summary))
+        else:
+            note = summary.unsupported_sections.get("competitive_white_space")
+            para(note or "No competitive gaps met the configured thresholds this period.", "small")
+
+        heading("Next-quarter outlook", SECTION_INTROS.get(SECTION_OUTLOOK))
+        para(f"<i>{_esc(summary.outlook_summary.caveat)}</i>", "small")
+        story.append(Spacer(1, 6))
+        img("outlook_projection", 6.8, 3.0)
+        story.append(self._outlook_table(summary))
+
+        heading("Media & news voice", SECTION_INTROS.get(SECTION_MEDIA_VOICE))
+        ms = summary.media_summary
+        if ms.total_mentions:
+            story.append(self._scorecard([
+                ("Mentions", str(ms.total_mentions)),
+                ("Net sentiment", str(ms.net_sentiment)),
+                ("Top keyword", ms.top_keyword or "—"),
+                ("Top keyword mentions", str(ms.top_keyword_mentions)),
+            ], col_width=cw / 4 - 0.12))
+            img("media_source_bar", 6.8, 3.0)
+            story.append(self._media_source_table(summary))
+        else:
+            para("No Google News mentions found for this period.", "small")
 
         heading("Recommendations", SECTION_INTROS.get(SECTION_RECOMMENDATIONS))
         story.append(self._reco_table(by_section.get(SECTION_RECOMMENDATIONS, [])))
@@ -330,15 +456,65 @@ class PdfReportGenerator:
              "mentions. Complaints counted on negative/mixed reviews only.", "small")
 
         doc = SimpleDocTemplate(
-            str(path), pagesize=self._A4,
-            topMargin=18 * self._mm, bottomMargin=16 * self._mm,
-            leftMargin=16 * self._mm, rightMargin=16 * self._mm,
+            str(path), pagesize=self._pagesize,
+            topMargin=self._margin_in * inch, bottomMargin=0.68 * inch,
+            leftMargin=self._margin_in * inch, rightMargin=self._margin_in * inch,
             title=title,
         )
         doc.build(story, onFirstPage=self._cover_page, onLaterPages=self._footer_page)
         return str(path)
 
     # ── helpers ───────────────────────────────────────────────────────────
+
+    def _cover_block(self, title, subtitle, body_line, cells, footnote):
+        """The cover's text column -- confined to a fixed-width Table cell
+        (not the full landscape frame width) so it can never run into the
+        cover motif graphic on the right, regardless of title length.
+        Matches the reference cover's structure exactly: eyebrow, title,
+        subtitle, then plain (non-boxed) info lines and a small-print
+        caveat, a big gap, then an accent rule and prepared-date caption --
+        no KPI scorecard tiles on the cover itself (those appear on later
+        section pages instead, same as the reference)."""
+        from reportlab.platypus import Paragraph, Spacer, Table, TableStyle  # noqa: PLC0415
+        S = self._styles
+        now = datetime.now(timezone.utc)
+        prepared = f"{now.day} {now.strftime('%B %Y')}"
+        cells_line = " &nbsp;|&nbsp; ".join(f"{k}: {v}" for k, v in cells)
+        inner = [
+            Paragraph("GENERATED REPORT &nbsp;|&nbsp; LIVE ANALYTICS", S["cover_eyebrow"]),
+            Paragraph(_esc(title), S["cover_title"]),
+            Paragraph(subtitle, S["cover_subtitle"]),
+            Spacer(1, 14),
+            Paragraph(body_line, S["cover_body"]),
+            Spacer(1, 4),
+            Paragraph(cells_line, S["cover_body"]),
+            Spacer(1, 4),
+            Paragraph(footnote, S["cover_caption"]),
+            Spacer(1, 52),
+            self._accent_rule(),
+            Spacer(1, 6),
+            Paragraph(f"Prepared {prepared} &nbsp;|&nbsp; Confidential — internal analytics",
+                     S["cover_caption"]),
+        ]
+        t = Table([[inner]], colWidths=[self._cover_col_in * self._inch])
+        t.setStyle(TableStyle([
+            ("LEFTPADDING", (0, 0), (-1, -1), 22), ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+            ("TOPPADDING", (0, 0), (-1, -1), 0), ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ]))
+        # Table defaults to hAlign="CENTER" in reportlab -- since this table
+        # (cover_col_in wide) is narrower than the frame's full content width,
+        # leaving the default centers it, pushing the whole cover text block
+        # ~3in right of the margin instead of flush against it.
+        t.hAlign = "LEFT"
+        return t
+
+    def _accent_rule(self, width=0.55, height=2.2, color=None):
+        from reportlab.platypus import Table, TableStyle  # noqa: PLC0415
+        color = color or PALETTE["coral"]
+        t = Table([[""]], colWidths=[width * self._inch], rowHeights=[height])
+        t.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, -1), self._colors.HexColor(color))]))
+        return t
 
     def _chevron_mark(self, size=14, hues=None):
         from reportlab.graphics.shapes import Drawing, Polygon  # noqa: PLC0415
@@ -360,31 +536,58 @@ class PdfReportGenerator:
 
     def _cover_page(self, canvas, doc) -> None:
         canvas.saveState()
-        w, h = self._A4
+        w, h = self._pagesize
         canvas.setFillColor(self._colors.HexColor(PALETTE["ink"]))
         canvas.rect(0, 0, w, h, fill=1, stroke=0)
+        self._cover_motif(canvas)
         canvas.restoreState()
+
+    def _cover_motif(self, canvas) -> None:
+        """Double-chevron graphic on the cover -- the exact shape traced
+        from the reference report's own cover (see
+        ``_COVER_MOTIF_TRIANGLES``), not a reconstructed approximation.
+        Its coordinates are already in points on this page's 960x540
+        geometry, clear of the cover text column (``_cover_col_in`` wide,
+        started at the left margin)."""
+        for hue_name, points in _COVER_MOTIF_TRIANGLES:
+            path = canvas.beginPath()
+            path.moveTo(*points[0])
+            for x, y in points[1:]:
+                path.lineTo(x, y)
+            path.close()
+            c = self._colors.HexColor(PALETTE[hue_name])
+            canvas.setFillColor(c)
+            canvas.setStrokeColor(c)
+            canvas.setLineWidth(0.75)
+            # Same-color stroke (not just fill) -- a hairline insurance
+            # against any residual sub-point seam between facets that meet
+            # at a shared vertex, without visibly changing the shape.
+            canvas.drawPath(path, fill=1, stroke=1)
 
     def _footer_page(self, canvas, doc) -> None:
         c = self._colors
+        inch = self._inch
+        w, _h = self._pagesize
+        m = self._margin_in * inch
         canvas.saveState()
         canvas.setStrokeColor(c.HexColor(PALETTE["border"]))
         canvas.setLineWidth(0.5)
-        canvas.line(16 * self._mm, 13 * self._mm, 194 * self._mm, 13 * self._mm)
+        line_y = 0.42 * inch
+        canvas.line(m, line_y, w - m, line_y)
         canvas.setFont(self._fonts["body"], 7)
         canvas.setFillColor(c.HexColor(PALETTE["ink_muted"]))
         left = (f"{getattr(self, '_report_title', 'Report')} | "
                f"{getattr(self, '_period_label', 'all')} | "
                f"{getattr(self, '_footer_note', 'All figures computed from scraped reviews')}")
-        canvas.drawString(16 * self._mm, 9 * self._mm, left)
-        badge_w, badge_h, radius = 18 * self._mm, 6 * self._mm, 2 * self._mm
-        x = 194 * self._mm - badge_w
-        y = 6.5 * self._mm
+        canvas.drawString(m, 0.26 * inch, left)
+        badge_w, badge_h, radius = 0.78 * inch, 0.24 * inch, 0.07 * inch
+        x = w - m - badge_w
+        y = 0.16 * inch
         canvas.setFillColor(c.HexColor(PALETTE["ink"]))
         canvas.roundRect(x, y, badge_w, badge_h, radius, stroke=0, fill=1)
         canvas.setFillColor(c.white)
         canvas.setFont(self._fonts["body_bold"], 7)
-        canvas.drawCentredString(x + badge_w / 2, y + 1.9 * self._mm, f"Page {doc.page}")
+        canvas.drawCentredString(x + badge_w / 2, y + 0.075 * inch, f"Page {doc.page}")
         canvas.restoreState()
 
     def _table_style(self):
@@ -403,9 +606,10 @@ class PdfReportGenerator:
             ("ROWBACKGROUNDS", (0, 1), (-1, -1), [c.white, c.HexColor("#FAFBFC")]),
         ])
 
-    def _section_intro(self, text, *, width=6.68):
+    def _section_intro(self, text, *, width=None):
         from reportlab.platypus import Paragraph, Table, TableStyle  # noqa: PLC0415
         c = self._colors
+        width = width if width is not None else self._content_w_in
         t = Table([[Paragraph(f"<b>What it tells the client:</b> {_esc(text)}", self._styles["intro"])]],
                   colWidths=[width * self._inch])
         t.setStyle(TableStyle([
@@ -415,12 +619,6 @@ class PdfReportGenerator:
             ("LEFTPADDING", (0, 0), (-1, -1), 10),
             ("RIGHTPADDING", (0, 0), (-1, -1), 10),
         ]))
-        return t
-
-    def _kv_table(self, rows):
-        from reportlab.platypus import Table  # noqa: PLC0415
-        t = Table([["Metric", "Value"], *rows], colWidths=[2.4 * self._inch, 3.6 * self._inch])
-        t.setStyle(self._table_style())
         return t
 
     def _scorecard(self, cells, *, col_width=1.5):
@@ -444,49 +642,169 @@ class PdfReportGenerator:
             ("TOPPADDING", (0, 0), (-1, -1), 10),
             ("BOTTOMPADDING", (0, 0), (-1, -1), 10),
         ]))
+        # Table defaults to hAlign="CENTER" -- when the cells don't add up to
+        # the full frame width (e.g. the default col_width=1.5 case), leaving
+        # that default would center the tile row in the page instead of
+        # keeping it flush with the rest of the left-aligned content.
+        t.hAlign = "LEFT"
         return t
 
     def _brand_table(self, summary):
-        from reportlab.platypus import Table  # noqa: PLC0415
+        from reportlab.platypus import Paragraph, Table  # noqa: PLC0415
+        cell = self._styles["table_cell"]
         head = ["Brand", "Mentions", "SoV %", "Net sent.", "Pos %", "Neg %", "Rating"]
-        rows = [[b.brand, b.mentions, b.share_of_voice_pct, b.net_sentiment,
+        rows = [[Paragraph(_esc(b.brand), cell), b.mentions, b.share_of_voice_pct, b.net_sentiment,
                  b.positive_pct, b.negative_pct, b.average_rating]
                 for b in summary.brand_metrics[:12]]
-        t = Table([head, *rows])
+        other = 1.5 + 1.4 + 1.5 + 1.3 + 1.3 + 1.2
+        t = Table([head, *rows], colWidths=[
+            (self._content_w_in - other) * self._inch,
+            1.5 * self._inch, 1.4 * self._inch, 1.5 * self._inch,
+            1.3 * self._inch, 1.3 * self._inch, 1.2 * self._inch,
+        ])
+        t.setStyle(self._table_style())
+        return t
+
+    def _channel_table(self, summary):
+        from reportlab.platypus import Paragraph, Table  # noqa: PLC0415
+        cell = self._styles["table_cell"]
+        head = ["Platform", "Posts", "Share %", "Likes", "Comments", "Shares", "Net sent."]
+        rows = [[Paragraph(_esc(c.platform), cell), c.posts, c.share_of_posts_pct,
+                 c.likes, c.comments, c.shares, c.net_sentiment]
+                for c in summary.channel_summary]
+        other = 1.1 * 6
+        t = Table([head, *rows], colWidths=[
+            (self._content_w_in - other) * self._inch,
+            1.1 * self._inch, 1.1 * self._inch, 1.1 * self._inch,
+            1.1 * self._inch, 1.1 * self._inch, 1.1 * self._inch,
+        ])
+        t.setStyle(self._table_style())
+        return t
+
+    def _influencer_tier_table(self, summary):
+        from reportlab.platypus import Paragraph, Table  # noqa: PLC0415
+        cell = self._styles["table_cell"]
+        head = ["Tier", "Posts", "Total followers", "Net sentiment"]
+        rows = [[Paragraph(_esc(m.tier), cell), m.posts, m.total_followers, m.net_sentiment]
+                for m in summary.influencer_summary.by_tier]
+        other = 1.5 + 1.8 + 1.5
+        t = Table([head, *rows], colWidths=[
+            (self._content_w_in - other) * self._inch,
+            1.5 * self._inch, 1.8 * self._inch, 1.5 * self._inch,
+        ])
+        t.setStyle(self._table_style())
+        return t
+
+    def _promotion_table(self, summary):
+        from reportlab.platypus import Paragraph, Table  # noqa: PLC0415
+        cell = self._styles["table_cell"]
+        head = ["Promotion type", "Products", "Reviews", "Avg. discount %", "Net sentiment"]
+        rows = [[Paragraph(_esc(p.promotion_type), cell), p.product_count, p.review_count,
+                 p.average_discount_pct, p.net_sentiment]
+                for p in summary.promotion_summary]
+        other = 1.3 + 1.3 + 1.6 + 1.5
+        t = Table([head, *rows], colWidths=[
+            (self._content_w_in - other) * self._inch,
+            1.3 * self._inch, 1.3 * self._inch, 1.6 * self._inch, 1.5 * self._inch,
+        ])
+        t.setStyle(self._table_style())
+        return t
+
+    def _aftersales_table(self, summary):
+        from reportlab.platypus import Paragraph, Table  # noqa: PLC0415
+        cell = self._styles["table_cell"]
+        head = ["Theme", "Mentions", "Negative share %", "Net sentiment"]
+        rows = [[Paragraph(_esc(m.category), cell), m.mentions, m.negative_share_pct, m.net_sentiment]
+                for m in summary.aftersales_summary]
+        other = 1.5 + 1.8 + 1.5
+        t = Table([head, *rows], colWidths=[
+            (self._content_w_in - other) * self._inch,
+            1.5 * self._inch, 1.8 * self._inch, 1.5 * self._inch,
+        ])
+        t.setStyle(self._table_style())
+        return t
+
+    def _whitespace_table(self, summary):
+        from reportlab.platypus import Paragraph, Table  # noqa: PLC0415
+        cell = self._styles["table_cell"]
+        head = ["Theme", "Client net sent.", "Competitor net sent.", "Gap score"]
+        rows = [[Paragraph(_esc(g.theme), cell), g.client_net_sentiment,
+                 g.competitor_net_sentiment, g.gap_score]
+                for g in summary.whitespace_summary]
+        other = 1.6 + 1.8 + 1.4
+        t = Table([head, *rows], colWidths=[
+            (self._content_w_in - other) * self._inch,
+            1.6 * self._inch, 1.8 * self._inch, 1.4 * self._inch,
+        ])
+        t.setStyle(self._table_style())
+        return t
+
+    def _outlook_table(self, summary):
+        from reportlab.platypus import Paragraph, Table  # noqa: PLC0415
+        cell = self._styles["table_cell"]
+        head = ["Dimension", "Method", "Projected value", "Trailing delta %", "Zone"]
+        rows = [[Paragraph(_esc(p.dimension), cell), p.method,
+                 p.projected_value if p.projected_value is not None else "—",
+                 p.trailing_delta_pct if p.trailing_delta_pct is not None else "—", p.zone]
+                for p in summary.outlook_summary.points]
+        other = 1.6 + 1.6 + 1.6 + 1.2
+        t = Table([head, *rows], colWidths=[
+            (self._content_w_in - other) * self._inch,
+            1.6 * self._inch, 1.6 * self._inch, 1.6 * self._inch, 1.2 * self._inch,
+        ])
+        t.setStyle(self._table_style())
+        return t
+
+    def _media_source_table(self, summary):
+        from reportlab.platypus import Paragraph, Table  # noqa: PLC0415
+        cell = self._styles["table_cell"]
+        head = ["Source", "Mentions", "Share %", "Net sentiment"]
+        rows = [[Paragraph(_esc(s.source_name), cell), s.mentions,
+                 s.share_of_mentions_pct, s.net_sentiment]
+                for s in summary.media_summary.by_source]
+        other = 1.5 + 1.8 + 1.5
+        t = Table([head, *rows], colWidths=[
+            (self._content_w_in - other) * self._inch,
+            1.5 * self._inch, 1.8 * self._inch, 1.5 * self._inch,
+        ])
         t.setStyle(self._table_style())
         return t
 
     def _reco_table(self, recs):
         from reportlab.platypus import Paragraph, Table  # noqa: PLC0415
+        cell = self._styles["table_cell"]
         head = ["Area", "Recommendation", "Pri", "Impact", "Effort"]
         rows = []
         for r in recs:
             rows.append([
-                r.get("area", ""),
-                Paragraph(_esc(r.get("recommendation", "")), self._styles["small"]),
+                Paragraph(_esc(r.get("area", "")), cell),
+                Paragraph(_esc(r.get("recommendation", "")), cell),
                 r.get("priority", ""), r.get("impact", ""), r.get("effort", ""),
             ])
         if not rows:
-            rows = [["—", Paragraph("No recommendations generated.", self._styles["small"]),
-                     "", "", ""]]
-        t = Table([head, *rows],
-                  colWidths=[1.1 * self._inch, 3.0 * self._inch, 0.5 * self._inch,
-                             0.7 * self._inch, 0.7 * self._inch])
+            rows = [["—", Paragraph("No recommendations generated.", cell), "", "", ""]]
+        other = 1.6 + 0.9 + 1.1 + 1.1
+        t = Table([head, *rows], colWidths=[
+            1.6 * self._inch, (self._content_w_in - other) * self._inch,
+            0.9 * self._inch, 1.1 * self._inch, 1.1 * self._inch,
+        ])
         t.setStyle(self._table_style())
         return t
 
 
     # ── pricing/availability/seller domain ──────────────────────────────────
 
-    def _generate_pricing(self, summary: ReportSummary, path: str | Path, title: str) -> str:
+    def _generate_pricing(self, summary: ReportSummary, path: str | Path, title: str,
+                          charts: dict[str, bytes] | None = None) -> str:
         """Separate body from _generate_review: a pricing summary leaves every
         review-only field (sentiment_summary, brand_metrics, ...) at its empty
         default, so reusing the review layout would render a review report
         with every number zeroed out instead of a correct pricing one."""
         from reportlab.platypus import (  # noqa: PLC0415
-            PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle,
+            Image, PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle,
         )
 
+        charts = charts or {}
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         self._report_title = title
@@ -497,27 +815,36 @@ class PdfReportGenerator:
         S = self._styles
         F = self._fonts
         inch = self._inch
+        cw = self._content_w_in
         story: list = []
         sec = _Counter()
 
         def para(text, style="body"):
             story.append(Paragraph(text, S[style]))
 
+        def img(name, w=4.6, h=3.0):
+            data = charts.get(name)
+            if data:
+                story.append(Image(io.BytesIO(data), width=w * inch, height=h * inch))
+                story.append(Spacer(1, 6))
+
         def heading(text, intro=None):
             n = sec.next()
+            if n > 1:
+                story.append(PageBreak())
             mark = self._chevron_mark()
             label = Paragraph(
                 f'<font color="{PALETTE["ink_muted"]}" size=8>SECTION {n:02d}</font><br/>'
                 f'<font name="{F["heading_bold"]}" color="{PALETTE["ink"]}" size=14>{_esc(text)}</font>',
                 S["label"],
             )
-            tbl = Table([[mark, label]], colWidths=[0.3 * inch, 6.38 * inch])
+            tbl = Table([[mark, label]], colWidths=[0.35 * inch, (cw - 0.35) * inch])
             tbl.setStyle(TableStyle([
                 ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
                 ("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0),
                 ("TOPPADDING", (0, 0), (-1, -1), 0), ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
             ]))
-            story.append(Spacer(1, 12))
+            story.append(Spacer(1, 10))
             story.append(tbl)
             story.append(Spacer(1, 5))
             if intro:
@@ -529,47 +856,43 @@ class PdfReportGenerator:
         spreads = [m.price_spread_pct for m in pricing if m.price_spread_pct is not None]
         avg_spread = round(sum(spreads) / len(spreads), 2) if spreads else None
 
-        story.append(Spacer(1, 70))
-        story.append(Paragraph("GENERATED REPORT &nbsp;|&nbsp; LIVE ANALYTICS", S["cover_eyebrow"]))
-        story.append(Paragraph(_esc(title), S["cover_title"]))
-        story.append(Paragraph("Pricing & Competitive Intelligence Report", S["cover_subtitle"]))
-        story.append(Spacer(1, 16))
-        story.append(Paragraph(
+        story.append(Spacer(1, 55))
+        story.append(self._cover_block(
+            title, "Pricing & Competitive Intelligence Report",
             f"Generated from {cov.total_products} product listing(s) across "
             f"{cov.platforms} platform(s) and {cov.brands} brand(s). "
-            f"Period: {self._period_label}.", S["cover_body"]))
-        story.append(Spacer(1, 22))
-        story.append(self._scorecard([
-            ("Products compared", str(len(pricing))),
-            ("Listings scanned", str(cov.total_products)),
-            ("Avg price spread", f"{avg_spread}%" if avg_spread is not None else "—"),
-            ("Platforms", str(cov.platforms)),
-        ], col_width=1.6))
-        story.append(Spacer(1, 16))
-        story.append(Paragraph(
+            f"Period: {self._period_label}.",
+            [("Products compared", str(len(pricing))),
+             ("Listings scanned", str(cov.total_products)),
+             ("Avg price spread", f"{avg_spread}%" if avg_spread is not None else "—"),
+             ("Platforms", str(cov.platforms))],
             "All figures are computed in Python directly from scraped product and "
-            "retailer data -- point-in-time, not a historical trend.", S["cover_body"]))
+            "retailer data -- point-in-time, not a historical trend.",
+        ))
         story.append(PageBreak())
 
         heading("Report scope & coverage",
                "Exactly what is covered in the figures that follow.")
-        story.append(self._kv_table([
-            ["Products compared", str(len(pricing))],
-            ["Listings scanned", str(cov.total_products)],
-            ["Platforms", str(cov.platforms)],
-            ["Brands", str(cov.brands)],
-            ["Categories", str(cov.categories)],
-        ]))
+        story.append(self._scorecard([
+            ("Products compared", str(len(pricing))),
+            ("Listings scanned", str(cov.total_products)),
+            ("Platforms", str(cov.platforms)),
+            ("Brands", str(cov.brands)),
+            ("Categories", str(cov.categories)),
+        ], col_width=cw / 5 - 0.12))
         story.append(Spacer(1, 8))
 
         heading("Price comparison across platforms & sellers",
                SECTION_INTROS.get(SECTION_PRICE_COMPARISON))
+        img("price_spread_bar", 7.5, 3.0)
         story.append(self._pricing_table(pricing))
 
         heading("Availability by platform", SECTION_INTROS.get(SECTION_AVAILABILITY))
+        img("availability_stack", 7.5, 2.9)
         story.append(self._availability_table(summary.availability_summary))
 
         heading("Seller comparison", SECTION_INTROS.get(SECTION_SELLER_COMPARISON))
+        img("seller_competitiveness_bar", 7.5, 3.0)
         story.append(self._seller_table(summary.seller_summary))
 
         heading("Appendix: methodology & data caveats",
@@ -581,23 +904,29 @@ class PdfReportGenerator:
              "listings for the same grouped product.", "small")
 
         doc = SimpleDocTemplate(
-            str(path), pagesize=self._A4,
-            topMargin=18 * self._mm, bottomMargin=16 * self._mm,
-            leftMargin=16 * self._mm, rightMargin=16 * self._mm,
+            str(path), pagesize=self._pagesize,
+            topMargin=self._margin_in * inch, bottomMargin=0.68 * inch,
+            leftMargin=self._margin_in * inch, rightMargin=self._margin_in * inch,
             title=title,
         )
         doc.build(story, onFirstPage=self._cover_page, onLaterPages=self._footer_page)
         return str(path)
 
     def _pricing_table(self, pricing):
-        from reportlab.platypus import Table  # noqa: PLC0415
+        from reportlab.platypus import Paragraph, Table  # noqa: PLC0415
+        cell = self._styles["table_cell"]
         head = ["Product", "Brand", "Listings", "Min", "Max", "Spread %", "Cheapest"]
-        rows = [[m.product_name or m.group_key, m.brand or "—", m.listing_count,
-                 m.min_price, m.max_price, m.price_spread_pct, m.cheapest_platform]
+        rows = [[Paragraph(_esc(m.product_name or m.group_key), cell), Paragraph(_esc(m.brand or "—"), cell),
+                 m.listing_count, m.min_price, m.max_price, m.price_spread_pct, m.cheapest_platform]
                 for m in pricing[:20]]
         if not rows:
             rows = [["—", "—", "—", "—", "—", "—", "—"]]
-        t = Table([head, *rows])
+        other = 1.4 + 0.85 + 0.85 + 0.85 + 0.95 + 1.3
+        t = Table([head, *rows], colWidths=[
+            (self._content_w_in - other) * self._inch, 1.4 * self._inch,
+            0.85 * self._inch, 0.85 * self._inch, 0.85 * self._inch,
+            0.95 * self._inch, 1.3 * self._inch,
+        ])
         t.setStyle(self._table_style())
         return t
 
@@ -608,18 +937,23 @@ class PdfReportGenerator:
                  m.unknown, m.in_stock_pct] for m in availability]
         if not rows:
             rows = [["—", "—", "—", "—", "—", "—"]]
-        t = Table([head, *rows])
+        t = Table([head, *rows], colWidths=[self._content_w_in / 6 * self._inch] * 6)
         t.setStyle(self._table_style())
         return t
 
     def _seller_table(self, sellers):
-        from reportlab.platypus import Table  # noqa: PLC0415
+        from reportlab.platypus import Paragraph, Table  # noqa: PLC0415
+        cell = self._styles["table_cell"]
         head = ["Seller", "Platform", "Listings", "Avg price", "Vs. group avg %", "Rating"]
-        rows = [[m.seller, m.platform, m.listing_count, m.average_price,
+        rows = [[Paragraph(_esc(m.seller), cell), m.platform, m.listing_count, m.average_price,
                  m.price_competitiveness_pct, m.seller_rating] for m in sellers[:20]]
         if not rows:
             rows = [["—", "—", "—", "—", "—", "—"]]
-        t = Table([head, *rows])
+        other = 1.3 + 1.0 + 1.3 + 1.6 + 1.0
+        t = Table([head, *rows], colWidths=[
+            (self._content_w_in - other) * self._inch, 1.3 * self._inch,
+            1.0 * self._inch, 1.3 * self._inch, 1.6 * self._inch, 1.0 * self._inch,
+        ])
         t.setStyle(self._table_style())
         return t
 

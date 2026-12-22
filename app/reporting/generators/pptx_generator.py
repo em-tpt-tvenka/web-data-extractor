@@ -1,35 +1,44 @@
 """PPTX report via python-pptx. Imported lazily; ``available`` is False when
 python-pptx is not installed (the service still produces PDF/Excel).
 
-Mirrors ``pdf_generator.py``'s content and visual design -- same sections,
-same chart PNGs (from ``ChartGenerator.build_all``), same ``PALETTE`` -- but
-laid out as presentation slides instead of a flowing document: a dark cover
-slide, chevron section marks, a "What it tells the client:" callout under
-every heading, up to 3 chevron-bulleted insights per section and numbered
-executive-summary cards.
+Mirrors ``pdf_generator.py``'s content and visual design almost exactly --
+same sections, same chart PNGs, same ``PALETTE``, same landscape slide-deck
+layout (dark cover slide with a full-bleed chevron motif, chevron section
+marks, a "What it tells the client:" callout under every heading, up to 3
+chevron-bulleted insights per section, numbered executive-summary cards) --
+just as native PPTX slides/shapes instead of a reportlab Platypus PDF.
 """
 
 from __future__ import annotations
 
 import io
+from datetime import datetime, timezone
 from pathlib import Path
 
 from app.core.logging import get_logger
 from app.reporting.constants import (
     PALETTE,
     PRICING_SUMMARY_TYPES,
+    SECTION_AFTERSALES,
     SECTION_AVAILABILITY,
     SECTION_BRAND_COMPARISON,
     SECTION_CATEGORY,
+    SECTION_CHANNEL_MIX,
     SECTION_COMPLAINT,
+    SECTION_ENGAGEMENT_KPIS,
     SECTION_EXECUTIVE_SUMMARY,
+    SECTION_INFLUENCER_VOICE,
     SECTION_INTROS,
+    SECTION_MEDIA_VOICE,
+    SECTION_OUTLOOK,
     SECTION_PRICE_COMPARISON,
+    SECTION_PROMOTION,
     SECTION_RECOMMENDATIONS,
     SECTION_RISK,
     SECTION_SCORECARD,
     SECTION_SELLER_COMPARISON,
     SECTION_SENTIMENT,
+    SECTION_WHITESPACE,
 )
 from app.reporting.schemas.report_summary import ReportSummary
 
@@ -39,6 +48,10 @@ _SLIDE_W_IN = 13.333
 _SLIDE_H_IN = 7.5
 _MARGIN_IN = 0.6
 _CONTENT_W_IN = _SLIDE_W_IN - 2 * _MARGIN_IN
+# Cover text column width -- matches pdf_generator.py's _cover_col_in, keeping
+# the text clear of the double-chevron motif (which starts around x=7.5in on
+# this slide geometry).
+_COVER_COL_IN = 6.3
 
 _FONT_HEADING = "Poppins SemiBold"
 _FONT_BODY = "Carlito"
@@ -95,7 +108,7 @@ class PptxReportGenerator:
 
         if summary.summary_type in PRICING_SUMMARY_TYPES:
             self._footer_note = "All figures computed from scraped product/retailer data"
-            self._build_pricing_slides(summary, title)
+            self._build_pricing_slides(summary, title, charts)
         else:
             self._footer_note = "All figures computed from scraped reviews"
             self._build_review_slides(summary, insights, charts, title)
@@ -118,15 +131,18 @@ class PptxReportGenerator:
             "Report scope & coverage",
             "Exactly what is covered in the figures that follow, so every "
             "number that follows can be read in context.")
-        self._kv_table(slide, y, [
-            ["Reviews analysed", str(cov.total_reviews)],
-            ["Unique reviews", str(cov.unique_reviews)],
-            ["Products", str(cov.total_products)],
-            ["Brands", str(cov.brands)],
-            ["Platforms", str(cov.platforms)],
-            ["With rating / text / date",
-             f"{cov.reviews_with_rating} / {cov.reviews_with_text} / {cov.reviews_with_date}"],
+        self._scorecard(slide, y, [
+            ("Reviews analysed", str(cov.total_reviews)),
+            ("Unique reviews", str(cov.unique_reviews)),
+            ("Products", str(cov.total_products)),
+            ("Brands", str(cov.brands)),
+            ("Platforms", str(cov.platforms)),
         ])
+        self._caption(
+            slide, y + 1.3,
+            f"With rating: {cov.reviews_with_rating}   |   "
+            f"With text: {cov.reviews_with_text}   |   "
+            f"With date: {cov.reviews_with_date}")
 
         slide, y = self._section_slide("Executive summary", SECTION_INTROS.get(SECTION_EXECUTIVE_SUMMARY))
         self._executive_cards(slide, y, by_section.get(SECTION_EXECUTIVE_SUMMARY, [])[:6])
@@ -169,6 +185,70 @@ class PptxReportGenerator:
         self._img(slide, charts, "risk_quadrant", _MARGIN_IN, y, 7.2, 3.3)
         self._points(slide, y + 3.5, by_section.get(SECTION_RISK, []))
 
+        es = summary.engagement_summary
+        slide, y = self._section_slide("Engagement KPIs", SECTION_INTROS.get(SECTION_ENGAGEMENT_KPIS))
+        self._scorecard(slide, y, [
+            ("Posts", str(es.total_posts)), ("Likes", str(es.total_likes)),
+            ("Comments", str(es.total_comments)), ("Shares", str(es.total_shares)),
+            ("Avg. engagement/post", str(es.average_engagement_per_post)),
+        ])
+
+        if summary.channel_summary:
+            slide, y = self._section_slide("Social channel mix", SECTION_INTROS.get(SECTION_CHANNEL_MIX))
+            self._img(slide, charts, "channel_mix_bar", _MARGIN_IN, y, 5.85, 3.0)
+            self._img(slide, charts, "engagement_trend", _MARGIN_IN + 6.1, y, 6.0, 3.0)
+            self._channel_table(slide, y + 3.2, summary.channel_summary)
+
+        inf = summary.influencer_summary
+        slide, y = self._section_slide("Influencer voice", SECTION_INTROS.get(SECTION_INFLUENCER_VOICE))
+        self._scorecard(slide, y, [
+            ("Influencer posts", str(inf.influencer_posts)),
+            ("Influencer share %", str(inf.influencer_share_pct)),
+            ("Verified posts", str(inf.verified_posts)),
+            ("Verified share %", str(inf.verified_share_pct)),
+        ])
+        if inf.by_tier:
+            self._influencer_tier_table(slide, y + 1.4, inf.by_tier)
+
+        slide, y = self._section_slide("Promotion & campaign analysis", SECTION_INTROS.get(SECTION_PROMOTION))
+        if summary.promotion_summary:
+            self._promotion_table(slide, y, summary.promotion_summary)
+        else:
+            self._caption(slide, y, "No promotional products were observed in the scraped data for this period.")
+
+        slide, y = self._section_slide(
+            "After-sales experience (review-derived proxy)", SECTION_INTROS.get(SECTION_AFTERSALES))
+        if summary.aftersales_summary:
+            self._caption(slide, y, summary.aftersales_summary[0].proxy_note)
+            self._aftersales_table(slide, y + 0.4, summary.aftersales_summary)
+        else:
+            self._caption(slide, y, "No installation/repair/spares/warranty mentions found in the scraped reviews.")
+
+        slide, y = self._section_slide("Competitive white space", SECTION_INTROS.get(SECTION_WHITESPACE))
+        if summary.whitespace_summary:
+            self._whitespace_table(slide, y, summary.whitespace_summary)
+        else:
+            note = summary.unsupported_sections.get("competitive_white_space")
+            self._caption(slide, y, note or "No competitive gaps met the configured thresholds this period.")
+
+        slide, y = self._section_slide("Next-quarter outlook", SECTION_INTROS.get(SECTION_OUTLOOK))
+        self._caption(slide, y, summary.outlook_summary.caveat)
+        self._img(slide, charts, "outlook_projection", _MARGIN_IN, y + 0.4, 6.8, 2.8)
+        self._outlook_table(slide, y + 3.3, summary.outlook_summary.points)
+
+        ms = summary.media_summary
+        slide, y = self._section_slide("Media & news voice", SECTION_INTROS.get(SECTION_MEDIA_VOICE))
+        if ms.total_mentions:
+            self._scorecard(slide, y, [
+                ("Mentions", str(ms.total_mentions)), ("Net sentiment", str(ms.net_sentiment)),
+                ("Top keyword", ms.top_keyword or "—"),
+                ("Top keyword mentions", str(ms.top_keyword_mentions)),
+            ])
+            self._img(slide, charts, "media_source_bar", _MARGIN_IN, y + 1.3, 6.8, 2.3)
+            self._media_source_table(slide, y + 3.8, ms.by_source)
+        else:
+            self._caption(slide, y, "No Google News mentions found for this period.")
+
         slide, y = self._section_slide("Recommendations", SECTION_INTROS.get(SECTION_RECOMMENDATIONS))
         self._reco_table(slide, y, by_section.get(SECTION_RECOMMENDATIONS, []))
 
@@ -179,7 +259,9 @@ class PptxReportGenerator:
 
     # ── pricing/availability/seller domain ──────────────────────────────────
 
-    def _build_pricing_slides(self, summary: ReportSummary, title: str) -> None:
+    def _build_pricing_slides(self, summary: ReportSummary, title: str,
+                              charts: dict[str, bytes] | None = None) -> None:
+        charts = charts or {}
         cov = summary.data_coverage
         pricing = summary.pricing_summary
         spreads = [m.price_spread_pct for m in pricing if m.price_spread_pct is not None]
@@ -189,23 +271,29 @@ class PptxReportGenerator:
 
         slide, y = self._section_slide(
             "Report scope & coverage", "Exactly what is covered in the figures that follow.")
-        self._kv_table(slide, y, [
-            ["Products compared", str(len(pricing))],
-            ["Listings scanned", str(cov.total_products)],
-            ["Platforms", str(cov.platforms)],
-            ["Brands", str(cov.brands)],
-            ["Categories", str(cov.categories)],
+        self._scorecard(slide, y, [
+            ("Products compared", str(len(pricing))),
+            ("Listings scanned", str(cov.total_products)),
+            ("Platforms", str(cov.platforms)),
+            ("Brands", str(cov.brands)),
+            ("Categories", str(cov.categories)),
         ])
 
         slide, y = self._section_slide(
             "Price comparison across platforms & sellers", SECTION_INTROS.get(SECTION_PRICE_COMPARISON))
-        self._pricing_table(slide, y, pricing[:12])
+        has_chart = self._img(slide, charts, "price_spread_bar", _MARGIN_IN, y, 5.85, 3.2)
+        table_x = _MARGIN_IN + 6.1 if has_chart else _MARGIN_IN
+        self._pricing_table(slide, y, pricing[:12], left_in=table_x)
 
         slide, y = self._section_slide("Availability by platform", SECTION_INTROS.get(SECTION_AVAILABILITY))
-        self._availability_table(slide, y, summary.availability_summary)
+        has_chart = self._img(slide, charts, "availability_stack", _MARGIN_IN, y, 5.85, 3.0)
+        table_x = _MARGIN_IN + 6.1 if has_chart else _MARGIN_IN
+        self._availability_table(slide, y, summary.availability_summary, left_in=table_x)
 
         slide, y = self._section_slide("Seller comparison", SECTION_INTROS.get(SECTION_SELLER_COMPARISON))
-        self._seller_table(slide, y, summary.seller_summary[:12])
+        has_chart = self._img(slide, charts, "seller_competitiveness_bar", _MARGIN_IN, y, 5.85, 3.2)
+        table_x = _MARGIN_IN + 6.1 if has_chart else _MARGIN_IN
+        self._seller_table(slide, y, summary.seller_summary[:12], left_in=table_x)
 
         slide, y = self._section_slide(
             "Appendix: methodology & data caveats",
@@ -213,7 +301,7 @@ class PptxReportGenerator:
         self._appendix(slide, y, summary)
 
     def _cover_slide_pricing(self, title, cov, pricing, avg_spread) -> None:
-        IN, Pt, RGB = self._Inches, self._Pt, self._RGBColor
+        IN, RGB = self._Inches, self._RGBColor
         slide = self._prs.slides.add_slide(self._blank)
 
         bg = slide.shapes.add_shape(self._MSO_SHAPE.RECTANGLE, IN(0), IN(0), IN(_SLIDE_W_IN), IN(_SLIDE_H_IN))
@@ -222,89 +310,60 @@ class PptxReportGenerator:
         bg.line.fill.background()
         bg.shadow.inherit = False
 
-        tb = slide.shapes.add_textbox(IN(0.8), IN(1.5), IN(_SLIDE_W_IN - 1.6), IN(4.0))
-        tf = tb.text_frame
-        tf.word_wrap = True
-        p0 = tf.paragraphs[0]
-        r0 = p0.add_run()
-        r0.text = "GENERATED REPORT  |  LIVE ANALYTICS"
-        r0.font.size, r0.font.name = Pt(11), _FONT_BODY
-        r0.font.color.rgb = RGB.from_string("B8BEC9")
-        p1 = tf.add_paragraph()
-        p1.space_before = Pt(10)
-        r1 = p1.add_run()
-        r1.text = title
-        r1.font.size, r1.font.bold, r1.font.name = Pt(34), True, _FONT_HEADING
-        r1.font.color.rgb = RGB.from_string("FFFFFF")
-        p2 = tf.add_paragraph()
-        p2.space_before = Pt(6)
-        r2 = p2.add_run()
-        r2.text = "Pricing & Competitive Intelligence Report"
-        r2.font.size, r2.font.name = Pt(16), _FONT_HEADING
-        r2.font.color.rgb = RGB.from_string("D7DCE3")
-        p3 = tf.add_paragraph()
-        p3.space_before = Pt(14)
-        r3 = p3.add_run()
-        r3.text = (f"Generated from {cov.total_products} product listing(s) across "
-                  f"{cov.platforms} platform(s) and {cov.brands} brand(s). "
-                  f"Period: {self._period_label}.")
-        r3.font.size, r3.font.name = Pt(12), _FONT_BODY
-        r3.font.color.rgb = RGB.from_string("C9CDD6")
+        self._cover_text(
+            slide, title, "Pricing & Competitive Intelligence Report",
+            f"Generated from {cov.total_products} product listing(s) across "
+            f"{cov.platforms} platform(s) and {cov.brands} brand(s). "
+            f"Period: {self._period_label}.",
+            [("Products compared", str(len(pricing))),
+             ("Listings scanned", str(cov.total_products)),
+             ("Avg price spread", f"{avg_spread}%" if avg_spread is not None else "—"),
+             ("Platforms", str(cov.platforms))],
+            "All figures are computed in Python directly from scraped product and "
+            "retailer data -- point-in-time, not a historical trend.",
+        )
+        self._cover_motif(slide)
 
-        self._scorecard_dark(slide, 4.2, [
-            ("Products compared", str(len(pricing))),
-            ("Listings scanned", str(cov.total_products)),
-            ("Avg price spread", f"{avg_spread}%" if avg_spread is not None else "—"),
-            ("Platforms", str(cov.platforms)),
-        ])
-
-        foot = slide.shapes.add_textbox(IN(0.8), IN(6.5), IN(_SLIDE_W_IN - 1.6), IN(0.7))
-        tf2 = foot.text_frame
-        tf2.word_wrap = True
-        p = tf2.paragraphs[0]
-        r = p.add_run()
-        r.text = ("All figures are computed in Python directly from scraped product and "
-                 "retailer data -- point-in-time, not a historical trend.")
-        r.font.size, r.font.name = Pt(10), _FONT_BODY
-        r.font.color.rgb = RGB.from_string("C9CDD6")
-
-    def _pricing_table(self, slide, top_in: float, pricing: list) -> None:
+    def _pricing_table(self, slide, top_in: float, pricing: list, left_in: float = _MARGIN_IN) -> None:
         IN = self._Inches
         head = ["Product", "Brand", "Listings", "Min", "Max", "Spread %", "Cheapest"]
         rows = [[m.product_name or m.group_key, m.brand, m.listing_count, m.min_price,
                  m.max_price, m.price_spread_pct, m.cheapest_platform] for m in pricing]
         rows = rows or [["—", "—", "—", "—", "—", "—", "—"]]
         n = len(rows) + 1
-        gframe = slide.shapes.add_table(n, len(head), IN(_MARGIN_IN), IN(top_in),
-                                        IN(_CONTENT_W_IN), IN(0.4 * n))
+        width = _MARGIN_IN + _CONTENT_W_IN - left_in
+        gframe = slide.shapes.add_table(n, len(head), IN(left_in), IN(top_in),
+                                        IN(width), IN(0.4 * n))
         self._style_table(gframe.table, head, rows)
 
-    def _availability_table(self, slide, top_in: float, availability: list) -> None:
+    def _availability_table(self, slide, top_in: float, availability: list, left_in: float = _MARGIN_IN) -> None:
         IN = self._Inches
         head = ["Platform", "In stock", "Out of stock", "Partial", "Unknown", "In-stock %"]
         rows = [[m.platform, m.in_stock, m.out_of_stock, m.partially_available,
                  m.unknown, m.in_stock_pct] for m in availability]
         rows = rows or [["—", "—", "—", "—", "—", "—"]]
         n = len(rows) + 1
-        gframe = slide.shapes.add_table(n, len(head), IN(_MARGIN_IN), IN(top_in),
-                                        IN(_CONTENT_W_IN), IN(0.4 * n))
+        width = _MARGIN_IN + _CONTENT_W_IN - left_in
+        gframe = slide.shapes.add_table(n, len(head), IN(left_in), IN(top_in),
+                                        IN(width), IN(0.4 * n))
         self._style_table(gframe.table, head, rows)
 
-    def _seller_table(self, slide, top_in: float, sellers: list) -> None:
+    def _seller_table(self, slide, top_in: float, sellers: list, left_in: float = _MARGIN_IN) -> None:
         IN = self._Inches
         head = ["Seller", "Platform", "Listings", "Avg price", "Vs. group avg %", "Rating"]
         rows = [[m.seller, m.platform, m.listing_count, m.average_price,
                  m.price_competitiveness_pct, m.seller_rating] for m in sellers]
         rows = rows or [["—", "—", "—", "—", "—", "—"]]
         n = len(rows) + 1
-        gframe = slide.shapes.add_table(n, len(head), IN(_MARGIN_IN), IN(top_in),
-                                        IN(_CONTENT_W_IN), IN(0.4 * n))
+        width = _MARGIN_IN + _CONTENT_W_IN - left_in
+        gframe = slide.shapes.add_table(n, len(head), IN(left_in), IN(top_in),
+                                        IN(width), IN(0.4 * n))
         self._style_table(gframe.table, head, rows)
 
     # ── slide-level helpers ─────────────────────────────────────────────
 
     def _cover_slide(self, title, cov, ss) -> None:
-        IN, Pt, RGB = self._Inches, self._Pt, self._RGBColor
+        IN, RGB = self._Inches, self._RGBColor
         slide = self._prs.slides.add_slide(self._blank)
 
         bg = slide.shapes.add_shape(self._MSO_SHAPE.RECTANGLE, IN(0), IN(0), IN(_SLIDE_W_IN), IN(_SLIDE_H_IN))
@@ -313,51 +372,19 @@ class PptxReportGenerator:
         bg.line.fill.background()
         bg.shadow.inherit = False
 
-        tb = slide.shapes.add_textbox(IN(0.8), IN(1.5), IN(_SLIDE_W_IN - 1.6), IN(4.0))
-        tf = tb.text_frame
-        tf.word_wrap = True
-        p0 = tf.paragraphs[0]
-        r0 = p0.add_run()
-        r0.text = "GENERATED REPORT  |  LIVE ANALYTICS"
-        r0.font.size, r0.font.name = Pt(11), _FONT_BODY
-        r0.font.color.rgb = RGB.from_string("B8BEC9")
-        p1 = tf.add_paragraph()
-        p1.space_before = Pt(10)
-        r1 = p1.add_run()
-        r1.text = title
-        r1.font.size, r1.font.bold, r1.font.name = Pt(34), True, _FONT_HEADING
-        r1.font.color.rgb = RGB.from_string("FFFFFF")
-        p2 = tf.add_paragraph()
-        p2.space_before = Pt(6)
-        r2 = p2.add_run()
-        r2.text = "Retail Review Analytics Report"
-        r2.font.size, r2.font.name = Pt(16), _FONT_HEADING
-        r2.font.color.rgb = RGB.from_string("D7DCE3")
-        p3 = tf.add_paragraph()
-        p3.space_before = Pt(14)
-        r3 = p3.add_run()
-        r3.text = (f"Generated from {cov.total_reviews} marketplace reviews across "
-                  f"{cov.platforms} platform(s) and {cov.brands} brand(s). "
-                  f"Period: {self._period_label}.")
-        r3.font.size, r3.font.name = Pt(12), _FONT_BODY
-        r3.font.color.rgb = RGB.from_string("C9CDD6")
-
-        self._scorecard_dark(slide, 4.2, [
-            ("Reviews analysed", str(cov.total_reviews)),
-            ("Net sentiment", str(ss.net_sentiment)),
-            ("Avg rating", str(ss.average_rating)),
-            ("Platforms", str(cov.platforms)),
-        ])
-
-        foot = slide.shapes.add_textbox(IN(0.8), IN(6.5), IN(_SLIDE_W_IN - 1.6), IN(0.7))
-        tf2 = foot.text_frame
-        tf2.word_wrap = True
-        p = tf2.paragraphs[0]
-        r = p.add_run()
-        r.text = ("All figures are computed in Python from scraped reviews; narrative "
-                 "is validated against those figures.")
-        r.font.size, r.font.name = Pt(10), _FONT_BODY
-        r.font.color.rgb = RGB.from_string("C9CDD6")
+        self._cover_text(
+            slide, title, "Retail Review Analytics Report",
+            f"Generated from {cov.total_reviews} marketplace reviews across "
+            f"{cov.platforms} platform(s) and {cov.brands} brand(s). "
+            f"Period: {self._period_label}.",
+            [("Reviews analysed", str(cov.total_reviews)),
+             ("Net sentiment", str(ss.net_sentiment)),
+             ("Avg rating", str(ss.average_rating)),
+             ("Platforms", str(cov.platforms))],
+            "All figures are computed in Python from scraped reviews; narrative "
+            "is validated against those figures.",
+        )
+        self._cover_motif(slide)
 
     def _section_slide(self, heading_text: str, intro: str | None):
         IN, Pt, RGB = self._Inches, self._Pt, self._RGBColor
@@ -495,34 +522,110 @@ class PptxReportGenerator:
             x += w + gap
         return top_in + h + 0.2
 
-    def _scorecard_dark(self, slide, top_in: float, cells: list[tuple[str, str]]) -> None:
+    def _caption(self, slide, top_in: float, text: str) -> None:
         IN, Pt, RGB = self._Inches, self._Pt, self._RGBColor
-        n = len(cells)
-        gap = 0.2
-        total_w = _SLIDE_W_IN - 1.6
-        w = (total_w - gap * (n - 1)) / n
-        h = 1.1
-        x = 0.8
-        for label, value in cells:
-            box = slide.shapes.add_shape(self._MSO_SHAPE.RECTANGLE, IN(x), IN(top_in), IN(w), IN(h))
-            box.fill.background()
-            box.line.color.rgb = RGB.from_string("4A5160")
-            box.line.width = Pt(0.75)
-            box.shadow.inherit = False
-            tf = box.text_frame
-            tf.word_wrap = True
-            tf.margin_left, tf.margin_top = IN(0.14), IN(0.1)
-            p0 = tf.paragraphs[0]
-            r0 = p0.add_run()
-            r0.text = label
-            r0.font.size, r0.font.name = Pt(9), _FONT_BODY
-            r0.font.color.rgb = RGB.from_string("B8BEC9")
-            p1 = tf.add_paragraph()
-            r1 = p1.add_run()
-            r1.text = value
-            r1.font.size, r1.font.bold, r1.font.name = Pt(22), True, _FONT_HEADING
-            r1.font.color.rgb = RGB.from_string("FFFFFF")
-            x += w + gap
+        tb = slide.shapes.add_textbox(IN(_MARGIN_IN), IN(top_in), IN(_CONTENT_W_IN), IN(0.3))
+        tf = tb.text_frame
+        tf.word_wrap = True
+        p = tf.paragraphs[0]
+        r = p.add_run()
+        r.text = text
+        r.font.size, r.font.name = Pt(9), _FONT_BODY
+        r.font.color.rgb = RGB.from_string(_hx(PALETTE["ink_muted"]))
+
+    def _cover_text(self, slide, title, subtitle, body_line, cells, footnote) -> None:
+        """The cover's text block plus the accent-rule/prepared-date
+        caption beneath it -- shared by both cover slides so PDF and PPTX
+        build the identical cover structure from the same call shape as
+        pdf_generator.py's _cover_block: eyebrow, title, subtitle, a plain
+        (non-boxed) info line, a metrics line, a small-print caveat, a big
+        gap, then the accent rule and caption. No KPI tiles on the cover
+        itself, matching the reference report's own cover."""
+        IN, Pt, RGB = self._Inches, self._Pt, self._RGBColor
+        now = datetime.now(timezone.utc)
+        prepared = f"{now.day} {now.strftime('%B %Y')}"
+        cells_line = "   |   ".join(f"{k}: {v}" for k, v in cells)
+
+        tb = slide.shapes.add_textbox(IN(1.0), IN(1.4), IN(_COVER_COL_IN), IN(4.5))
+        tf = tb.text_frame
+        tf.word_wrap = True
+        p0 = tf.paragraphs[0]
+        r0 = p0.add_run()
+        r0.text = "GENERATED REPORT  |  LIVE ANALYTICS"
+        r0.font.size, r0.font.name = Pt(12), _FONT_BODY
+        r0.font.color.rgb = RGB.from_string("B8BEC9")
+        p1 = tf.add_paragraph()
+        p1.space_before = Pt(10)
+        r1 = p1.add_run()
+        r1.text = title
+        r1.font.size, r1.font.bold, r1.font.name = Pt(38), True, _FONT_HEADING
+        r1.font.color.rgb = RGB.from_string("FFFFFF")
+        p2 = tf.add_paragraph()
+        p2.space_before = Pt(6)
+        r2 = p2.add_run()
+        r2.text = subtitle
+        r2.font.size, r2.font.name = Pt(18), _FONT_HEADING
+        r2.font.color.rgb = RGB.from_string("D7DCE3")
+        p3 = tf.add_paragraph()
+        p3.space_before = Pt(14)
+        r3 = p3.add_run()
+        r3.text = body_line
+        r3.font.size, r3.font.name = Pt(13.5), _FONT_BODY
+        r3.font.color.rgb = RGB.from_string("C9CDD6")
+        p4 = tf.add_paragraph()
+        p4.space_before = Pt(4)
+        r4 = p4.add_run()
+        r4.text = cells_line
+        r4.font.size, r4.font.name = Pt(13.5), _FONT_BODY
+        r4.font.color.rgb = RGB.from_string("C9CDD6")
+        p5 = tf.add_paragraph()
+        p5.space_before = Pt(4)
+        r5 = p5.add_run()
+        r5.text = footnote
+        r5.font.size, r5.font.name = Pt(10.5), _FONT_BODY
+        r5.font.color.rgb = RGB.from_string("9AA1AE")
+
+        rule = slide.shapes.add_shape(self._MSO_SHAPE.RECTANGLE, IN(1.0), IN(6.1), IN(0.55), IN(0.03))
+        rule.fill.solid()
+        rule.fill.fore_color.rgb = RGB.from_string(_hx(PALETTE["coral"]))
+        rule.line.fill.background()
+        rule.shadow.inherit = False
+
+        cap = slide.shapes.add_textbox(IN(1.0), IN(6.22), IN(_COVER_COL_IN), IN(0.4))
+        tfc = cap.text_frame
+        tfc.word_wrap = True
+        pc = tfc.paragraphs[0]
+        rc = pc.add_run()
+        rc.text = f"Prepared {prepared}   |   Confidential — internal analytics"
+        rc.font.size, rc.font.name = Pt(10.5), _FONT_BODY
+        rc.font.color.rgb = RGB.from_string("9AA1AE")
+
+    def _cover_motif(self, slide) -> None:
+        """Double-chevron graphic on the cover -- the exact shape traced
+        from the reference report's own cover (see
+        ``pdf_generator._COVER_MOTIF_TRIANGLES``), built here as PowerPoint
+        freeform shapes from the same traced point lists (converted from
+        PDF points to inches) rather than python-pptx's built-in autoshapes,
+        so the PDF and PPTX covers show the identical graphic."""
+        from app.reporting.generators.pdf_generator import _COVER_MOTIF_TRIANGLES
+        RGB = self._RGBColor
+        pt_to_in = 1 / 72.0
+        emu_per_in = 914400
+        for hue_name, points in _COVER_MOTIF_TRIANGLES:
+            start = points[0]
+            builder = slide.shapes.build_freeform(
+                start[0] * pt_to_in, start[1] * pt_to_in, scale=emu_per_in)
+            builder.add_line_segments(
+                [(x * pt_to_in, y * pt_to_in) for x, y in points[1:]], close=True)
+            shp = builder.convert_to_shape()
+            shp.fill.solid()
+            shp.fill.fore_color.rgb = RGB.from_string(_hx(PALETTE[hue_name]))
+            # Same-color hairline stroke (not "no line") -- insurance against
+            # a sub-point seam between facets meeting at a shared vertex,
+            # without visibly changing the shape.
+            shp.line.color.rgb = RGB.from_string(_hx(PALETTE[hue_name]))
+            shp.line.width = self._Pt(0.75)
+            shp.shadow.inherit = False
 
     def _points(self, slide, top_in: float, items: list[dict]) -> float:
         IN, Pt, RGB = self._Inches, self._Pt, self._RGBColor
@@ -625,19 +728,79 @@ class PptxReportGenerator:
                     run.font.size, run.font.name = Pt(9.5), _FONT_BODY
                     run.font.color.rgb = RGB.from_string(_hx(PALETTE["ink"]))
 
-    def _kv_table(self, slide, top_in: float, rows: list[list[str]]) -> None:
-        IN = self._Inches
-        n = len(rows) + 1
-        gframe = slide.shapes.add_table(n, 2, IN(_MARGIN_IN), IN(top_in), IN(6.0), IN(0.42 * n))
-        table = gframe.table
-        table.columns[0].width, table.columns[1].width = IN(2.6), IN(3.4)
-        self._style_table(table, ["Metric", "Value"], rows)
-
     def _brand_table(self, slide, top_in: float, brands: list) -> None:
         IN = self._Inches
         head = ["Brand", "Mentions", "SoV %", "Net sent.", "Pos %", "Neg %", "Rating"]
         rows = [[b.brand, b.mentions, b.share_of_voice_pct, b.net_sentiment,
                 b.positive_pct, b.negative_pct, b.average_rating] for b in brands]
+        n = len(rows) + 1
+        gframe = slide.shapes.add_table(n, len(head), IN(_MARGIN_IN), IN(top_in),
+                                        IN(_CONTENT_W_IN), IN(0.4 * n))
+        self._style_table(gframe.table, head, rows)
+
+    def _channel_table(self, slide, top_in: float, channels: list) -> None:
+        IN = self._Inches
+        head = ["Platform", "Posts", "Share %", "Likes", "Comments", "Shares", "Net sent."]
+        rows = [[c.platform, c.posts, c.share_of_posts_pct, c.likes, c.comments,
+                c.shares, c.net_sentiment] for c in channels]
+        n = len(rows) + 1
+        gframe = slide.shapes.add_table(n, len(head), IN(_MARGIN_IN), IN(top_in),
+                                        IN(_CONTENT_W_IN), IN(0.4 * n))
+        self._style_table(gframe.table, head, rows)
+
+    def _influencer_tier_table(self, slide, top_in: float, tiers: list) -> None:
+        IN = self._Inches
+        head = ["Tier", "Posts", "Total followers", "Net sentiment"]
+        rows = [[m.tier, m.posts, m.total_followers, m.net_sentiment] for m in tiers]
+        n = len(rows) + 1
+        gframe = slide.shapes.add_table(n, len(head), IN(_MARGIN_IN), IN(top_in),
+                                        IN(_CONTENT_W_IN), IN(0.4 * n))
+        self._style_table(gframe.table, head, rows)
+
+    def _promotion_table(self, slide, top_in: float, promotions: list) -> None:
+        IN = self._Inches
+        head = ["Promotion type", "Products", "Reviews", "Avg. discount %", "Net sentiment"]
+        rows = [[p.promotion_type, p.product_count, p.review_count,
+                p.average_discount_pct, p.net_sentiment] for p in promotions]
+        n = len(rows) + 1
+        gframe = slide.shapes.add_table(n, len(head), IN(_MARGIN_IN), IN(top_in),
+                                        IN(_CONTENT_W_IN), IN(0.4 * n))
+        self._style_table(gframe.table, head, rows)
+
+    def _aftersales_table(self, slide, top_in: float, rows_in: list) -> None:
+        IN = self._Inches
+        head = ["Theme", "Mentions", "Negative share %", "Net sentiment"]
+        rows = [[m.category, m.mentions, m.negative_share_pct, m.net_sentiment] for m in rows_in]
+        n = len(rows) + 1
+        gframe = slide.shapes.add_table(n, len(head), IN(_MARGIN_IN), IN(top_in),
+                                        IN(_CONTENT_W_IN), IN(0.4 * n))
+        self._style_table(gframe.table, head, rows)
+
+    def _whitespace_table(self, slide, top_in: float, gaps: list) -> None:
+        IN = self._Inches
+        head = ["Theme", "Client net sent.", "Competitor net sent.", "Gap score"]
+        rows = [[g.theme, g.client_net_sentiment, g.competitor_net_sentiment, g.gap_score]
+                for g in gaps]
+        n = len(rows) + 1
+        gframe = slide.shapes.add_table(n, len(head), IN(_MARGIN_IN), IN(top_in),
+                                        IN(_CONTENT_W_IN), IN(0.4 * n))
+        self._style_table(gframe.table, head, rows)
+
+    def _outlook_table(self, slide, top_in: float, points: list) -> None:
+        IN = self._Inches
+        head = ["Dimension", "Method", "Projected value", "Trailing delta %", "Zone"]
+        rows = [[p.dimension, p.method, p.projected_value, p.trailing_delta_pct, p.zone]
+                for p in points]
+        n = len(rows) + 1
+        gframe = slide.shapes.add_table(n, len(head), IN(_MARGIN_IN), IN(top_in),
+                                        IN(_CONTENT_W_IN), IN(0.4 * n))
+        self._style_table(gframe.table, head, rows)
+
+    def _media_source_table(self, slide, top_in: float, by_source: list) -> None:
+        IN = self._Inches
+        head = ["Source", "Mentions", "Share %", "Net sentiment"]
+        rows = [[s.source_name, s.mentions, s.share_of_mentions_pct, s.net_sentiment]
+                for s in by_source]
         n = len(rows) + 1
         gframe = slide.shapes.add_table(n, len(head), IN(_MARGIN_IN), IN(top_in),
                                         IN(_CONTENT_W_IN), IN(0.4 * n))
