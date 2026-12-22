@@ -3,6 +3,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
+from pymongo import ReturnDocument
+
 from app.core.config import settings
 from app.schemas.scraping import JobStatus
 from app.storage import local_state
@@ -31,6 +33,16 @@ class JobRepository:
             "exports": None,
             "execution_meta": None,
             "error": None,
+            # Self-healing bookkeeping (see app.orchestrator.recovery):
+            # last_heartbeat_at is updated by IncrementalStore while a job is
+            # running; execution_version is bumped each time the recovery
+            # task redispatches an abandoned job, guarding the original
+            # attempt's late final-status write via
+            # mark_status_if_current_version; recovery_count bounds how many
+            # times that can happen before the job is given up on.
+            "last_heartbeat_at": None,
+            "execution_version": 1,
+            "recovery_count": 0,
         }
         if not settings.use_mongodb:
             local_state.job_put(doc)
@@ -51,6 +63,45 @@ class JobRepository:
 
     async def mark_status(self, job_id: str, status: JobStatus, **extra: Any) -> None:
         await self.update(job_id, status=status.value, **extra)
+
+    async def heartbeat(self, job_id: str) -> None:
+        """Liveness signal written periodically while a job is running (see
+        IncrementalStore.product_scraped) -- the recovery task uses staleness
+        of this field, not just status/started_at, to tell "still working"
+        apart from "abandoned"."""
+        await self.update(job_id, last_heartbeat_at=_now())
+
+    async def bump_execution_version(self, job_id: str) -> int:
+        """Called by the recovery task right before redispatching an
+        abandoned job. Returns the new version. The original (abandoned)
+        attempt's eventual `mark_status_if_current_version` call then becomes
+        a no-op, so a stale worker finishing late can't clobber the
+        redispatched attempt's result."""
+        if not settings.use_mongodb:
+            doc = local_state.job_get(job_id) or {}
+            new_version = int(doc.get("execution_version") or 1) + 1
+            local_state.job_update(job_id, {"execution_version": new_version})
+            return new_version
+        doc = await self._col.find_one_and_update(
+            {"job_id": job_id}, {"$inc": {"execution_version": 1}},
+            return_document=ReturnDocument.AFTER, projection={"execution_version": 1},
+        )
+        return (doc or {}).get("execution_version", 1)
+
+    async def mark_status_if_current_version(
+        self, job_id: str, expected_version: int, status: JobStatus, **extra: Any
+    ) -> bool:
+        """Like mark_status, but only applies while execution_version still
+        equals ``expected_version`` -- guards the final/terminal write of one
+        execution attempt against a concurrently-redispatched newer attempt.
+        Returns whether the write was applied."""
+        fields = {"status": status.value, **extra}
+        if not settings.use_mongodb:
+            return local_state.job_update_if_version(job_id, expected_version, fields)
+        result = await self._col.update_one(
+            {"job_id": job_id, "execution_version": expected_version}, {"$set": fields}
+        )
+        return result.matched_count > 0
 
     async def list_by_status(self, statuses: set[str]) -> list[dict]:
         if not settings.use_mongodb:

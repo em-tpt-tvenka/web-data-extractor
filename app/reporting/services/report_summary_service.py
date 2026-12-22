@@ -14,26 +14,35 @@ from app.core.config import settings
 from app.core.logging import get_logger
 from app.reporting import AGGREGATION_VERSION
 from app.reporting.analytics import (
+    aftersales_analytics,
     availability_analytics,
     brand_analytics,
     competitor_analytics,
     complaint_analytics,
+    engagement_analytics,
+    influencer_analytics,
     kpi_calculator,
+    media_voice_analytics,
+    outlook_analytics,
     pricing_analytics,
+    promotion_analytics,
     risk_detection,
     seller_analytics,
     sentiment_analytics,
     topic_analytics,
     trend_analytics,
+    whitespace_analytics,
 )
 from app.reporting.constants import PRICING_SUMMARY_TYPES, UNSUPPORTED_SECTIONS
 from app.reporting.repositories.indexes import ensure_reporting_indexes
+from app.reporting.repositories.news_repository import NewsRepository
 from app.reporting.repositories.summary_repository import SummaryRepository
 from app.reporting.schemas.report_metrics import DataCoverage, DataQuality
 from app.reporting.schemas.report_request import SummaryFiltersIn
 from app.reporting.schemas.report_summary import ReportSummary, SummaryFilters
 from app.reporting.services.price_data_service import PriceDataBundle, PriceDataService
 from app.reporting.services.report_data_service import DataBundle, ReportDataService
+from app.reporting.services.social_data_service import SocialDataBundle, SocialDataService
 from app.reporting.utils.evidence_selector import select_evidence
 from app.reporting.utils.report_helpers import now_iso
 
@@ -45,10 +54,21 @@ def _summary_key(filters: SummaryFiltersIn, summary_type: str, snapshot: str) ->
     return "key:" + hashlib.sha256(basis.encode()).hexdigest()[:32]
 
 
+def _news_signature(mentions: list[dict]) -> str:
+    """Lightweight snapshot signature for news_mentions -- no separate
+    repository/service split for this single-collection domain, so this
+    mirrors DataBundle/SocialDataBundle's snapshot_signature inline instead
+    of via a dedicated bundle dataclass."""
+    dates = sorted(str(m.get("date") or "") for m in mentions)
+    return f"news:{len(mentions)}:{dates[-1] if dates else ''}"
+
+
 class ReportSummaryService:
     def __init__(self) -> None:
         self.data = ReportDataService()
         self.price_data = PriceDataService()
+        self.social_data = SocialDataService()
+        self.news = NewsRepository()
         self.repo = SummaryRepository()
 
     async def get_or_create(
@@ -62,7 +82,15 @@ class ReportSummaryService:
         await ensure_reporting_indexes()
         is_pricing = summary_type in PRICING_SUMMARY_TYPES
         bundle = await (self.price_data.fetch(filters) if is_pricing else self.data.fetch(filters))
-        key = _summary_key(filters, summary_type, bundle.snapshot_signature)
+        # Social/news data augment the review-domain summary only -- neither
+        # is a separate summary_type, just extra sections on the same report.
+        social_bundle = SocialDataBundle() if is_pricing else await self.social_data.fetch(filters)
+        news_mentions = [] if is_pricing else await self.news.fetch(filters)
+        snapshot = (
+            f"{bundle.snapshot_signature}|{social_bundle.snapshot_signature}|"
+            f"{_news_signature(news_mentions)}"
+        )
+        key = _summary_key(filters, summary_type, snapshot)
 
         if allow_reuse and settings.report_reuse_summaries:
             existing = await self.repo.find_reusable(key, filters.tenant_id, filters.project_id)
@@ -71,7 +99,7 @@ class ReportSummaryService:
                 return ReportSummary.model_validate(existing), True
 
         summary = (self._build_pricing(filters, summary_type, bundle, key) if is_pricing
-                   else self._build(filters, summary_type, bundle, key))
+                   else self._build(filters, summary_type, bundle, social_bundle, news_mentions, key))
         await self.repo.save(summary)
         _log.info("event=summary_created summary_id=%s reviews=%d products=%d",
                   summary.id, summary.data_coverage.total_reviews, summary.data_coverage.total_products)
@@ -144,9 +172,12 @@ class ReportSummaryService:
     # ── assembly ────────────────────────────────────────────────────────────
 
     def _build(
-        self, filters: SummaryFiltersIn, summary_type: str, bundle: DataBundle, key: str
+        self, filters: SummaryFiltersIn, summary_type: str,
+        bundle: DataBundle, social_bundle: SocialDataBundle,
+        news_mentions: list[dict], key: str,
     ) -> ReportSummary:
         reviews = bundle.reviews
+        posts = social_bundle.posts
 
         coverage = kpi_calculator.data_coverage(reviews, bundle.product_count)
         quality = kpi_calculator.data_quality(reviews)
@@ -166,10 +197,48 @@ class ReportSummaryService:
         trends, trend_idx = trend_analytics.monthly_trends(reviews)
         comp_insights = competitor_analytics.competitive_insights(brands)
 
+        engagement, engagement_idx = engagement_analytics.engagement_summary(posts)
+        channels, channel_idx = engagement_analytics.channel_summary(posts)
+        influencer, influencer_idx = influencer_analytics.influencer_summary(posts)
+        promotions, promotion_idx = promotion_analytics.promotion_summary(reviews)
+        aftersales, aftersales_idx = aftersales_analytics.aftersales_summary(reviews)
+        outlook, outlook_idx = outlook_analytics.outlook_summary(
+            trends,
+            min_points=settings.outlook_min_points,
+            window=settings.outlook_window,
+            watch_drop_pct=settings.outlook_watch_drop_pct,
+            monitor_drop_pct=settings.outlook_monitor_drop_pct,
+            escalate_drop_pct=settings.outlook_escalate_drop_pct,
+        )
+        media, media_idx = media_voice_analytics.media_voice_summary(news_mentions)
+
+        unsupported_sections = dict(UNSUPPORTED_SECTIONS)
+        # Competitive white space needs exactly one brand in scope to name a
+        # "client" vs. "competitors" -- otherwise it can't be inferred, so the
+        # section is skipped rather than guessed.
+        whitespace: list = []
+        whitespace_idx: dict = {}
+        if len(filters.brands) == 1:
+            whitespace, whitespace_idx = whitespace_analytics.competitive_white_space(
+                reviews,
+                client_brand=filters.brands[0],
+                competitor_sentiment_threshold=settings.whitespace_competitor_sentiment_threshold,
+                client_sentiment_threshold=settings.whitespace_client_sentiment_threshold,
+                min_volume=settings.whitespace_min_volume,
+            )
+        else:
+            unsupported_sections["competitive_white_space"] = (
+                "requires exactly one brand in scope to infer the client brand "
+                f"(got {len(filters.brands)})"
+            )
+
         metric_index: dict = {}
         metric_index.update(kpi_calculator.metric_index(coverage, sentiment))
         for frag in (brand_idx, topic_idx, complaint_idx, risk_idx,
-                     platform_idx, product_idx, trend_idx):
+                     platform_idx, product_idx, trend_idx,
+                     engagement_idx, channel_idx, influencer_idx,
+                     promotion_idx, aftersales_idx, whitespace_idx, outlook_idx,
+                     media_idx):
             metric_index.update(frag)
 
         evidence = select_evidence(reviews, settings.report_evidence_per_section)
@@ -201,13 +270,26 @@ class ReportSummaryService:
             product_summary=product_metrics,
             monthly_trends=trends,
             competitive_insights=comp_insights,
+            engagement_summary=engagement,
+            channel_summary=channels,
+            influencer_summary=influencer,
+            promotion_summary=promotions,
+            aftersales_summary=aftersales,
+            whitespace_summary=whitespace,
+            outlook_summary=outlook,
+            media_summary=media,
             metric_index=metric_index,
             evidence=evidence,
-            unsupported_sections=dict(UNSUPPORTED_SECTIONS),
+            unsupported_sections=unsupported_sections,
             source_metadata={
-                "source_collections": ["reviews", "products"],
+                "source_collections": [
+                    "reviews", "products",
+                    "instagram_posts", "twitter_posts", "youtube_videos",
+                    "news_mentions",
+                ],
                 "aggregation_version": AGGREGATION_VERSION,
                 "snapshot": bundle.snapshot_meta,
+                "social_snapshot": social_bundle.snapshot_meta,
             },
             created_at=now,
             updated_at=now,

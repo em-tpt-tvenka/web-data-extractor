@@ -192,8 +192,10 @@ class ReportService:
 
         charts: dict[str, bytes] = {}
         if {OutputFormat.pdf.value, OutputFormat.pptx.value} & formats:
+            is_pricing = request.summary_type.value in PRICING_SUMMARY_TYPES
+            chart_fn = ChartGenerator().build_pricing if is_pricing else ChartGenerator().build_all
             try:
-                charts = await asyncio.to_thread(ChartGenerator().build_all, summary)
+                charts = await asyncio.to_thread(chart_fn, summary)
             except Exception as exc:  # pragma: no cover
                 _log.warning("event=charts_failed report_id=%s error=%s", report_id, exc)
 

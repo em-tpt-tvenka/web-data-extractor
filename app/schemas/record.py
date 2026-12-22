@@ -244,7 +244,7 @@ def project_standard_social_record(data: dict[str, Any]) -> dict[str, Any]:
 # out the social-only fields below - they are always empty there (no likes,
 # shares, reposts, views, followers, hashtags or @mentions on a product page).
 SOCIAL_PLATFORMS = frozenset({"instagram", "facebook", "youtube", "x", "twitter", "tiktok",
-                              "linkedin", "reddit"})
+                              "linkedin", "reddit", "google_news"})
 SOCIAL_ONLY_FIELDS: tuple[tuple[str, str], ...] = (
     ("metrics", "engagement"),
     ("metrics", "author_followers"),

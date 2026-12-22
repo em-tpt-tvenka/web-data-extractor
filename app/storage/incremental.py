@@ -33,6 +33,8 @@ class IncrementalStore:
         batch_size: int = 500,
         resume_hours: float = 24.0,
         queue_maxsize: int = 50,
+        job_repo=None,
+        heartbeat_min_interval_seconds: float = 15.0,
     ) -> None:
         self.adapter, self.request, self.run_id = adapter, request, run_id
         self.db = db
@@ -51,6 +53,14 @@ class IncrementalStore:
         # awaits a full queue) instead of letting memory grow without limit.
         self._queue: asyncio.Queue = asyncio.Queue(maxsize=max(1, queue_maxsize))
         self._writer: asyncio.Task | None = None
+        # Liveness signal for app.orchestrator.recovery's stuck-job watchdog --
+        # updated here (one per-product hook already called by every
+        # incremental-capable platform engine) rather than threading a new
+        # polling loop through each one individually. Throttled: a job with
+        # many fast products shouldn't write a heartbeat on every single one.
+        self._job_repo = job_repo
+        self._heartbeat_min_interval = heartbeat_min_interval_seconds
+        self._last_heartbeat: datetime | None = None
 
     # ── lifecycle ───────────────────────────────────────────────────────
 
@@ -125,6 +135,20 @@ class IncrementalStore:
             self.adapter.to_records, ScrapeResult(raw_products=[model]), self.request, self.run_id)
         self.mapped[self._model_key(model)] = records  # reused by the orchestrator instead of mapping twice
         await self._queue.put((platform, model, records))
+        await self._maybe_heartbeat()
+
+    async def _maybe_heartbeat(self) -> None:
+        if self._job_repo is None:
+            return
+        now = _now()
+        if (self._last_heartbeat is not None
+                and (now - self._last_heartbeat).total_seconds() < self._heartbeat_min_interval):
+            return
+        self._last_heartbeat = now
+        try:
+            await self._job_repo.heartbeat(self.run_id)
+        except Exception as exc:  # heartbeat is observability, never a reason to fail the scrape
+            _log.warning("event=heartbeat_failed job_id=%s error=%s", self.run_id, exc)
 
     def records_for(self, models: list[dict]) -> tuple[list[SocialMentionRecord], list[dict]]:
         """Records already mapped for ``models``, and the models still to map."""

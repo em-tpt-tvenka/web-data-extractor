@@ -210,6 +210,22 @@ class Settings(BaseSettings):
     job_auto_retry_max: int = 2
     job_auto_retry_backoff_seconds: float = 30.0
 
+    # Self-healing job recovery (app.orchestrator.recovery, beat-scheduled
+    # every 60s) -- redispatches a job abandoned by a dead/stale worker
+    # instead of leaving it stuck at queued/running forever.
+    job_queued_timeout_minutes: float = 5.0
+    job_heartbeat_timeout_minutes: float = 10.0
+    job_max_recoveries: int = 2
+    # How often IncrementalStore writes a liveness heartbeat while a job runs
+    # (throttled so a fast multi-product job doesn't write one per product).
+    job_heartbeat_min_interval_seconds: float = 15.0
+    # Celery task_time_limit/task_soft_time_limit -- generous because a real
+    # scrape (e.g. Alibaba, many products x reviews) can run 20+ minutes;
+    # this is a last-resort kill for a truly hung task, not a normal job
+    # duration bound.
+    job_hard_time_limit_seconds: int = 3600
+    job_soft_time_limit_seconds: int = 3300
+
     # Grace period for in-flight inline jobs to finish before shutdown kills them.
     shutdown_drain_seconds: float = 60.0
 
@@ -282,6 +298,24 @@ class Settings(BaseSettings):
     risk_negative_share_threshold: float = 55.0
     risk_min_volume: int = 10
 
+    # Competitive white-space (app/reporting/analytics/whitespace_analytics.py):
+    # a theme is flagged when competitors' net_sentiment is at/above the first
+    # threshold while the client brand's is at/below the second, over at least
+    # whitespace_min_volume competitor mentions.
+    whitespace_competitor_sentiment_threshold: float = 10.0
+    whitespace_client_sentiment_threshold: float = 0.0
+    whitespace_min_volume: int = 5
+
+    # Next-period outlook (app/reporting/analytics/outlook_analytics.py): a
+    # trailing average of the last outlook_window period-over-period deltas,
+    # not a statistical forecast. Drop-pct thresholds are negative (a bigger
+    # magnitude drop escalates further).
+    outlook_min_points: int = 3
+    outlook_window: int = 3
+    outlook_watch_drop_pct: float = -5.0
+    outlook_monitor_drop_pct: float = -10.0
+    outlook_escalate_drop_pct: float = -20.0
+
     llm_provider: str = "fallback"
     llm_timeout: int = 120
     llm_max_retries: int = 3
@@ -326,6 +360,18 @@ class Settings(BaseSettings):
     # solving. None = follow browser_headless. A request can override it with
     # platform_options.youtube.headless.
     youtube_headless: bool | None = True
+
+    # ── Google News RSS (media/news voice section) ─────────────────────────
+    # Public feed, no login/API key. None = no limit: every article the feed
+    # returns in the job's date range is kept.
+    google_news_max_articles: int | None = None
+    google_news_language: str = "en"
+    google_news_country: str = "US"
+    google_news_timeout_seconds: float = 20.0
+    # Comma-separated "brand" or "brand:keyword" pairs the daily beat task
+    # (jobs.refresh_tracked_news) turns into one google_news job each, e.g.
+    # "Acme,Acme:warranty,Globex". Empty = the beat task does nothing.
+    google_news_tracked_brands: str = ""
 
     def profile_for(self, platform: str) -> str:
         return str(Path(self.profile_base_dir) / platform)

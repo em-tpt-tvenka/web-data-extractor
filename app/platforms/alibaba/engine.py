@@ -666,6 +666,31 @@ class AlibabaEngine:
             pass
         return False
 
+    async def _has_captcha_via_request(self, ctx, url: str) -> bool:
+        """Same classification ``_has_captcha`` does, but via a context-level
+        HTTP fetch (``ctx.request``, reusing the browser context's cookies)
+        instead of a ``Page`` -- no tab is opened or navigated. Used to poll
+        for clearance from ``alibaba.login_flow`` without opening a second
+        tab on the same origin/session as the human's own verification tab:
+        a background tab repeatedly navigating the exact URL the human is
+        mid-solve on was observed to make Alibaba's own anti-bot JS reload
+        that human-facing tab too (most likely a same-origin "another tab
+        just hit this challenge" signal), resetting their progress. A plain
+        HTTP fetch has no page/tab lifecycle at all, so it can't trigger
+        that. Weaker than ``_has_captcha`` (no DOM/JS-visible state, e.g. the
+        ``punish-component`` element or ``window._config_.action``), but
+        those are redundant with the URL/body-text markers for this
+        platform's challenges -- good enough for a polling check. A failed
+        fetch (timeout, network error) is left for the caller to handle --
+        same as a failed ``page.goto()`` in the previous navigation-based
+        poll, it means "inconclusive", never "cleared" or "still blocked"."""
+        resp = await ctx.request.get(url, timeout=20_000)
+        text = await resp.text()
+        return access_challenge.classify_response(
+            text, status=resp.status, url=resp.url,
+            extra_captcha_url=_EXTRA_CAPTCHA_URL, extra_captcha=_EXTRA_CAPTCHA_TEXT,
+        ).status is access_challenge.AccessStatus.CAPTCHA
+
     async def _wait_for_captcha_clear(self, page) -> None:
         if not await self._has_captcha(page):
             return

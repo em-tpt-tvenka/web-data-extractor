@@ -38,6 +38,12 @@ local_data/.*_ids.json
 
 .idea/
 
+# Local runtime logs / celery beat schedule db
+*.log
+celerybeat-schedule
+celerybeat-schedule-shm
+celerybeat-schedule-wal
+
 # Frontend (frontend/)
 frontend/node_modules/
 frontend/dist/

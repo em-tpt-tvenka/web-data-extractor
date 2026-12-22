@@ -144,7 +144,9 @@ class Orchestrator:
         self.provisioning = ProvisioningRepository()
         self.collections = CollectionsRepository()
 
-    async def _safe_mark_status(self, job_id: str, status: JobStatus, **extra) -> None:
+    async def _safe_mark_status(
+        self, job_id: str, status: JobStatus, *, expected_version: int | None = None, **extra
+    ) -> None:
         """mark_status that never raises. A status *write* can fail for the
         same transient reason (e.g. a DB outage) that triggered this call in
         the first place; letting that escape would crash the retry loop
@@ -155,12 +157,28 @@ class Orchestrator:
         access_restricted/network_error) is nobody else's responsibility to
         retry -- once run_job's own loop gives up, this is the last chance to
         record the outcome -- so it gets its own short retry-with-backoff
-        before being logged and dropped."""
+        before being logged and dropped.
+
+        ``expected_version``, when given, guards the write with
+        JobRepository.mark_status_if_current_version: if the recovery task
+        has since bumped execution_version (it decided this attempt was
+        abandoned and redispatched a newer one), this attempt's own late
+        terminal write becomes a no-op instead of clobbering the newer
+        attempt's result."""
         attempts = 5 if status in TERMINAL_JOB_STATUSES else 1
         wait = 5.0
         for attempt in range(1, attempts + 1):
             try:
-                await self.jobs.mark_status(job_id, status, **extra)
+                if expected_version is None:
+                    await self.jobs.mark_status(job_id, status, **extra)
+                else:
+                    applied = await self.jobs.mark_status_if_current_version(
+                        job_id, expected_version, status, **extra)
+                    if not applied:
+                        _log.warning(
+                            "event=mark_status_stale_version job_id=%s status=%s "
+                            "expected_version=%d -- a newer attempt already owns this job",
+                            job_id, status.value, expected_version)
                 return
             except Exception:
                 if attempt >= attempts:
@@ -195,10 +213,27 @@ class Orchestrator:
             # which will re-fetch and handle it the same way any other
             # transient failure is handled.
             _log.warning("event=job_lookup_failed job_id=%s error=%s", job_id, exc)
-            job = "unknown"
+            job = None
         if job is None:
+            # Either a transient read failure, or this worker process is
+            # reading a different/stale MongoDB than the one the job was
+            # created in (see app/core/config.py's .env-precedence note --
+            # this is exactly the "job_missing" incident that used to leave
+            # a job stuck at `queued` forever with no visible error). Don't
+            # silently no-op: fall through into the normal attempt loop so
+            # _run_job_once's own re-fetch raises a proper ScrapingError that
+            # gets logged, retried, and eventually marked terminal the same
+            # way any other failure is -- instead of returning here with
+            # nothing but a one-line warning. If this process genuinely can't
+            # see the job's database, every write below is a no-op there too
+            # (nothing to update) -- that's an inherent limit of fixing a
+            # config-drift bug from inside the misconfigured process itself;
+            # the actual recovery for that case is app.orchestrator.recovery's
+            # beat task, running on whichever worker is correctly configured.
             _log.warning("event=job_missing job_id=%s", job_id)
-            return
+            execution_version = None
+        else:
+            execution_version = job.get("execution_version", 1)
 
         await self._safe_mark_status(job_id, JobStatus.running, started_at=_now())
 
@@ -212,16 +247,18 @@ class Orchestrator:
                 await clear_cancel_request(job_id)
                 _log.info("event=job_cancelled job_id=%s attempt=%d/%d", job_id, attempt, max_attempts)
                 await self._safe_mark_status(job_id, JobStatus.cancelled, finished_at=_now(),
-                                             error="cancelled by request")
+                                             error="cancelled by request",
+                                             expected_version=execution_version)
                 return
             try:
-                await self._run_job_once(job_id)
+                await self._run_job_once(job_id, expected_version=execution_version)
                 return
             except (_JobCancelled, JobCancelledError):
                 await clear_cancel_request(job_id)
                 _log.info("event=job_cancelled job_id=%s attempt=%d/%d", job_id, attempt, max_attempts)
                 await self._safe_mark_status(job_id, JobStatus.cancelled, finished_at=_now(),
-                                             error="cancelled by request")
+                                             error="cancelled by request",
+                                             expected_version=execution_version)
                 return
             except Exception as exc:
                 _log.exception("event=job_attempt_failed job_id=%s attempt=%d/%d", job_id, attempt, max_attempts)
@@ -238,6 +275,7 @@ class Orchestrator:
                                                         "gave_up_reason": "non_retryable" if non_retryable
                                                         else "max_attempts_reached"},
                                         "failure_category": failure_category},
+                        expected_version=execution_version,
                     )
                     return
                 wait = settings.job_auto_retry_backoff_seconds * (2 ** (attempt - 1))
@@ -248,7 +286,7 @@ class Orchestrator:
                                                                             "history": retry_history}})
                 await asyncio.sleep(wait)
 
-    async def _run_job_once(self, job_id: str) -> None:
+    async def _run_job_once(self, job_id: str, *, expected_version: int | None = None) -> None:
         """One attempt. Raises on failure -- the caller (run_job) owns
         deciding whether to retry and marking the job's terminal status."""
         job = await self.jobs.get(job_id)
@@ -405,8 +443,8 @@ class Orchestrator:
                          "challenge_ids=%s", job_id, final_status.value,
                          [c.challenge_id for c in unresolved])
 
-        await self.jobs.mark_status(
-            job_id, final_status, finished_at=_now(),
+        final_fields = dict(
+            finished_at=_now(),
             products_scraped=len(result.raw_products),
             records_written=written, quality=summary, exports=exports,
             # Clears any `error` left over from an earlier failed attempt of
@@ -422,6 +460,18 @@ class Orchestrator:
                             "unresolved_challenge_ids": [c.challenge_id for c in unresolved] or None},
             collections=collections,
         )
+        if expected_version is None:
+            await self.jobs.mark_status(job_id, final_status, **final_fields)
+        else:
+            applied = await self.jobs.mark_status_if_current_version(
+                job_id, expected_version, final_status, **final_fields)
+            if not applied:
+                _log.warning(
+                    "event=job_completed_but_stale_version job_id=%s expected_version=%d -- "
+                    "recovery already redispatched this job under a newer attempt; "
+                    "this attempt's completed work was still written to the data "
+                    "collections above, only the job status write was discarded",
+                    job_id, expected_version)
         _log.info("event=job_completed job_id=%s status=%s products=%d records=%d",
                   job_id, final_status.value, len(result.raw_products), written)
 
@@ -439,6 +489,7 @@ class Orchestrator:
             collections_repo=self.collections, assign_identity=self._assign_identity,
             batch_size=settings.storage_batch_size, resume_hours=settings.resume_completed_within_hours,
             queue_maxsize=settings.storage_queue_maxsize,
+            job_repo=self.jobs, heartbeat_min_interval_seconds=settings.job_heartbeat_min_interval_seconds,
         )
         try:
             await store.start()

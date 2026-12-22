@@ -181,3 +181,138 @@ class SellerMetric(BaseModel):
     average_price: float | None = None
     price_competitiveness_pct: float | None = None  # vs. the group average; negative = cheaper
     seller_rating: float | None = None
+
+
+class EngagementSummary(BaseModel):
+    """Aggregate social engagement across instagram_posts/twitter_posts/
+    youtube_videos -- metric_index prefix "engagement.*"."""
+    model_config = _cfg
+    total_posts: int = 0
+    total_likes: int = 0
+    total_comments: int = 0
+    total_shares: int = 0
+    total_views: int = 0
+    average_engagement_per_post: float = 0.0
+    engagement_rate_pct: float | None = None  # (likes+comments+shares) / views, when views known
+
+
+class ChannelMetric(BaseModel):
+    """One social platform's channel mix -- metric_index prefix
+    "channel.{platform}.*"."""
+    model_config = _cfg
+    platform: str
+    posts: int = 0
+    share_of_posts_pct: float = 0.0
+    likes: int = 0
+    comments: int = 0
+    shares: int = 0
+    net_sentiment: float = 0.0
+    average_engagement_per_post: float = 0.0
+
+
+class InfluencerMetric(BaseModel):
+    """One influencer tier's reach/sentiment -- rolled up into
+    InfluencerSummary.by_tier. metric_index prefix "influencer.*"."""
+    model_config = _cfg
+    tier: str  # nano | micro | mid | macro | mega | unknown
+    posts: int = 0
+    total_followers: int = 0
+    net_sentiment: float = 0.0
+
+
+class InfluencerSummary(BaseModel):
+    model_config = _cfg
+    influencer_posts: int = 0
+    influencer_share_pct: float = 0.0
+    verified_posts: int = 0
+    verified_share_pct: float = 0.0
+    by_tier: list[InfluencerMetric] = Field(default_factory=list)
+
+
+class PromotionMetric(BaseModel):
+    """One promotion/campaign type observed on scraped products --
+    metric_index prefix "promotion.{type}.*"."""
+    model_config = _cfg
+    promotion_type: str
+    product_count: int = 0
+    review_count: int = 0
+    average_discount_pct: float | None = None
+    net_sentiment: float = 0.0
+
+
+class AfterSalesMetric(BaseModel):
+    """Proxy for after-sales experience, derived from the existing review
+    taxonomy's "After-sales" theme (installation/repair/spares/warranty).
+    Never real returns/RMA data -- always labeled as such."""
+    model_config = _cfg
+    category: str  # installation | repair | spares | warranty | other
+    mentions: int = 0
+    negative_share_pct: float = 0.0
+    net_sentiment: float = 0.0
+    is_proxy_metric: bool = True
+    proxy_note: str = (
+        "Derived from review text mentioning after-sales themes "
+        "(installation/repair/spares/warranty); not sourced from real "
+        "returns, RMA, or service-ticket data."
+    )
+
+
+class WhiteSpaceGap(BaseModel):
+    """One brand x theme cross-tab cell flagged as competitive white space
+    (a theme the client brand under-addresses relative to competitors) --
+    metric_index prefix "whitespace.*"."""
+    model_config = _cfg
+    theme: str
+    category: str
+    client_brand: str
+    client_mentions: int = 0
+    client_net_sentiment: float = 0.0
+    competitor_mentions: int = 0
+    competitor_net_sentiment: float = 0.0
+    gap_score: float = 0.0
+    rationale: str = ""
+
+
+class OutlookPoint(BaseModel):
+    """One trailing-average-of-deltas projection point. Indicative only --
+    not a statistical regression or forecast model."""
+    model_config = _cfg
+    dimension: str  # e.g. "net_sentiment", "reviews"
+    period: str | None = None  # next projected period label, when derivable
+    projected_value: float | None = None
+    trailing_delta_pct: float | None = None
+    method: str = "trailing_average"  # trailing_average | insufficient_data
+    zone: str = "stable"  # stable | watch | monitor | escalate
+    note: str = ""
+
+
+class OutlookSummary(BaseModel):
+    model_config = _cfg
+    points: list[OutlookPoint] = Field(default_factory=list)
+    caveat: str = (
+        "Indicative only: a trailing average of recent period-over-period "
+        "changes, not a statistical forecast or regression model."
+    )
+
+
+class MediaSourceMetric(BaseModel):
+    """One news publication's share of coverage -- rolled up into
+    MediaVoiceSummary.by_source. metric_index prefix "media.*"."""
+    model_config = _cfg
+    source_name: str
+    mentions: int = 0
+    share_of_mentions_pct: float = 0.0
+    net_sentiment: float = 0.0
+
+
+class MediaVoiceSummary(BaseModel):
+    """Google News RSS coverage volume, sentiment split and per-source
+    breakdown -- metric_index prefix "media.*"."""
+    model_config = _cfg
+    total_mentions: int = 0
+    net_sentiment: float = 0.0
+    positive_pct: float = 0.0
+    negative_pct: float = 0.0
+    top_keyword: str | None = None
+    top_keyword_mentions: int = 0
+    by_source: list[MediaSourceMetric] = Field(default_factory=list)

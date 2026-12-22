@@ -24,6 +24,7 @@ SOCIAL_USERS = "social_users"
 # indexes since they're already live, same as YOUTUBE_VIDEOS/YOUTUBE_COMMENTS.
 INSTAGRAM_POSTS, INSTAGRAM_COMMENTS = "instagram_posts", "instagram_comments"
 TWITTER_POSTS, TWITTER_COMMENTS = "twitter_posts", "twitter_comments"
+NEWS_MENTIONS = "news_mentions"
 
 # A product/retailer scraped repeatedly over a long operational lifetime
 # would otherwise grow this array forever; it's provenance/audit-trail only
@@ -97,6 +98,13 @@ _INDEXES = {
     TWITTER_COMMENTS: [
         ([("post_id", ASCENDING), ("comment_id", ASCENDING)], {"unique": True, "name": "uq_twitter_comment"}),
         ([("post_id", ASCENDING), ("posted_date", ASCENDING)], {"name": "post_comment_date"}),
+        ([("tenant_id", ASCENDING)], {"name": "tenant"}),
+    ],
+    NEWS_MENTIONS: [
+        ([("platform", ASCENDING), ("article_id", ASCENDING)], {"unique": True, "name": "uq_news_article"}),
+        ([("linked_product_id", ASCENDING)], {"name": "linked_product"}),
+        ([("published_at", ASCENDING)], {"name": "published_at"}),
+        ([("source_name", ASCENDING)], {"name": "source_name"}),
         ([("tenant_id", ASCENDING)], {"name": "tenant"}),
     ],
 }
@@ -225,11 +233,15 @@ class CollectionsRepository:
     async def save_social_users(self, users: list[dict]) -> dict:
         return await self._bulk_upsert(SOCIAL_USERS, users)
 
+    async def save_news_mentions(self, mentions: list[dict]) -> dict:
+        return await self._bulk_upsert(NEWS_MENTIONS, mentions)
+
     # Collections already saved by name above; any other non-empty key
     # split_records returns (instagram_posts, twitter_comments, a future
     # platform's own "<platform>_posts"/"<platform>_comments", ...) is saved
     # generically below instead of needing its own save_* method here.
-    _NAMED_COLLECTIONS = frozenset({PRODUCTS, RETAILERS, REVIEWS, YOUTUBE_VIDEOS, YOUTUBE_COMMENTS, SOCIAL_USERS})
+    _NAMED_COLLECTIONS = frozenset({PRODUCTS, RETAILERS, REVIEWS, YOUTUBE_VIDEOS, YOUTUBE_COMMENTS,
+                                    SOCIAL_USERS, NEWS_MENTIONS})
 
     async def save_scraped_data(self, records: list[SocialMentionRecord | dict]) -> dict:
         """Split normalized records and upsert all collections.
@@ -246,6 +258,8 @@ class CollectionsRepository:
             result[YOUTUBE_COMMENTS] = await self.save_youtube_comments(split["youtube_comments"])
         if split["social_users"]:
             result[SOCIAL_USERS] = await self.save_social_users(split["social_users"])
+        if split.get("news_mentions"):
+            result[NEWS_MENTIONS] = await self.save_news_mentions(split["news_mentions"])
         for name, docs in split.items():
             if name in self._NAMED_COLLECTIONS or not docs:
                 continue
@@ -266,5 +280,6 @@ __all__ = [
     "INSTAGRAM_COMMENTS",
     "TWITTER_POSTS",
     "TWITTER_COMMENTS",
+    "NEWS_MENTIONS",
     "PyMongoError",
 ]

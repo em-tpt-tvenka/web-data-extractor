@@ -80,6 +80,20 @@ def job_update(job_id: str, fields: dict) -> None:
         write_json(path, doc)
 
 
+def job_update_if_version(job_id: str, expected_version: int, fields: dict) -> bool:
+    """Local-file counterpart of JobRepository.mark_status_if_current_version
+    -- the file lock already serializes this, so "current version" just means
+    "unchanged since the caller read it"."""
+    with _lock:
+        path = _job_path(job_id)
+        doc = read_json(path)
+        if doc is None or doc.get("execution_version") != expected_version:
+            return False
+        doc.update(fields)
+        write_json(path, doc)
+        return True
+
+
 def job_list(*, statuses: set[str] | None = None) -> list[dict]:
     out = []
     for path in _jobs_dir().glob("*.json"):

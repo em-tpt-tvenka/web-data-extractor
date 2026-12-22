@@ -143,6 +143,12 @@ export default function Overview() {
                     text: w,
                   }))
                 );
+                if (r.recovery_count > 0) {
+                  items.push({
+                    label: "recovered",
+                    text: `auto-recovered ${r.recovery_count} time${r.recovery_count === 1 ? "" : "s"} after a stuck/stale worker`,
+                  });
+                }
                 return <Badge status={r.status} title={items.length ? items : undefined} />;
               },
             },

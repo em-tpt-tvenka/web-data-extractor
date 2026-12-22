@@ -216,6 +216,70 @@ class ChartGenerator:
         ax.tick_params(labelsize=8)
         return self._render(fig)
 
+    def channel_mix_bar(self, channels: list[dict]) -> bytes | None:
+        """Horizontal bar of post share by social platform -- the social
+        domain's equivalent of share_of_voice, for channel_summary."""
+        if not self.available or not channels:
+            return None
+        rows = sorted(channels, key=lambda c: c["posts"], reverse=True)[:7]
+        names = [c["platform"] for c in rows][::-1]
+        vals = [c["share_of_posts_pct"] for c in rows][::-1]
+        fig, ax = self._plt.subplots(figsize=(5.2, 3.0))
+        ax.barh(names, vals, color=PALETTE["blue"])
+        ax.set_title("Channel mix (% of posts)", fontsize=10)
+        ax.tick_params(labelsize=8)
+        return self._render(fig)
+
+    def engagement_trend(self, channels: list[dict]) -> bytes | None:
+        """Average engagement per post by platform -- channel_summary's
+        equivalent of brand_net_sentiment."""
+        if not self.available or not channels:
+            return None
+        rows = sorted(channels, key=lambda c: c["average_engagement_per_post"])[:10]
+        names = [c["platform"] for c in rows]
+        vals = [c["average_engagement_per_post"] for c in rows]
+        fig, ax = self._plt.subplots(figsize=(5.2, 3.0))
+        ax.barh(names, vals, color=PALETTE["purple"])
+        ax.set_title("Average engagement per post", fontsize=10)
+        ax.tick_params(labelsize=8)
+        return self._render(fig)
+
+    def outlook_projection(self, points: list[dict]) -> bytes | None:
+        """Trailing-average delta per projected dimension, colored by zone --
+        explicitly labeled indicative, not a forecast chart."""
+        if not self.available:
+            return None
+        rows = [p for p in points if p.get("trailing_delta_pct") is not None]
+        if not rows:
+            return None
+        zone_color = {
+            "escalate": PALETTE["coral"], "monitor": PALETTE["orange"],
+            "watch": PALETTE["yellow"], "stable": PALETTE["green"],
+        }
+        names = [p["dimension"] for p in rows]
+        vals = [p["trailing_delta_pct"] for p in rows]
+        colors = [zone_color.get(p.get("zone", "stable"), PALETTE["neutral"]) for p in rows]
+        fig, ax = self._plt.subplots(figsize=(5.2, 3.0))
+        ax.barh(names, vals, color=colors)
+        ax.axvline(0, color=PALETTE["ink"], linewidth=0.6)
+        ax.set_title("Outlook: trailing delta (indicative only)", fontsize=10)
+        ax.tick_params(labelsize=8)
+        return self._render(fig)
+
+    def media_source_bar(self, by_source: list[dict]) -> bytes | None:
+        """Horizontal bar of news mentions by publisher -- media_summary's
+        equivalent of channel_mix_bar, for the Google News voice section."""
+        if not self.available or not by_source:
+            return None
+        rows = sorted(by_source, key=lambda s: s["mentions"], reverse=True)[:8]
+        names = [s["source_name"] for s in rows][::-1]
+        vals = [s["mentions"] for s in rows][::-1]
+        fig, ax = self._plt.subplots(figsize=(5.2, 3.0))
+        ax.barh(names, vals, color=PALETTE["orange"])
+        ax.set_title("News mentions by source", fontsize=10)
+        ax.tick_params(labelsize=8)
+        return self._render(fig)
+
     def build_all(self, summary) -> dict[str, bytes]:
         """Render the standard chart set; skips any that have no data."""
         out: dict[str, bytes] = {}
@@ -230,4 +294,85 @@ class ChartGenerator:
         put("topic_bar", self.topic_bar([t.model_dump() for t in summary.topic_summary]))
         put("theme_bubbles", self.theme_bubbles([t.model_dump() for t in summary.topic_summary]))
         put("risk_quadrant", self.risk_quadrant([r.model_dump() for r in summary.risk_summary]))
+        put("channel_mix_bar", self.channel_mix_bar([c.model_dump() for c in summary.channel_summary]))
+        put("engagement_trend", self.engagement_trend([c.model_dump() for c in summary.channel_summary]))
+        put("outlook_projection", self.outlook_projection([p.model_dump() for p in summary.outlook_summary.points]))
+        put("media_source_bar", self.media_source_bar([s.model_dump() for s in summary.media_summary.by_source]))
+        return out
+
+    # ── pricing/availability/seller domain ──────────────────────────────────
+
+    def price_spread_bar(self, pricing: list[dict]) -> bytes | None:
+        """Horizontal bar of price spread %, largest cross-platform gaps
+        first -- the pricing domain's equivalent of topic_bar/complaint_bar."""
+        if not self.available:
+            return None
+        rows = [p for p in pricing if p.get("price_spread_pct") is not None]
+        if not rows:
+            return None
+        rows = sorted(rows, key=lambda p: p["price_spread_pct"], reverse=True)[:8]
+        names = [(p.get("product_name") or p["group_key"])[:40] for p in rows][::-1]
+        vals = [p["price_spread_pct"] for p in rows][::-1]
+        fig, ax = self._plt.subplots(figsize=(5.2, 3.2))
+        ax.barh(names, vals, color=PALETTE["purple"])
+        ax.set_title("Price spread by product (%)", fontsize=10)
+        ax.tick_params(labelsize=7.5)
+        return self._render(fig)
+
+    def availability_stack(self, availability: list[dict]) -> bytes | None:
+        """Stacked bar of stock status per platform -- the reference report's
+        tone-by-channel stacked-bar pattern, applied to availability."""
+        if not self.available or not availability:
+            return None
+        platforms = [a["platform"] for a in availability]
+        in_stock = [a["in_stock"] for a in availability]
+        partial = [a["partially_available"] for a in availability]
+        out_of_stock = [a["out_of_stock"] for a in availability]
+        unknown = [a["unknown"] for a in availability]
+        fig, ax = self._plt.subplots(figsize=(5.2, 3.0))
+        left = [0] * len(platforms)
+        for vals, color, label in (
+            (in_stock, PALETTE["green"], "In stock"),
+            (partial, PALETTE["orange"], "Partial"),
+            (out_of_stock, PALETTE["coral"], "Out of stock"),
+            (unknown, PALETTE["neutral"], "Unknown"),
+        ):
+            ax.barh(platforms, vals, left=left, color=color, label=label)
+            left = [l + v for l, v in zip(left, vals)]
+        ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.12), ncol=4, fontsize=7.5)
+        ax.set_title("Availability by platform", fontsize=10)
+        ax.tick_params(labelsize=8)
+        return self._render(fig)
+
+    def seller_competitiveness_bar(self, sellers: list[dict]) -> bytes | None:
+        """Horizontal bar of each seller's price vs. their group average --
+        the pricing domain's equivalent of brand_net_sentiment."""
+        if not self.available or not sellers:
+            return None
+        rows = [s for s in sellers if s.get("price_competitiveness_pct") is not None]
+        rows = sorted(rows, key=lambda s: s["listing_count"], reverse=True)[:10]
+        if not rows:
+            return None
+        names = [f"{s['seller']} ({s['platform']})"[:35] for s in rows][::-1]
+        vals = [s["price_competitiveness_pct"] for s in rows][::-1]
+        colors = [PALETTE["coral"] if v >= 0 else PALETTE["blue"] for v in vals]
+        fig, ax = self._plt.subplots(figsize=(5.2, 3.2))
+        ax.barh(names, vals, color=colors)
+        ax.axvline(0, color=PALETTE["ink"], linewidth=0.6)
+        ax.set_title("Seller price vs. group average (%)", fontsize=10)
+        ax.tick_params(labelsize=7.5)
+        return self._render(fig)
+
+    def build_pricing(self, summary) -> dict[str, bytes]:
+        """Chart set for the pricing/availability/seller domain -- parallel to
+        build_all(), which only reads review-domain fields that are always
+        empty here."""
+        out: dict[str, bytes] = {}
+        def put(name, data):
+            if data:
+                out[name] = data
+        put("price_spread_bar", self.price_spread_bar([p.model_dump() for p in summary.pricing_summary]))
+        put("availability_stack", self.availability_stack([a.model_dump() for a in summary.availability_summary]))
+        put("seller_competitiveness_bar",
+            self.seller_competitiveness_bar([s.model_dump() for s in summary.seller_summary]))
         return out

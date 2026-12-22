@@ -60,21 +60,40 @@ uvicorn app.main:app --reload
 
 Open http://127.0.0.1:8000/docs to try `POST /api/v1/scraping/jobs`.
 
-### 4. Run a worker (for `job_executor=celery`)
+### 4. Run a worker + beat (for `job_executor=celery`)
 
-Scrape jobs are dispatched to a Celery worker, so start one in a second terminal:
+Scrape jobs are dispatched to a Celery worker, so start one in a second terminal.
+`-Q celery,maintenance` is required -- `celery_app.py` routes the stuck-job
+recovery task and other housekeeping (backups, disk monitor, captcha expiry)
+to a separate `maintenance` queue so they can never be delayed by a wedged
+scrape; a worker not listening on both queues will never run them:
 
 ```bash
 # Windows: run from the repo root, using the same Python environment as the API
-.\.venv\Scripts\python.exe -m celery -A app.workers.celery_app worker --loglevel=info --pool=solo
+.\.venv\Scripts\python.exe -m celery -A app.workers.celery_app worker --loglevel=info --pool=solo -Q celery,maintenance
 
 # Linux/macOS
-python -m celery -A app.workers.celery_app worker --loglevel=info
+python -m celery -A app.workers.celery_app worker --loglevel=info -Q celery,maintenance
+```
+
+Beat (a second, continuously-running process) drives the scheduled recovery
+pass plus backups/disk-monitor/captcha-expiry -- without it, a job abandoned
+by a dead/stale worker stays stuck instead of being auto-recovered:
+
+```bash
+.\.venv\Scripts\python.exe -m celery -A app.workers.celery_app beat --loglevel=info   # Windows
+python -m celery -A app.workers.celery_app beat --loglevel=info                        # Linux/macOS
 ```
 
 Without a running worker, jobs are accepted and stay `queued` but never run.
-Restart the worker after code or option changes; stale workers can reject newer
-job options. Keep only one worker per configured node name.
+**Always fully stop old worker/beat processes before starting new ones after
+an `.env` or code change** -- `app.core.config.settings` is read once at
+process startup, so a process left running from before the change keeps using
+the old configuration (this is exactly how a job can silently point at the
+wrong MongoDB -- see `app/core/config.py`'s `.env`-precedence note). A
+leftover stale process won't reject newer job options; it will silently
+misbehave instead. Keep only one worker generation and one beat process
+running per configured node name.
 
 ### Alternative: no worker / no broker
 

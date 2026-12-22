@@ -538,7 +538,15 @@ def _social_post_doc(d: dict, platform: str) -> dict:
         "author_profile_url": author.get("profile_url"),
         "author_id_hash": author.get("source_author_id_hash"),
         "author_follower_count": author.get("follower_count"),
-        "author_verified": author.get("verified"),
+        "author_verified": (
+            author.get("verified") if author.get("verified") is not None
+            else (author.get("badge") == "verified")
+        ),
+        # Set by Instagram's mapper (gated by ExtractionOptions.detect_influencers);
+        # Twitter's mapper also sets these (see app/platforms/twitter/mapper.py).
+        "author_is_influencer": author.get("is_influencer"),
+        "author_influencer_tier": author.get("influencer_tier"),
+        "author_type": author.get("author_type"),
         "like_count": eng.get("likes"),
         "comment_count": eng.get("comments"),
         "share_count": eng.get("shares"),
@@ -645,6 +653,42 @@ def _social_comment_docs(d: dict, platform: str, post_id: str) -> list[dict]:
     return out
 
 
+def _news_mention_doc(d: dict) -> dict:
+    """``news_mentions`` row for one Google News RSS article -- the
+    news-domain counterpart of ``_social_post_doc`` for every other social
+    platform; no comments/engagement exist for a news feed item, so this is
+    considerably slimmer."""
+    src, content, author = d.get("source") or {}, d.get("content") or {}, d.get("author") or {}
+    prov, tenant = d.get("provenance") or {}, d.get("tenant") or {}
+    pe = _product_entity(d)
+    brands = [b.get("brand_name") for b in (d.get("entities") or {}).get("brands") or [] if b.get("brand_name")]
+    article_id = str(src.get("source_item_id"))
+    linked_pid = pe.get("product_id")
+    return {
+        "_id": doc_id("google_news", article_id),
+        "platform": "google_news",
+        "article_id": article_id,
+        "title": content.get("title"),
+        "snippet": content.get("text"),
+        "url": src.get("source_url"),
+        "source_name": author.get("display_name"),
+        "source_url": author.get("profile_url"),
+        "language": content.get("language"),
+        "sentiment": content.get("sentiment"),
+        "published_at": src.get("published_at"),
+        "linked_product_id": linked_pid,
+        "linked_product_name": pe.get("product_name"),
+        "linked_product_ids": [linked_pid] if linked_pid else [],
+        "brand": brands[0] if brands else None,
+        "tenant_id": tenant.get("tenant_id"),
+        "project_id": tenant.get("project_id"),
+        "marketplace": src.get("marketplace"),
+        "last_collection_run_id": prov.get("collection_run_id"),
+        "last_scraped_at": src.get("collected_at"),
+        "source_record_id": d.get("_id"),
+    }
+
+
 def _social_user_doc(d: dict) -> dict | None:
     """Social-media poster/commenter identity — one row per ``(platform, user_id)``
     stored in ``social_users`` instead of ``retailers``."""
@@ -705,6 +749,7 @@ def split_records(records: list[SocialMentionRecord | dict]) -> dict[str, list[d
     reviews: dict[str, dict] = {}
     youtube_videos: dict[str, dict] = {}
     youtube_comments: dict[str, dict] = {}
+    news_mentions: dict[str, dict] = {}
     social_users: dict[str, dict] = {}
     social_posts: dict[str, dict[str, dict]] = {}
     social_comments: dict[str, dict[str, dict]] = {}
@@ -740,6 +785,9 @@ def split_records(records: list[SocialMentionRecord | dict]) -> dict[str, list[d
                 elif src.get("source_type") == "youtube_comment":
                     yc = _youtube_comment_doc(d)
                     youtube_comments.setdefault(yc["_id"], yc)
+            elif platform == "google_news":
+                nm = _news_mention_doc(d)
+                news_mentions.setdefault(nm["_id"], nm)
             else:
                 # Instagram/Twitter (and future Facebook): a top-level
                 # post/mention record, with its comments embedded in
@@ -778,6 +826,7 @@ def split_records(records: list[SocialMentionRecord | dict]) -> dict[str, list[d
         "reviews": list(reviews.values()),
         "youtube_videos": list(youtube_videos.values()),
         "youtube_comments": list(youtube_comments.values()),
+        "news_mentions": list(news_mentions.values()),
         "social_users": list(social_users.values()),
     }
     # Per-platform post/comment collections (instagram_posts, twitter_posts,

@@ -17,6 +17,7 @@ class Platform(str, Enum):
     youtube = "youtube"
     instagram = "instagram"
     twitter = "twitter"
+    google_news = "google_news"
 
 class SortBy(str, Enum):
     relevance = "relevance"
@@ -332,6 +333,9 @@ class ScrapeJobRequest(BaseModel):
         if self.platform is Platform.twitter:
             if not mp:
                 self.search.marketplace = "x.com"
+        elif self.platform is Platform.google_news:
+            if not mp:
+                self.search.marketplace = "news.google.com"
         elif not mp:
             raise ValueError("search.marketplace is required (must be at least 1 character)")
         return self
@@ -407,3 +411,4 @@ class JobStatusResponse(BaseModel):
     exports: dict[str, str] | None = None
     execution_meta: dict[str, Any] | None = None
     error: str | None = None
+    recovery_count: int = 0
