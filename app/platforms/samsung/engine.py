@@ -107,6 +107,15 @@ class SamsungEngine:
         self.pages_processed = 0
         self.hooks = None  # optional incremental-storage/resume hooks, see app.storage.incremental
         self.emit_filter = None  # adapter post-filter: products it would drop are not stored
+        # Set the first time a CAPTCHA/interstitial is confirmed+handled this
+        # run (see _check_blocked). _check_blocked is called at several
+        # independent points (the search/aisearch stage, and once per
+        # concurrently-scraped product candidate) -- once Samsung's anti-bot
+        # flags this session, every one of those otherwise rediscovers the
+        # same block and runs its own full detect-notify-handle cycle
+        # independently. This flag makes every call after the first fail
+        # fast instead.
+        self._captcha_block_confirmed = False
 
     async def _already_completed(self, product_id: str) -> bool:
         """Resume: a product an earlier run finished (recently) is not
@@ -371,6 +380,12 @@ class SamsungEngine:
         Returns the (possibly re-fetched, post-clearance) HTML to use.
         Raises BlockedError if resolution does not succeed, so a block can
         never be silently reported as "0 results found"."""
+        if self._captcha_block_confirmed:
+            # Already confirmed blocked once this run -- fail fast with no
+            # extra DOM check or notification (see the field's comment in
+            # __init__); every other checkpoint/product would just
+            # rediscover the same block independently otherwise.
+            raise BlockedError(f"samsung: session already confirmed CAPTCHA-blocked this run (at {where})")
         detection = await self._detect_challenge(page)
         if not detection.blocked:
             return html
@@ -392,6 +407,7 @@ class SamsungEngine:
                 notify_only=self.cfg.headless,
             )
         except CaptchaUnresolvedError as exc:
+            self._captcha_block_confirmed = True
             raise BlockedError(f"samsung blocked at {where}: {exc}") from exc
         return await self._html(page)
 

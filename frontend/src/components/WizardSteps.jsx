@@ -6,7 +6,7 @@ import Button from "./Button.jsx";
  * "Generate report" instead of "Next". */
 export default function WizardSteps({ step, total, title, onBack, onNext, nextLabel, nextDisabled, nextBusy }) {
   return (
-    <div className="flex items-center justify-between mb-4">
+    <div className="flex items-center justify-between mb-3">
       <div>
         <p className="text-xs font-semibold uppercase tracking-wide text-plum/50">
           Step {step} of {total}

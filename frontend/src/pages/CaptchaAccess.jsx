@@ -20,6 +20,8 @@ import {
   getAlibabaVerifyStatus,
   startSamsungVerify,
   getSamsungVerifyStatus,
+  startTwitterLogin,
+  getTwitterLoginStatus,
 } from "../api/captcha.js";
 import { cancelJob } from "../api/jobs.js";
 import { interventionTypeLabel, remainingTime } from "../lib/interventionLabels.js";
@@ -60,6 +62,7 @@ export default function CaptchaAccess() {
   const [amazonLoginStatus, setAmazonLoginStatus] = useState(null);
   const [alibabaVerifyStatus, setAlibabaVerifyStatus] = useState(null);
   const [samsungVerifyStatus, setSamsungVerifyStatus] = useState(null);
+  const [twitterLoginStatus, setTwitterLoginStatus] = useState(null);
 
   function refresh() {
     listPendingChallenges().then(setChallenges).catch(() => setChallenges([]));
@@ -138,6 +141,22 @@ export default function CaptchaAccess() {
     setSamsungVerifyStatus(s);
   }
 
+  useEffect(() => {
+    // Only poll the Twitter login window's status while it's open.
+    if (!twitterLoginStatus?.active) return;
+    const t = setInterval(async () => {
+      const s = await getTwitterLoginStatus().catch(() => null);
+      if (s) setTwitterLoginStatus(s);
+      if (s && !s.active) refresh();
+    }, 3000);
+    return () => clearInterval(t);
+  }, [twitterLoginStatus?.active]);
+
+  async function handleTwitterLogin() {
+    const s = await startTwitterLogin().catch((err) => ({ started: false, message: String(err) }));
+    setTwitterLoginStatus(s);
+  }
+
   async function handleAction(id, action) {
     setBusy(id);
     try {
@@ -174,33 +193,39 @@ export default function CaptchaAccess() {
       <PageHeader title="CAPTCHA & Access" breadcrumb="Workspace / CAPTCHA & Access" />
 
       {igLoginStatus?.message && (
-        <div className="mb-4 rounded-lg bg-plum/5 px-4 py-2 text-sm text-plum/80">
+        <div className="mb-3 rounded-lg bg-plum/5 px-3.5 py-2 text-sm text-plum/80">
           Instagram login: {igLoginStatus.message}
         </div>
       )}
 
       {amazonLoginStatus?.message && (
-        <div className="mb-4 rounded-lg bg-plum/5 px-4 py-2 text-sm text-plum/80">
+        <div className="mb-3 rounded-lg bg-plum/5 px-3.5 py-2 text-sm text-plum/80">
           Amazon login{amazonLoginStatus.marketplace ? ` (${amazonLoginStatus.marketplace})` : ""}: {amazonLoginStatus.message}
         </div>
       )}
 
       {alibabaVerifyStatus?.message && (
-        <div className="mb-4 rounded-lg bg-plum/5 px-4 py-2 text-sm text-plum/80">
+        <div className="mb-3 rounded-lg bg-plum/5 px-3.5 py-2 text-sm text-plum/80">
           Alibaba verification: {alibabaVerifyStatus.message}
         </div>
       )}
 
       {samsungVerifyStatus?.message && (
-        <div className="mb-4 rounded-lg bg-plum/5 px-4 py-2 text-sm text-plum/80">
+        <div className="mb-3 rounded-lg bg-plum/5 px-3.5 py-2 text-sm text-plum/80">
           Samsung verification: {samsungVerifyStatus.message}
+        </div>
+      )}
+
+      {twitterLoginStatus?.message && (
+        <div className="mb-3 rounded-lg bg-plum/5 px-3.5 py-2 text-sm text-plum/80">
+          Twitter login: {twitterLoginStatus.message}
         </div>
       )}
 
       <Card
         title="Pending challenges"
         subtitle="Jobs paused waiting on human verification"
-        className="mb-6"
+        className="mb-4"
         actions={
           <div className="flex gap-2">
             <Button variant={showHistory ? "secondary" : "primary"} onClick={() => setShowHistory(false)}>
@@ -323,6 +348,16 @@ export default function CaptchaAccess() {
                         onClick={handleSamsungVerify}
                       >
                         {samsungVerifyStatus?.active ? "Browser open…" : "Verify now"}
+                      </Button>
+                    )}
+                    {r.platform === "twitter" && r.challenge_type === "AUTHENTICATION_REQUIRED" && (
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        disabled={twitterLoginStatus?.active}
+                        onClick={handleTwitterLogin}
+                      >
+                        {twitterLoginStatus?.active ? "Browser open…" : "Log in now"}
                       </Button>
                     )}
                     <Button

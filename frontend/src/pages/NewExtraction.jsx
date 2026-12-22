@@ -112,12 +112,12 @@ export default function NewExtraction() {
       <PageHeader title="New Extraction" breadcrumb="Workspace / New Extraction" />
 
       {submitted && (
-        <Card className="mb-6 border-emerald-200">
+        <Card className="mb-4 border-emerald-200">
           <p className="text-sm text-plum">
             Extraction job <span className="font-mono font-semibold">{submitted.job_id}</span> started
             for <span className="font-semibold">{submitted.platform}</span>.
           </p>
-          <div className="mt-3 flex gap-3">
+          <div className="mt-2.5 flex gap-2.5">
             <Button onClick={() => navigate("/jobs")}>Go to Jobs Monitor</Button>
             <Button variant="secondary" onClick={() => setSubmitted(null)}>
               Start another
@@ -127,14 +127,14 @@ export default function NewExtraction() {
       )}
 
       <form onSubmit={handleSubmit}>
-        <Card title="Platform" subtitle="Choose where to collect data from" className="mb-6">
-          <div className="flex gap-2 mb-4">
+        <Card title="Platform" subtitle="Choose where to collect data from" className="mb-4">
+          <div className="flex gap-2 mb-3">
             {["E-commerce", "Social Media"].map((c) => (
               <button
                 type="button"
                 key={c}
                 onClick={() => setCategory(c)}
-                className={`px-4 py-2 rounded-xl text-sm font-semibold ${
+                className={`px-3.5 py-1.5 rounded-lg text-sm font-semibold ${
                   category === c ? "bg-violet text-white" : "bg-lavender/40 text-plum/70"
                 }`}
               >
@@ -151,7 +151,7 @@ export default function NewExtraction() {
                 type="button"
                 key={p}
                 onClick={() => setPlatform(p)}
-                className={`px-4 py-2 rounded-xl text-sm font-medium capitalize border ${
+                className={`px-3.5 py-1.5 rounded-lg text-sm font-medium capitalize border ${
                   platform === p
                     ? "bg-plum text-white border-plum"
                     : "bg-ivory text-plum border-violet/20 hover:border-violet/50"
@@ -163,8 +163,8 @@ export default function NewExtraction() {
           </div>
         </Card>
 
-        <Card title="Search" subtitle="What to look for" className="mb-6">
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-x-6">
+        <Card title="Search" subtitle="What to look for" className="mb-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-x-5">
             <FormField
               field={{ name: "product", label: "Product / keyword", type: "string", validation: { required: true } }}
               value={product}
@@ -193,7 +193,7 @@ export default function NewExtraction() {
                 onChange={setMarketplace}
               />
             ) : (
-              <div className="mb-4">
+              <div className="mb-3">
                 <label className="block text-sm font-medium text-plum mb-1">
                   Marketplace<span className="text-coral"> *</span>
                 </label>
@@ -202,16 +202,16 @@ export default function NewExtraction() {
                   value={marketplace}
                   disabled
                   readOnly
-                  className="w-full rounded-lg border border-violet/15 bg-lilac/30 px-3 py-2 text-sm text-plum/70 cursor-not-allowed"
+                  className="w-full rounded-lg border border-violet/15 bg-lilac/30 px-3 py-1.5 text-sm text-plum/70 cursor-not-allowed"
                 />
               </div>
             )}
-            <div className="mb-4">
+            <div className="mb-3">
               <label className="block text-sm font-medium text-plum mb-1">Date range</label>
               <select
                 value={dateRangeSelection}
                 onChange={(e) => setDateRangeSelection(e.target.value)}
-                className="w-full rounded-lg border border-violet/25 bg-white px-3 py-2 text-sm text-plum focus:outline-none focus:ring-2 focus:ring-violet/40"
+                className="w-full rounded-lg border border-violet/25 bg-white px-3 py-1.5 text-sm text-plum focus:outline-none focus:ring-2 focus:ring-violet/40"
               >
                 {DATE_RANGE_GROUPS.map((group) => (
                   <optgroup key={group.label} label={group.label}>
@@ -225,7 +225,7 @@ export default function NewExtraction() {
               </select>
             </div>
             {dateRangeSelection === "custom" && (
-              <div className="grid grid-cols-2 gap-4 mb-4">
+              <div className="grid grid-cols-2 gap-4 mb-3">
                 <div>
                   <label className="block text-sm font-medium text-plum mb-1">Start date</label>
                   <input
@@ -233,7 +233,7 @@ export default function NewExtraction() {
                     value={customStart}
                     max={customEnd || undefined}
                     onChange={(e) => setCustomStart(e.target.value)}
-                    className="w-full rounded-lg border border-violet/25 bg-white px-3 py-2 text-sm text-plum focus:outline-none focus:ring-2 focus:ring-violet/40"
+                    className="w-full rounded-lg border border-violet/25 bg-white px-3 py-1.5 text-sm text-plum focus:outline-none focus:ring-2 focus:ring-violet/40"
                   />
                 </div>
                 <div>
@@ -244,7 +244,7 @@ export default function NewExtraction() {
                     min={customStart || undefined}
                     max={todayISO()}
                     onChange={(e) => setCustomEnd(e.target.value)}
-                    className="w-full rounded-lg border border-violet/25 bg-white px-3 py-2 text-sm text-plum focus:outline-none focus:ring-2 focus:ring-violet/40"
+                    className="w-full rounded-lg border border-violet/25 bg-white px-3 py-1.5 text-sm text-plum focus:outline-none focus:ring-2 focus:ring-violet/40"
                   />
                 </div>
               </div>
@@ -252,8 +252,8 @@ export default function NewExtraction() {
           </div>
         </Card>
 
-        <Card title="Limits" subtitle="How much to collect" className="mb-6">
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-x-6">
+        <Card title="Limits" subtitle="How much to collect" className="mb-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-x-5">
             <FormField
               field={{
                 name: "max_products",
@@ -276,12 +276,12 @@ export default function NewExtraction() {
         <Card
           title="Platform options"
           subtitle={`Options specific to ${platform || "the selected platform"} (variants, reviews, seller info, etc.)`}
-          className="mb-6"
+          className="mb-4"
         >
           {schemaLoading && <LoadingSpinner label="Loading platform options…" />}
           {schemaError && <p className="text-sm text-coral">{schemaError}</p>}
           {schema && !schemaLoading && (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-x-6">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-x-5">
               {schema.fields.map((f) => (
                 <FormField
                   key={f.name}
@@ -297,7 +297,7 @@ export default function NewExtraction() {
           )}
         </Card>
 
-        <Card title="Output" subtitle="Export formats for this job" className="mb-6">
+        <Card title="Output" subtitle="Export formats for this job" className="mb-4">
           <div className="flex gap-4">
             {["json", "csv", "excel"].map((fmt) => (
               <label key={fmt} className="flex items-center gap-2 text-sm font-medium text-plum capitalize">
@@ -314,7 +314,7 @@ export default function NewExtraction() {
         </Card>
 
         {submitError && (
-          <p className="text-sm text-coral mb-4">Could not start the job: {submitError}</p>
+          <p className="text-sm text-coral mb-3">Could not start the job: {submitError}</p>
         )}
 
         <Button
@@ -325,7 +325,7 @@ export default function NewExtraction() {
             !platform ||
             (dateRangeSelection === "custom" && (!customStart || !customEnd))
           }
-          className="w-full justify-center py-3"
+          className="w-full justify-center py-2.5"
         >
           {submitting ? "Starting extraction…" : "Start Extraction"}
         </Button>

@@ -79,7 +79,16 @@ async def recover_stuck_jobs() -> dict:
             checked += 1
             if doc.get("started_at") is not None:
                 continue  # already picked up; not actually stuck at queued
-            age = age_minutes(doc.get("created_at"))
+            # last_queued_at (stamped whenever status becomes `queued`, see
+            # JobRepository.mark_status) tracks the start of *this* queued
+            # spell, not the job's original creation -- a job redispatched by
+            # this same function, or retried after a resolved CAPTCHA/login
+            # challenge, would otherwise still carry an old created_at and
+            # look "stuck_queued" again on the very next pass, even though it
+            # was only just re-queued and hasn't had a fair chance to be
+            # picked up yet. Falls back to created_at for any document from
+            # before this field existed.
+            age = age_minutes(doc.get("last_queued_at") or doc.get("created_at"))
             if age is None or age < settings.job_queued_timeout_minutes:
                 continue
             await _recover_one(jobs, manager, doc, reason="stuck_queued",
@@ -113,6 +122,14 @@ async def _recover_one(
     job_id = doc["job_id"]
     recovery_count = doc.get("recovery_count") or 0
     if recovery_count >= settings.job_max_recoveries:
+        # Bump the version here too, exactly like a real redispatch does --
+        # without it, a still-alive earlier attempt (the one that looked
+        # "stuck" but was actually just slow, e.g. under heavy host load)
+        # can finish minutes later and clobber this "gave up" write with its
+        # own guarded mark_status_if_current_version call, which still
+        # matches the not-yet-bumped version -- the exact bug that made a
+        # job's status flap between failed and completed after the fact.
+        await jobs.bump_execution_version(job_id)
         await jobs.mark_status(
             job_id, JobStatus.failed, finished_at=_now(),
             error=f"exceeded automatic recovery attempts ({settings.job_max_recoveries}): {detail}",
@@ -123,9 +140,13 @@ async def _recover_one(
         return
 
     new_version = await jobs.bump_execution_version(job_id)
+    # Plain .update(), not mark_status() -- stamp last_queued_at explicitly
+    # here too (see its field comment in JobRepository.create) so this fresh
+    # queued spell isn't timed from the job's original (possibly long-past)
+    # created_at on the next recovery pass.
     await jobs.update(
         job_id, status=JobStatus.queued.value, started_at=None, last_heartbeat_at=None,
-        recovery_count=recovery_count + 1,
+        last_queued_at=_now(), recovery_count=recovery_count + 1,
         error=f"auto-recovered ({reason}): {detail}",
     )
     try:

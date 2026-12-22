@@ -21,18 +21,18 @@ const NAV_ITEMS = [
 
 export default function Sidebar() {
   return (
-    <aside className="w-64 shrink-0 bg-lavender/60 border-r border-violet/20 h-screen overflow-y-auto px-4 py-6">
+    <aside className="w-56 shrink-0 bg-lavender/60 border-r border-violet/20 h-screen overflow-y-auto px-3 py-4">
       <div className="text-[11px] font-semibold tracking-widest text-plum/60 px-3 mb-2">
         WORKSPACE
       </div>
-      <nav className="flex flex-col gap-1">
+      <nav className="flex flex-col gap-0.5">
         {NAV_ITEMS.map(({ to, label, icon: Icon, end }) => (
           <NavLink
             key={to}
             to={to}
             end={end}
             className={({ isActive }) =>
-              `flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm transition-colors ${
+              `flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm transition-colors ${
                 isActive
                   ? "bg-ivory text-plum font-semibold shadow-sm"
                   : "text-plum/70 hover:bg-ivory/60"

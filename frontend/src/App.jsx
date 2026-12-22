@@ -21,7 +21,7 @@ export default function App() {
       <div className="flex-1 min-w-0 h-screen flex flex-col overflow-hidden">
         <Header interventionCount={interventions.length} />
         <div className="flex-1 overflow-y-auto">
-          <main className="px-8 py-8">
+          <main className="px-6 py-5">
             <Routes>
               <Route path="/" element={<Overview />} />
               <Route path="/new-extraction" element={<NewExtraction />} />

@@ -237,6 +237,8 @@ class WalmartEngine:
         cfg = self.cfg
         excludes = [k.lower() for k in cfg.exclude_keywords if k]
         found: dict[str, dict] = {}
+        any_page_loaded = False
+        last_nav_error: Exception | None = None
         page = await ctx.new_page()
         try:
             for page_no in range(1, max(1, cfg.max_pages) + 1):
@@ -246,8 +248,10 @@ class WalmartEngine:
                     await page.goto(url, wait_until="domcontentloaded", timeout=cfg.nav_timeout_ms)
                     self.requests_sent += 1
                     await page.wait_for_timeout(3000)
+                    any_page_loaded = True
                 except Exception as exc:
                     _log.warning("event=search_page_failed page=%d error=%s", page_no, exc)
+                    last_nav_error = exc
                     continue
                 if access_challenge.classify_text(await self._text(page), extra_captcha=_EXTRA_CAPTCHA_TEXT).blocked:
                     if not await self._wait_manual_solve(page):
@@ -297,6 +301,16 @@ class WalmartEngine:
                 await page.close()
             except Exception:
                 pass
+        if not any_page_loaded and last_nav_error is not None:
+            # Every search page failed to even load (proxy down/timed out,
+            # DNS, connection reset, ...) -- previously this fell through to
+            # `return []` just like a query that genuinely has no results,
+            # so the job finished "completed" with 0 products and no visible
+            # sign that anything went wrong. Re-raising here lets it reach
+            # Orchestrator._status_for_exception, which already classifies a
+            # "net::err_*" message as JobStatus.network_error instead of a
+            # false completed/failed.
+            raise last_nav_error
         return list(found.values())
 
     async def _scrape_product(self, page: Page, base: dict) -> dict | None:

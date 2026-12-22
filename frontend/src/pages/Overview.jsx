@@ -61,18 +61,18 @@ export default function Overview() {
     <div>
       <PageHeader title="Overview" breadcrumb="Workspace / Overview" />
 
-      <Card className="mb-6 bg-gradient-to-br from-lavender/50 to-ivory">
+      <Card className="mb-4 bg-gradient-to-br from-lavender/50 to-ivory">
         <span className="text-[11px] font-semibold tracking-wide uppercase px-2.5 py-1 rounded-full bg-violet/15 text-plum">
           Intelligence overview
         </span>
-        <h2 className="text-3xl font-bold text-plum mt-3 mb-2">Your data, beautifully connected.</h2>
-        <p className="text-plum/60 mb-5">Collect, explore and understand data from multiple platforms.</p>
+        <h2 className="text-2xl font-bold text-plum mt-2.5 mb-1.5">Your data, beautifully connected.</h2>
+        <p className="text-sm text-plum/60 mb-4">Collect, explore and understand data from multiple platforms.</p>
         <Button onClick={() => navigate("/new-extraction")}>
           <PlusCircleIcon /> New extraction
         </Button>
       </Card>
 
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mb-6">
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-4">
         <StatCard value={activeCount} label="Active jobs (this session)" dot="violet" />
         <StatCard value={completedCount} label="Completed jobs (this session)" dot="emerald" />
         <StatCard
@@ -90,7 +90,7 @@ export default function Overview() {
       <Card
         title="Collection activity"
         subtitle="Records collected over the last seven days"
-        className="mb-6"
+        className="mb-4"
       >
         {statsError && <p className="text-sm text-coral">Could not load collection activity: {statsError}</p>}
         {!stats && !statsError && <LoadingSpinner label="Loading collection activity…" />}
@@ -162,7 +162,7 @@ export default function Overview() {
         </div>
       </Card>
 
-      <p className="text-center text-xs text-plum/40 mt-8 tracking-wide">
+      <p className="text-center text-xs text-plum/40 mt-6 tracking-wide">
         DATAVANTIS AI
       </p>
     </div>

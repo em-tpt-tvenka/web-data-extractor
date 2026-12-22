@@ -248,6 +248,18 @@ def _pids_holding_profile(profile_dir: str) -> list[int]:
     return pids
 
 
+def pids_holding_profile(profile_dir: str | None) -> list[int]:
+    """Public wrapper around :func:`_pids_holding_profile` for callers outside
+    this module -- e.g. a login_flow's pre-launch check, to tell a profile
+    that's genuinely in use by a live (often headless, window-less) worker
+    job apart from a stale leftover lock, and say so clearly instead of
+    attempting the launch and surfacing Playwright's generic
+    TargetClosedError."""
+    if not profile_dir:
+        return []
+    return _pids_holding_profile(profile_dir)
+
+
 def clear_stale_singleton_lock(profile_dir: str | None) -> None:
     """Remove Chrome's own ``Singleton*`` instance-lock files from a
     persistent profile when no Chrome process is actually still running on

@@ -179,6 +179,25 @@ async def _goto_classifying_blocks(
         page.remove_listener("response", _capture)
 
 
+async def _notify_login_blocked(job_id: str, message: str) -> None:
+    """Headless dead-end in the credential login flow: no live browser here
+    to hand off to, so create + notify an out-of-band AUTHENTICATION_REQUIRED
+    challenge (visible in the Action Center / popup, resolved by running
+    ``python -m app.platforms.twitter.auth`` once with a visible browser)
+    instead of just raising straight to a plain ScrapingError with no
+    Action Center entry at all -- mirrors every other platform's
+    notify_only handoff (see amazon/alibaba/samsung engine.py). Always
+    raises: captcha_manager.handle_challenge(headless=True) never returns
+    normally."""
+    try:
+        await captcha_manager.handle_challenge(
+            platform="twitter", job_id=job_id, checkpoint_kind="login_challenge",
+            headless=True, notify_only=True,
+        )
+    except CaptchaUnresolvedError as unresolved:
+        raise ScrapingError(message) from unresolved
+
+
 async def is_logged_in(page: Page, ctx: BrowserContext | None = None) -> bool:
     url = (page.url or "").lower()
     if "/i/flow/login" in url or "/login" in url:
@@ -381,11 +400,12 @@ async def login_with_credentials(
                 body = await page.inner_text("body")
             except Exception:
                 pass
-            raise ScrapingError(
+            await _notify_login_blocked(
+                job_id,
                 "Twitter login did not reach a fillable password step in headless mode "
-                f"(page said: {body[:200]!r}). Re-run with browser_headless=false or run "
-                "`python -m app.platforms.twitter.auth` to complete dummy account sign-in "
-                "once in the persistent profile."
+                f"(page said: {body[:200]!r}). Resolve from CAPTCHA & Access, then the job "
+                "will retry automatically -- or run `python -m app.platforms.twitter.auth` "
+                "to complete dummy account sign-in once in the persistent profile.",
             )
         return await _manual_auth_via_captcha_manager(
             page, ctx, job_id=job_id, timeout_seconds=captcha_wait_seconds, reason="login_challenge",
@@ -403,19 +423,28 @@ async def login_with_credentials(
     # cover -- either way, in headed mode this is handed off in place rather
     # than silently failing (which previously caused the caller's own
     # fallback to re-navigate to a blank login page, discarding this
-    # progress and looking like nothing had happened at all).
+    # progress and looking like nothing had happened at all). In headless
+    # mode there is no one to hand off to, so this always notifies (Action
+    # Center / popup) rather than silently returning False up to the
+    # caller's own generic "no authenticated session" failure, which had no
+    # notification of its own either.
     if headless:
         body = ""
         try:
             body = await page.inner_text("body")
         except Exception:
             pass
-        if _CHALLENGE_RE.search(body) or "/account/access" in (page.url or "").lower():
-            raise ScrapingError(
-                "Twitter dummy account requires interactive verification/CAPTCHA/OTP. "
-                "Run `python -m app.platforms.twitter.auth` with a visible browser to sign in once."
-            )
-        return False
+        detail = (
+            "requires interactive verification (CAPTCHA/OTP)"
+            if _CHALLENGE_RE.search(body) or "/account/access" in (page.url or "").lower()
+            else f"did not complete (page said: {body[:200]!r})"
+        )
+        await _notify_login_blocked(
+            job_id,
+            f"Twitter dummy account login {detail} in headless mode. Resolve from CAPTCHA & "
+            "Access, then the job will retry automatically -- or run "
+            "`python -m app.platforms.twitter.auth` with a visible browser to sign in once.",
+        )
     return await _manual_auth_via_captcha_manager(
         page, ctx, job_id=job_id, timeout_seconds=captcha_wait_seconds, reason="post_password_unresolved",
         should_stop=should_stop,
@@ -487,7 +516,13 @@ async def ensure_authenticated(
         )
 
     _log.warning("event=twitter_unauthenticated_headless")
-    return False
+    await _notify_login_blocked(
+        job_id,
+        "Twitter/X requires an authenticated browser session and no dummy-account credentials "
+        "are configured. Resolve from CAPTCHA & Access, then the job will retry automatically "
+        "-- or run `python -m app.platforms.twitter.auth` once with a visible browser.",
+    )
+    return False  # unreachable: _notify_login_blocked always raises
 
 
 async def _interactive_setup(*, signup: bool = False, switch_account: bool = False) -> None:
