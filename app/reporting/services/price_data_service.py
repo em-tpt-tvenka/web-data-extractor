@@ -125,6 +125,12 @@ class PriceDataService:
 
             commercial = p.get("commercial") or {}
             final_effective = ((commercial.get("price") or {}).get("final_effective_price") or {}).get("amount")
+            warranty = commercial.get("warranty") or p.get("warranty")
+            promotion = commercial.get("promotion") or p.get("promotion")
+            if not isinstance(warranty, dict):
+                warranty = None
+            if not isinstance(promotion, dict):
+                promotion = None
 
             listings.append({
                 "group_key": _group_key(p),
@@ -142,6 +148,21 @@ class PriceDataService:
                 "discount_percentage": p.get("discount_percentage"),
                 "currency": p.get("currency"),
                 "availability_status": p.get("availability_status"),
+                # Listing-content / commercial detail read by the module
+                # library (app/reporting/library/commerce_modules.py).
+                "subcategory": p.get("subcategory"),
+                "title_length": len(p.get("title") or ""),
+                "image_count": len(p.get("images") or []),
+                "has_description": bool(p.get("description")),
+                "highlight_count": len(p.get("highlights") or []),
+                "spec_count": len(p.get("specifications") or {}),
+                "warranty_months": (warranty or {}).get("duration_months"),
+                "warranty_type": (warranty or {}).get("warranty_type"),
+                "in_stock": p.get("in_stock"),
+                "is_promotional": bool((promotion or {}).get("is_promotional")),
+                "promotion_type": (promotion or {}).get("promotion_type"),
+                "average_rating": (p.get("review_summary") or {}).get("average_rating"),
+                "total_ratings": p.get("total_ratings"),
             })
             sellers_seen.add(f"{p.get('platform')}:{p.get('retailer_id')}")
 

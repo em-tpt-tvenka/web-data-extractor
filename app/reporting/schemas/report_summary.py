@@ -116,6 +116,12 @@ class ReportSummary(BaseModel):
     metric_index: dict[str, Any] = Field(default_factory=dict)
 
     evidence: list[EvidenceRef] = Field(default_factory=list)
+
+    # Module-library results keyed by library module id
+    # (app/reporting/library ModuleResult dicts), computed for the library
+    # modules a report contains.
+    module_results: dict[str, dict] = Field(default_factory=dict)
+
     unsupported_sections: dict[str, str] = Field(default_factory=dict)
 
     source_metadata: dict[str, Any] = Field(default_factory=dict)

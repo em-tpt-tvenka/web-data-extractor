@@ -298,7 +298,33 @@ class ChartGenerator:
         put("engagement_trend", self.engagement_trend([c.model_dump() for c in summary.channel_summary]))
         put("outlook_projection", self.outlook_projection([p.model_dump() for p in summary.outlook_summary.points]))
         put("media_source_bar", self.media_source_bar([s.model_dump() for s in summary.media_summary.by_source]))
+        self._put_library(summary, put)
         return out
+
+    # ── module library ─────────────────────────────────────────────────────
+
+    def library_bar(self, chart: dict | None) -> bytes | None:
+        """Horizontal bar chart of a library module result's ``chart``."""
+        if not self.available or not chart or not chart.get("values"):
+            return None
+        labels = [str(x)[:28] for x in chart["labels"]][::-1]
+        vals = list(chart["values"])[::-1]
+        colors = [PALETTE["coral"] if v < 0 else PALETTE["blue"] for v in vals]
+        fig, ax = self._plt.subplots(figsize=(6.4, max(2.2, 0.32 * len(vals) + 1.0)))
+        ax.barh(labels, vals, color=colors)
+        unit = chart.get("unit") or ""
+        for i, v in enumerate(vals):
+            ax.text(v, i, f" {v:g}{unit if unit in ('%', 'pp') else ''}", va="center", fontsize=7.5)
+        ax.set_title(chart.get("title") or "", fontsize=10)
+        ax.grid(axis="x", color=PALETTE["surface"])
+        ax.grid(axis="y", visible=False)
+        ax.tick_params(labelsize=8)
+        return self._render(fig)
+
+    def _put_library(self, summary, put) -> None:
+        for module_id, res in (getattr(summary, "module_results", None) or {}).items():
+            if res.get("status") == "ok":
+                put(f"lib:{module_id}", self.library_bar(res.get("chart")))
 
     # ── pricing/availability/seller domain ──────────────────────────────────
 
@@ -375,4 +401,5 @@ class ChartGenerator:
         put("availability_stack", self.availability_stack([a.model_dump() for a in summary.availability_summary]))
         put("seller_competitiveness_bar",
             self.seller_competitiveness_bar([s.model_dump() for s in summary.seller_summary]))
+        self._put_library(summary, put)
         return out

@@ -55,3 +55,20 @@ class ReportGenerationError(AppError):
 class ChallengeNotFoundError(AppError):
     status_code = 404
     code = "captcha_challenge_not_found"
+
+class ReportCatalogNotFoundError(AppError):
+    """A report module or section id that has no database record."""
+    status_code = 404
+    code = "report_catalog_not_found"
+
+class ReportCatalogConflictError(AppError):
+    """A module/section change that would duplicate an id or orphan records
+    still referencing it (e.g. deleting a section a report still uses)."""
+    status_code = 409
+    code = "report_catalog_conflict"
+
+class ReportCatalogValidationError(AppError):
+    """A module/section/report-section request the catalog cannot accept
+    (unknown handler, wrong report domain, inactive section, ...)."""
+    status_code = 422
+    code = "report_catalog_invalid"

@@ -17,10 +17,11 @@ from app.reporting.constants import SECTION_RECOMMENDATIONS
 from app.reporting.llm import fallback_provider
 from app.reporting.llm.base import BaseLLMProvider, LLMError
 from app.reporting.llm.factory import get_provider_chain
-from app.reporting.llm.prompt_manager import SECTION_SPECS, build_context, render
+from app.reporting.library import LibraryModule, is_module_handler, metric_key
+from app.reporting.llm.prompt_manager import SECTION_SPECS, build_context, render, render_library
 from app.reporting.llm.response_validator import ValidatedSection, validate_section
 from app.reporting.repositories.insight_repository import InsightRepository
-from app.reporting.schemas.report_insight import Insight
+from app.reporting.schemas.report_insight import Insight, SectionInsightOut
 from app.reporting.schemas.report_summary import ReportSummary
 from app.reporting.utils.report_helpers import now_iso
 
@@ -56,6 +57,7 @@ class InsightService:
         *,
         llm_provider: str | None = None,
         persist: bool = True,
+        modules: list[LibraryModule] | None = None,
     ) -> InsightGenerationResult:
         result = InsightGenerationResult()
         chain = get_provider_chain(llm_provider)
@@ -63,10 +65,15 @@ class InsightService:
             f"{chain[0].name}:{_provider_model(chain[0].name)}" if chain else "fallback"
         )
 
-        for section in sections:
-            if section not in SECTION_SPECS:
-                continue  # rendered from metrics only (e.g. scorecard, topic table)
-            validated, via_llm, used = await self._run_section(section, summary, chain)
+        # Built-in handlers by id, then module sections (library / user-built)
+        # keyed by their module id.
+        jobs = [(s, None) for s in sections if s in SECTION_SPECS and not is_module_handler(s)]
+        jobs += [(m.module_id, m) for m in {m.module_id: m for m in modules or []}.values()]
+        for section, module in jobs:
+            if module is not None:
+                validated, via_llm, used = await self._run_library(module, summary, chain)
+            else:
+                validated, via_llm, used = await self._run_section(section, summary, chain)
             (result.sections_via_llm if via_llm else result.sections_via_fallback).append(section)
             model = _provider_model(used.name) if used else None
             result.insights.extend(
@@ -105,6 +112,45 @@ class InsightService:
         # Deterministic fallback (always schema-valid and metric-backed).
         raw = fallback_provider.build(section, summary)
         return validate_section(section, raw, summary), False, None
+
+    async def _run_library(
+        self, module: LibraryModule, summary: ReportSummary, chain: list[BaseLLMProvider]
+    ) -> tuple[ValidatedSection, bool, BaseLLMProvider | None]:
+        """Narrative for a module section: the module's analysis prompt over
+        its computed result; its computed insights otherwise."""
+        section = module.module_id
+        res = summary.module_results.get(section) or {}
+        if res.get("status") != "ok":
+            return ValidatedSection(ok=True, section=section, items=[]), False, None
+        schema = SectionInsightOut.model_json_schema()
+        context = {
+            "module": module.name,
+            "report_filters": summary.filters.model_dump(),
+            "records_analysed": res.get("records_analysed"),
+            "kpis": res.get("kpis"),
+            "table": res.get("table"),
+            "method_notes": res.get("notes"),
+            "example_mentions": [e.get("text") for e in res.get("evidence") or []],
+            "available_metric_ids": [metric_key(section, k["metric_id"]) for k in res.get("kpis") or []],
+        }
+        for provider in chain:
+            try:
+                raw = await provider.generate_structured(
+                    render_library(module.prompt, context, schema), schema)
+                validated = validate_section(section, raw, summary, SectionInsightOut)
+                if validated.ok:
+                    return validated, True, provider
+                _log.warning("event=llm_output_rejected provider=%s section=%s reason=%s",
+                             provider.name, section, validated.reason)
+            except LLMError as exc:
+                _log.warning("event=llm_failed provider=%s section=%s error=%s",
+                             provider.name, section, exc)
+        raw = {"headline": "", "points": [
+            {"title": p["title"], "observation": p["observation"],
+             "business_implication": p.get("business_implication"),
+             "supporting_metric_ids": p.get("supporting_metric_ids") or [],
+             "supporting_evidence_ids": []} for p in res.get("insights") or []]}
+        return validate_section(section, raw, summary, SectionInsightOut), False, None
 
     def _to_insights(self, section, validated: ValidatedSection, report_id,
                      summary: ReportSummary, *, source, model) -> list[Insight]:

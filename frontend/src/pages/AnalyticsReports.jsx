@@ -7,6 +7,10 @@ import DataTable from "../components/DataTable.jsx";
 import LoadingSpinner from "../components/LoadingSpinner.jsx";
 import WizardSteps from "../components/WizardSteps.jsx";
 import MultiSelectPicker from "../components/MultiSelectPicker.jsx";
+import SectionPickerModal from "../components/SectionPickerModal.jsx";
+import ReportSectionsModal from "../components/ReportSectionsModal.jsx";
+import AddModuleModal from "../components/AddModuleModal.jsx";
+import { PlusCircleIcon } from "../components/icons.jsx";
 import { formatIST } from "../lib/formatTime.js";
 import {
   getReportConfigSchema,
@@ -24,24 +28,25 @@ const AVAILABLE_FORMATS = ["pdf", "pptx", "xlsx"];
 const DEFAULT_FORMATS = ["pdf", "pptx"];
 const TOTAL_STEPS = 6;
 
-// Sections that belong to the pricing/availability/seller domain -- every
-// other section in the schema is a review/sentiment one. Mirrors
-// app/reporting/constants.py's PRICING_SECTIONS, since the frontend has no
-// access to the Python constants directly.
-const PRICING_SECTION_IDS = ["price_comparison", "availability_analysis", "seller_comparison"];
-const PRICING_REPORT_TYPES = ["pricing_intelligence"];
-
 function humanize(value) {
   return (value || "").replaceAll("_", " ").replace(/\b\w/g, (c) => c.toUpperCase());
 }
 
-function sectionsForType(allSections, reportType) {
-  const isPricing = PRICING_REPORT_TYPES.includes(reportType);
-  return (allSections || []).filter((s) => PRICING_SECTION_IDS.includes(s) === isPricing);
+// Modules (each with its sections) usable by a report type. Everything --
+// which modules/sections exist, which domain a report type reads -- comes
+// from /reports/config-schema (the report_modules/report_sections
+// collections); nothing about sections is hardcoded here.
+function modulesForType(schema, reportType) {
+  const domain = schema?.report_type_domains?.[reportType];
+  return (schema?.modules || [])
+    .filter((m) => !domain || m.domain === domain)
+    .map((m) => ({ ...m, sections: (m.sections || []).filter((s) => s.available) }))
+    .filter((m) => m.sections.length);
 }
 
 export default function AnalyticsReports() {
   const [schema, setSchema] = useState(null);
+  const [schemaError, setSchemaError] = useState(null);
   const [scopeOptions, setScopeOptions] = useState(null);
 
   const [step, setStep] = useState(1);
@@ -60,6 +65,14 @@ export default function AnalyticsReports() {
   const [submitted, setSubmitted] = useState(false);
   const [reports, setReports] = useState([]);
   const [metricsByReport, setMetricsByReport] = useState({});
+  const [sectionQuery, setSectionQuery] = useState("");
+  // "View more" popup: null (closed) | "all".
+  const [picker, setPicker] = useState(null);
+  const [pickerModules, setPickerModules] = useState([]);
+  const [pickerLoading, setPickerLoading] = useState(false);
+  const [pickerError, setPickerError] = useState(null);
+  const [sectionsReportId, setSectionsReportId] = useState(null);
+  const [catalogOpen, setCatalogOpen] = useState(false);
 
   function refreshReports() {
     listReports()
@@ -71,11 +84,9 @@ export default function AnalyticsReports() {
     getReportConfigSchema()
       .then((s) => {
         setSchema(s);
-        const first = s.report_types?.[0] || "";
-        setReportType(first);
-        setSections(sectionsForType(s.sections, first));
+        setReportType(s.report_types?.[0] || "");
       })
-      .catch(() => {});
+      .catch((err) => setSchemaError(err.message));
     getReportScopeOptions().then(setScopeOptions).catch(() => setScopeOptions(null));
     refreshReports();
   }, []);
@@ -89,7 +100,27 @@ export default function AnalyticsReports() {
 
   function handleReportTypeChange(value) {
     setReportType(value);
-    setSections(sectionsForType(schema?.sections, value));
+    // Keep only chosen sections the new report type can use.
+    const usable = new Set(modulesForType(schema, value).flatMap((m) => m.sections.map((s) => s.section_id)));
+    setSections((prev) => prev.filter((id) => usable.has(id)));
+    setSectionQuery("");
+  }
+
+  // Fetched fresh each time the popup opens, so sections added to the
+  // database since the page loaded are offered too.
+  async function openPicker(mode) {
+    setPicker(mode);
+    setPickerLoading(true);
+    setPickerError(null);
+    try {
+      const fresh = await getReportConfigSchema(reportType);
+      setSchema((prev) => ({ ...prev, ...fresh }));
+      setPickerModules(modulesForType(fresh, reportType));
+    } catch (err) {
+      setPickerError(err.message);
+    } finally {
+      setPickerLoading(false);
+    }
   }
 
   const platformOptions = useMemo(() => {
@@ -120,10 +151,33 @@ export default function AnalyticsReports() {
     [scopeOptions]
   );
 
-  const sectionOptions = useMemo(
-    () => sectionsForType(schema?.sections, reportType).map((s) => ({ value: s, label: humanize(s) })),
-    [schema, reportType]
+  const typeModules = useMemo(() => modulesForType(schema, reportType), [schema, reportType]);
+  const allTypeSections = useMemo(
+    () => typeModules.flatMap((m) => m.sections.map((s) => ({ ...s, module_name: m.name }))),
+    [typeModules]
   );
+  const sectionById = useMemo(
+    () => Object.fromEntries(allTypeSections.map((s) => [s.section_id, s])),
+    [allTypeSections]
+  );
+  // Shown up front: the featured (core) sections plus anything already
+  // chosen; a search looks through every section of the report type.
+  const visibleSections = useMemo(() => {
+    const q = sectionQuery.trim().toLowerCase();
+    if (q) {
+      return allTypeSections.filter(
+        (s) => s.name.toLowerCase().includes(q) || (s.description || "").toLowerCase().includes(q)
+      );
+    }
+    return allTypeSections.filter((s) => s.featured || sections.includes(s.section_id));
+  }, [allTypeSections, sectionQuery, sections]);
+  const hiddenCount = allTypeSections.length - allTypeSections.filter(
+    (s) => s.featured || sections.includes(s.section_id)
+  ).length;
+
+  function toggleSection(id) {
+    setSections((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  }
 
   async function loadMetrics(reportId) {
     try {
@@ -167,14 +221,16 @@ export default function AnalyticsReports() {
     setOutputFormats((prev) => (prev.includes(fmt) ? prev.filter((f) => f !== fmt) : [...prev, fmt]));
   }
 
-  const isPricing = PRICING_REPORT_TYPES.includes(reportType);
+  const isPricing = schema?.report_type_domains?.[reportType] === "pricing";
 
   return (
     <div>
       <PageHeader title="Analytics & Reports" breadcrumb="Workspace / Analytics & Reports" />
 
       <Card title="Create a new report" className="mb-4">
-        {!schema ? (
+        {schemaError && !schema ? (
+          <p className="text-sm text-coral py-3">Could not load report options: {schemaError}</p>
+        ) : !schema ? (
           <LoadingSpinner label="Loading report options…" />
         ) : submitted ? (
           <div className="py-3">
@@ -241,12 +297,111 @@ export default function AnalyticsReports() {
                   step={3} total={TOTAL_STEPS} title="Analysis modules"
                   onBack={() => setStep(2)} onNext={() => setStep(4)}
                 />
-                <MultiSelectPicker
-                  label={isPricing ? "Pricing / availability / seller modules" : "Review analytics sections"}
-                  description="Sections to include in the generated report."
-                  options={sectionOptions}
-                  value={sections}
-                  onChange={setSections}
+                <div className="mb-3">
+                  <div className="flex items-end justify-between gap-3 mb-1">
+                    <div>
+                      <label className="block text-sm font-medium text-plum">
+                        {isPricing ? "Pricing / availability / seller sections" : "Report sections"}
+                      </label>
+                      <p className="text-xs text-plum/50">
+                        Tick the sections to include. Search for others, use View more to see every listed
+                        section, or Add module to create the analysis you need.
+                      </p>
+                    </div>
+                    <div className="flex gap-2 shrink-0">
+                      <Button onClick={() => setCatalogOpen(true)}>
+                        <PlusCircleIcon /> Add module
+                      </Button>
+                    </div>
+                  </div>
+
+                  <input
+                    type="text"
+                    value={sectionQuery}
+                    onChange={(e) => setSectionQuery(e.target.value)}
+                    placeholder="Search all sections…"
+                    className="w-full rounded-lg border border-violet/25 bg-white px-3 py-1.5 text-sm text-plum mb-1.5 focus:outline-none focus:ring-2 focus:ring-violet/40"
+                  />
+
+                  {allTypeSections.length === 0 ? (
+                    <p className="text-xs text-plum/40 px-1 py-2">
+                      No sections are configured for this report type.
+                    </p>
+                  ) : (
+                    <div className="rounded-lg border border-violet/15 bg-white divide-y divide-violet/10">
+                      {visibleSections.length === 0 && (
+                        <p className="text-xs text-plum/40 px-3 py-2">No sections match your search.</p>
+                      )}
+                      {visibleSections.map((s) => (
+                        <label
+                          key={s.section_id}
+                          className={`flex items-start gap-2.5 px-3 py-1.5 cursor-pointer hover:bg-lavender/30 ${
+                            sections.includes(s.section_id) ? "bg-violet/10" : ""
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            className="accent-violet mt-0.5"
+                            checked={sections.includes(s.section_id)}
+                            onChange={() => toggleSection(s.section_id)}
+                          />
+                          <span>
+                            <span className="block text-sm text-plum">
+                              {s.name}
+                              <span className="ml-2 text-[10px] uppercase text-plum/40">{s.module_name}</span>
+                            </span>
+                            {s.description && <span className="block text-xs text-plum/50">{s.description}</span>}
+                          </span>
+                        </label>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="flex items-center justify-between mt-1.5">
+                    <p className="text-xs text-plum/50">
+                      {sections.length
+                        ? `${sections.length} selected`
+                        : "None selected: the core sections will be used."}
+                    </p>
+                    {!sectionQuery && hiddenCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => openPicker("all")}
+                        className="text-xs font-semibold text-violet hover:underline"
+                      >
+                        View more ({hiddenCount})
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <SectionPickerModal
+                  open={picker !== null}
+                  title="All sections"
+                  modules={pickerModules}
+                  loading={pickerLoading}
+                  error={pickerError}
+                  onRetry={() => openPicker(picker)}
+                  selected={sections}
+                  confirmLabel="Apply"
+                  onConfirm={(ids) =>
+                    setSections(ids)
+                  }
+                  onClose={() => setPicker(null)}
+                />
+
+                <AddModuleModal
+                  open={catalogOpen}
+                  reportType={reportType}
+                  onClose={() => setCatalogOpen(false)}
+                  onAdd={async (added) => {
+                    // Re-read the catalog so the added module is listed, then tick it.
+                    const fresh = await getReportConfigSchema(reportType);
+                    setSchema((prev) => ({ ...prev, ...fresh }));
+                    setSections((prev) =>
+                      prev.includes(added.section_id) ? prev : [...prev, added.section_id]
+                    );
+                  }}
                 />
               </>
             )}
@@ -310,7 +465,11 @@ export default function AnalyticsReports() {
                   <li><b>Brands:</b> {brands.length ? brands.join(", ") : "all"}</li>
                   <li><b>Platforms:</b> {platforms.length ? platforms.join(", ") : "all"}</li>
                   <li><b>Sellers:</b> {sellers.length || "all"}</li>
-                  <li><b>Modules:</b> {sections.map(humanize).join(", ") || "none selected"}</li>
+                  <li>
+                    <b>Sections:</b>{" "}
+                    {sections.map((id) => sectionById[id]?.name || id).join(", ") ||
+                      "core sections (none selected)"}
+                  </li>
                   <li><b>Data collection:</b> Use existing data</li>
                   <li><b>Output formats:</b> {outputFormats.join(", ").toUpperCase()}</li>
                 </ul>
@@ -344,6 +503,18 @@ export default function AnalyticsReports() {
                 return <Badge status={r.status} title={items.length ? items : undefined} />;
               },
             },
+            {
+              key: "include_sections",
+              label: "Sections",
+              render: (r) => (
+                <span className="text-xs">
+                  {(r.include_sections || []).length}
+                  {r.sections_updated_at && r.completed_at && r.sections_updated_at > r.completed_at && (
+                    <span className="block text-coral">changed — regenerate</span>
+                  )}
+                </span>
+              ),
+            },
             { key: "insight_count", label: "Insights" },
             {
               key: "created_at",
@@ -370,6 +541,9 @@ export default function AnalyticsReports() {
                       <Button variant="secondary">PPT</Button>
                     </a>
                   )}
+                  <Button variant="ghost" onClick={() => setSectionsReportId(r.report_id)}>
+                    Sections
+                  </Button>
                   <Button variant="ghost" onClick={() => loadMetrics(r.report_id)}>
                     Metrics
                   </Button>
@@ -380,6 +554,14 @@ export default function AnalyticsReports() {
           rows={reports}
         />
       </Card>
+
+      {sectionsReportId && (
+        <ReportSectionsModal
+          reportId={sectionsReportId}
+          onClose={() => setSectionsReportId(null)}
+          onChanged={refreshReports}
+        />
+      )}
 
       {Object.entries(metricsByReport).map(([reportId, metrics]) => (
         <Card key={reportId} title={`Metrics — ${reportId}`} className="mt-4">

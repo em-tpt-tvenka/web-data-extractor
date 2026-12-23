@@ -28,7 +28,6 @@ from app.reporting.constants import (
     SECTION_ENGAGEMENT_KPIS,
     SECTION_EXECUTIVE_SUMMARY,
     SECTION_INFLUENCER_VOICE,
-    SECTION_INTROS,
     SECTION_MEDIA_VOICE,
     SECTION_OUTLOOK,
     SECTION_PRICE_COMPARISON,
@@ -38,8 +37,11 @@ from app.reporting.constants import (
     SECTION_SCORECARD,
     SECTION_SELLER_COMPARISON,
     SECTION_SENTIMENT,
+    SECTION_TOPIC,
     SECTION_WHITESPACE,
 )
+from app.reporting.library import is_module_handler, module_key
+from app.reporting.library.base import fmt_value
 from app.reporting.schemas.report_summary import ReportSummary
 
 _log = get_logger("reporting.pptx")
@@ -80,7 +82,10 @@ class PptxReportGenerator:
     # ── public ───────────────────────────────────────────────────────────
 
     def generate(self, summary: ReportSummary, insights: list[dict],
-                 charts: dict[str, bytes], path: str | Path, title: str) -> str:
+                 charts: dict[str, bytes], path: str | Path, title: str,
+                 sections: list[dict]) -> str:
+        """``sections``: the report's configured sections in order (see
+        ``SectionCatalogService.sections_for_run``); only these get slides."""
         if not self.available:
             raise RuntimeError("python-pptx is not installed")
         from pptx.dml.color import RGBColor  # noqa: PLC0415
@@ -108,16 +113,16 @@ class PptxReportGenerator:
 
         if summary.summary_type in PRICING_SUMMARY_TYPES:
             self._footer_note = "All figures computed from scraped product/retailer data"
-            self._build_pricing_slides(summary, title, charts)
+            self._build_pricing_slides(summary, title, charts, sections, insights)
         else:
             self._footer_note = "All figures computed from scraped reviews"
-            self._build_review_slides(summary, insights, charts, title)
+            self._build_review_slides(summary, insights, charts, title, sections)
 
         prs.save(str(path))
         return str(path)
 
     def _build_review_slides(self, summary: ReportSummary, insights: list[dict],
-                              charts: dict[str, bytes], title: str) -> None:
+                              charts: dict[str, bytes], title: str, sections: list[dict]) -> None:
         by_section: dict[str, list[dict]] = {}
         for i in insights:
             by_section.setdefault(i.get("section"), []).append(i)
@@ -144,113 +149,169 @@ class PptxReportGenerator:
             f"With text: {cov.reviews_with_text}   |   "
             f"With date: {cov.reviews_with_date}")
 
-        slide, y = self._section_slide("Executive summary", SECTION_INTROS.get(SECTION_EXECUTIVE_SUMMARY))
-        self._executive_cards(slide, y, by_section.get(SECTION_EXECUTIVE_SUMMARY, [])[:6])
+        # ── configured sections (database catalog), in report order ─────
+        def charts_on(opts):
+            return opts.get("show_charts", True)
 
-        slide, y = self._section_slide("KPI scorecard", SECTION_INTROS.get(SECTION_SCORECARD))
-        self._scorecard(slide, y, [
-            ("Net sentiment", str(ss.net_sentiment)),
-            ("Positive %", str(ss.positive_pct)),
-            ("Negative %", str(ss.negative_pct)),
-            ("Avg rating", str(ss.average_rating)),
-        ])
-        self._img(slide, charts, "sentiment_donut", _MARGIN_IN, y + 1.5, 4.4, 3.3)
+        def r_executive(name, intro, opts):
+            slide, y = self._section_slide(name, intro)
+            self._executive_cards(slide, y, by_section.get(SECTION_EXECUTIVE_SUMMARY, [])[:opts.get("max_points", 6)])
 
-        if summary.brand_metrics:
-            slide, y = self._section_slide("Brand comparison", SECTION_INTROS.get(SECTION_BRAND_COMPARISON))
-            self._img(slide, charts, "share_of_voice", _MARGIN_IN, y, 5.85, 3.2)
-            self._img(slide, charts, "brand_net_sentiment", _MARGIN_IN + 6.1, y, 6.0, 3.2)
-            self._points(slide, y + 3.4, by_section.get(SECTION_BRAND_COMPARISON, []))
-
-            slide2, y2 = self._section_slide("Brand comparison — brand table", None)
-            self._brand_table(slide2, y2, summary.brand_metrics[:10])
-        else:
-            slide, y = self._section_slide("Brand comparison", SECTION_INTROS.get(SECTION_BRAND_COMPARISON))
-            self._points(slide, y, by_section.get(SECTION_BRAND_COMPARISON, []))
-
-        slide, y = self._section_slide("Sentiment analysis", SECTION_INTROS.get(SECTION_SENTIMENT))
-        self._img(slide, charts, "monthly_trend", _MARGIN_IN, y, 8.6, 3.3)
-        self._points(slide, y + 3.5, by_section.get(SECTION_SENTIMENT, []))
-
-        slide, y = self._section_slide("Category & topic insights", SECTION_INTROS.get(SECTION_CATEGORY))
-        self._img(slide, charts, "theme_bubbles", _MARGIN_IN, y, 5.85, 3.0)
-        self._img(slide, charts, "topic_bar", _MARGIN_IN + 6.1, y, 6.0, 3.0)
-        self._points(slide, y + 3.2, by_section.get(SECTION_CATEGORY, []))
-
-        slide, y = self._section_slide("Complaint analysis", SECTION_INTROS.get(SECTION_COMPLAINT))
-        self._img(slide, charts, "complaint_bar", _MARGIN_IN, y, 7.2, 3.1)
-        self._points(slide, y + 3.3, by_section.get(SECTION_COMPLAINT, []))
-
-        slide, y = self._section_slide("Risk & crisis watch", SECTION_INTROS.get(SECTION_RISK))
-        self._img(slide, charts, "risk_quadrant", _MARGIN_IN, y, 7.2, 3.3)
-        self._points(slide, y + 3.5, by_section.get(SECTION_RISK, []))
-
-        es = summary.engagement_summary
-        slide, y = self._section_slide("Engagement KPIs", SECTION_INTROS.get(SECTION_ENGAGEMENT_KPIS))
-        self._scorecard(slide, y, [
-            ("Posts", str(es.total_posts)), ("Likes", str(es.total_likes)),
-            ("Comments", str(es.total_comments)), ("Shares", str(es.total_shares)),
-            ("Avg. engagement/post", str(es.average_engagement_per_post)),
-        ])
-
-        if summary.channel_summary:
-            slide, y = self._section_slide("Social channel mix", SECTION_INTROS.get(SECTION_CHANNEL_MIX))
-            self._img(slide, charts, "channel_mix_bar", _MARGIN_IN, y, 5.85, 3.0)
-            self._img(slide, charts, "engagement_trend", _MARGIN_IN + 6.1, y, 6.0, 3.0)
-            self._channel_table(slide, y + 3.2, summary.channel_summary)
-
-        inf = summary.influencer_summary
-        slide, y = self._section_slide("Influencer voice", SECTION_INTROS.get(SECTION_INFLUENCER_VOICE))
-        self._scorecard(slide, y, [
-            ("Influencer posts", str(inf.influencer_posts)),
-            ("Influencer share %", str(inf.influencer_share_pct)),
-            ("Verified posts", str(inf.verified_posts)),
-            ("Verified share %", str(inf.verified_share_pct)),
-        ])
-        if inf.by_tier:
-            self._influencer_tier_table(slide, y + 1.4, inf.by_tier)
-
-        slide, y = self._section_slide("Promotion & campaign analysis", SECTION_INTROS.get(SECTION_PROMOTION))
-        if summary.promotion_summary:
-            self._promotion_table(slide, y, summary.promotion_summary)
-        else:
-            self._caption(slide, y, "No promotional products were observed in the scraped data for this period.")
-
-        slide, y = self._section_slide(
-            "After-sales experience (review-derived proxy)", SECTION_INTROS.get(SECTION_AFTERSALES))
-        if summary.aftersales_summary:
-            self._caption(slide, y, summary.aftersales_summary[0].proxy_note)
-            self._aftersales_table(slide, y + 0.4, summary.aftersales_summary)
-        else:
-            self._caption(slide, y, "No installation/repair/spares/warranty mentions found in the scraped reviews.")
-
-        slide, y = self._section_slide("Competitive white space", SECTION_INTROS.get(SECTION_WHITESPACE))
-        if summary.whitespace_summary:
-            self._whitespace_table(slide, y, summary.whitespace_summary)
-        else:
-            note = summary.unsupported_sections.get("competitive_white_space")
-            self._caption(slide, y, note or "No competitive gaps met the configured thresholds this period.")
-
-        slide, y = self._section_slide("Next-quarter outlook", SECTION_INTROS.get(SECTION_OUTLOOK))
-        self._caption(slide, y, summary.outlook_summary.caveat)
-        self._img(slide, charts, "outlook_projection", _MARGIN_IN, y + 0.4, 6.8, 2.8)
-        self._outlook_table(slide, y + 3.3, summary.outlook_summary.points)
-
-        ms = summary.media_summary
-        slide, y = self._section_slide("Media & news voice", SECTION_INTROS.get(SECTION_MEDIA_VOICE))
-        if ms.total_mentions:
+        def r_scorecard(name, intro, opts):
+            slide, y = self._section_slide(name, intro)
             self._scorecard(slide, y, [
-                ("Mentions", str(ms.total_mentions)), ("Net sentiment", str(ms.net_sentiment)),
-                ("Top keyword", ms.top_keyword or "—"),
-                ("Top keyword mentions", str(ms.top_keyword_mentions)),
+                ("Net sentiment", str(ss.net_sentiment)),
+                ("Positive %", str(ss.positive_pct)),
+                ("Negative %", str(ss.negative_pct)),
+                ("Avg rating", str(ss.average_rating)),
             ])
-            self._img(slide, charts, "media_source_bar", _MARGIN_IN, y + 1.3, 6.8, 2.3)
-            self._media_source_table(slide, y + 3.8, ms.by_source)
-        else:
-            self._caption(slide, y, "No Google News mentions found for this period.")
+            if charts_on(opts):
+                self._img(slide, charts, "sentiment_donut", _MARGIN_IN, y + 1.5, 4.4, 3.3)
 
-        slide, y = self._section_slide("Recommendations", SECTION_INTROS.get(SECTION_RECOMMENDATIONS))
-        self._reco_table(slide, y, by_section.get(SECTION_RECOMMENDATIONS, []))
+        def r_brands(name, intro, opts):
+            limit = opts.get("max_points", 2)
+            if summary.brand_metrics:
+                slide, y = self._section_slide(name, intro)
+                if charts_on(opts):
+                    self._img(slide, charts, "share_of_voice", _MARGIN_IN, y, 5.85, 3.2)
+                    self._img(slide, charts, "brand_net_sentiment", _MARGIN_IN + 6.1, y, 6.0, 3.2)
+                    y += 3.4
+                self._points(slide, y, by_section.get(SECTION_BRAND_COMPARISON, []), limit)
+                slide2, y2 = self._section_slide(f"{name} — brand table", None)
+                self._brand_table(slide2, y2, summary.brand_metrics[:10])
+            else:
+                slide, y = self._section_slide(name, intro)
+                self._points(slide, y, by_section.get(SECTION_BRAND_COMPARISON, []), limit)
+
+        def chart_then_points(name, intro, opts, chart, w, h, insight_section, default_limit):
+            slide, y = self._section_slide(name, intro)
+            if charts_on(opts) and self._img(slide, charts, chart, _MARGIN_IN, y, w, h):
+                y += h + 0.2
+            self._points(slide, y, by_section.get(insight_section, []), opts.get("max_points", default_limit))
+
+        def r_sentiment(name, intro, opts):
+            chart_then_points(name, intro, opts, "monthly_trend", 8.6, 3.3, SECTION_SENTIMENT, 3)
+
+        def r_category(name, intro, opts):
+            slide, y = self._section_slide(name, intro)
+            if charts_on(opts):
+                self._img(slide, charts, "theme_bubbles", _MARGIN_IN, y, 5.85, 3.0)
+                self._img(slide, charts, "topic_bar", _MARGIN_IN + 6.1, y, 6.0, 3.0)
+                y += 3.2
+            self._points(slide, y, by_section.get(SECTION_CATEGORY, []), opts.get("max_points", 2))
+
+        def r_topic(name, intro, opts):
+            # Topic insights are narrated with the category analysis.
+            chart_then_points(name, intro, opts, "topic_bar", 7.2, 3.1, SECTION_CATEGORY, 2)
+
+        def r_complaint(name, intro, opts):
+            chart_then_points(name, intro, opts, "complaint_bar", 7.2, 3.1, SECTION_COMPLAINT, 2)
+
+        def r_risk(name, intro, opts):
+            chart_then_points(name, intro, opts, "risk_quadrant", 7.2, 3.3, SECTION_RISK, 2)
+
+        def r_engagement(name, intro, opts):
+            es = summary.engagement_summary
+            slide, y = self._section_slide(name, intro)
+            self._scorecard(slide, y, [
+                ("Posts", str(es.total_posts)), ("Likes", str(es.total_likes)),
+                ("Comments", str(es.total_comments)), ("Shares", str(es.total_shares)),
+                ("Avg. engagement/post", str(es.average_engagement_per_post)),
+            ])
+
+        def r_channels(name, intro, opts):
+            slide, y = self._section_slide(name, intro)
+            if summary.channel_summary:
+                if charts_on(opts):
+                    self._img(slide, charts, "channel_mix_bar", _MARGIN_IN, y, 5.85, 3.0)
+                    self._img(slide, charts, "engagement_trend", _MARGIN_IN + 6.1, y, 6.0, 3.0)
+                    y += 3.2
+                self._channel_table(slide, y, summary.channel_summary)
+            else:
+                self._caption(slide, y, "No social posts matched the report filters.")
+
+        def r_influencers(name, intro, opts):
+            inf = summary.influencer_summary
+            slide, y = self._section_slide(name, intro)
+            self._scorecard(slide, y, [
+                ("Influencer posts", str(inf.influencer_posts)),
+                ("Influencer share %", str(inf.influencer_share_pct)),
+                ("Verified posts", str(inf.verified_posts)),
+                ("Verified share %", str(inf.verified_share_pct)),
+            ])
+            if inf.by_tier:
+                self._influencer_tier_table(slide, y + 1.4, inf.by_tier)
+
+        def r_promotion(name, intro, opts):
+            slide, y = self._section_slide(name, intro)
+            if summary.promotion_summary:
+                self._promotion_table(slide, y, summary.promotion_summary)
+            else:
+                self._caption(slide, y, "No promotional products were observed in the scraped data for this period.")
+
+        def r_aftersales(name, intro, opts):
+            slide, y = self._section_slide(name, intro)
+            if summary.aftersales_summary:
+                self._caption(slide, y, summary.aftersales_summary[0].proxy_note)
+                self._aftersales_table(slide, y + 0.4, summary.aftersales_summary)
+            else:
+                self._caption(slide, y, "No installation/repair/spares/warranty mentions found in the scraped reviews.")
+
+        def r_whitespace(name, intro, opts):
+            slide, y = self._section_slide(name, intro)
+            if summary.whitespace_summary:
+                self._whitespace_table(slide, y, summary.whitespace_summary)
+            else:
+                note = summary.unsupported_sections.get("competitive_white_space")
+                self._caption(slide, y, note or "No competitive gaps met the configured thresholds this period.")
+
+        def r_outlook(name, intro, opts):
+            slide, y = self._section_slide(name, intro)
+            self._caption(slide, y, summary.outlook_summary.caveat)
+            if charts_on(opts):
+                self._img(slide, charts, "outlook_projection", _MARGIN_IN, y + 0.4, 6.8, 2.8)
+                self._outlook_table(slide, y + 3.3, summary.outlook_summary.points)
+            else:
+                self._outlook_table(slide, y + 0.5, summary.outlook_summary.points)
+
+        def r_media(name, intro, opts):
+            ms = summary.media_summary
+            slide, y = self._section_slide(name, intro)
+            if ms.total_mentions:
+                self._scorecard(slide, y, [
+                    ("Mentions", str(ms.total_mentions)), ("Net sentiment", str(ms.net_sentiment)),
+                    ("Top keyword", ms.top_keyword or "—"),
+                    ("Top keyword mentions", str(ms.top_keyword_mentions)),
+                ])
+                if charts_on(opts):
+                    self._img(slide, charts, "media_source_bar", _MARGIN_IN, y + 1.3, 6.8, 2.3)
+                self._media_source_table(slide, y + 3.8, ms.by_source)
+            else:
+                self._caption(slide, y, "No Google News mentions found for this period.")
+
+        def r_recommendations(name, intro, opts):
+            slide, y = self._section_slide(name, intro)
+            self._reco_table(slide, y, by_section.get(SECTION_RECOMMENDATIONS, []))
+
+        _render_sections(sections, {
+            SECTION_EXECUTIVE_SUMMARY: r_executive,
+            SECTION_SCORECARD: r_scorecard,
+            SECTION_BRAND_COMPARISON: r_brands,
+            SECTION_SENTIMENT: r_sentiment,
+            SECTION_CATEGORY: r_category,
+            SECTION_TOPIC: r_topic,
+            SECTION_COMPLAINT: r_complaint,
+            SECTION_RISK: r_risk,
+            SECTION_ENGAGEMENT_KPIS: r_engagement,
+            SECTION_CHANNEL_MIX: r_channels,
+            SECTION_INFLUENCER_VOICE: r_influencers,
+            SECTION_PROMOTION: r_promotion,
+            SECTION_AFTERSALES: r_aftersales,
+            SECTION_WHITESPACE: r_whitespace,
+            SECTION_OUTLOOK: r_outlook,
+            SECTION_MEDIA_VOICE: r_media,
+            SECTION_RECOMMENDATIONS: r_recommendations,
+        }, lambda n, i, o, m: self._library_slides(summary, charts, by_section.get(m, []), n, i, o, m))
 
         slide, y = self._section_slide(
             "Appendix: methodology, definitions & data caveats",
@@ -260,7 +321,8 @@ class PptxReportGenerator:
     # ── pricing/availability/seller domain ──────────────────────────────────
 
     def _build_pricing_slides(self, summary: ReportSummary, title: str,
-                              charts: dict[str, bytes] | None = None) -> None:
+                              charts: dict[str, bytes] | None, sections: list[dict],
+                              insights: list[dict] | None = None) -> None:
         charts = charts or {}
         cov = summary.data_coverage
         pricing = summary.pricing_summary
@@ -279,26 +341,72 @@ class PptxReportGenerator:
             ("Categories", str(cov.categories)),
         ])
 
-        slide, y = self._section_slide(
-            "Price comparison across platforms & sellers", SECTION_INTROS.get(SECTION_PRICE_COMPARISON))
-        has_chart = self._img(slide, charts, "price_spread_bar", _MARGIN_IN, y, 5.85, 3.2)
-        table_x = _MARGIN_IN + 6.1 if has_chart else _MARGIN_IN
-        self._pricing_table(slide, y, pricing[:12], left_in=table_x)
+        def chart_table(name, intro, opts, chart, h, table_fn, rows):
+            slide, y = self._section_slide(name, intro)
+            has_chart = opts.get("show_charts", True) and self._img(
+                slide, charts, chart, _MARGIN_IN, y, 5.85, h)
+            table_fn(slide, y, rows, left_in=_MARGIN_IN + 6.1 if has_chart else _MARGIN_IN)
 
-        slide, y = self._section_slide("Availability by platform", SECTION_INTROS.get(SECTION_AVAILABILITY))
-        has_chart = self._img(slide, charts, "availability_stack", _MARGIN_IN, y, 5.85, 3.0)
-        table_x = _MARGIN_IN + 6.1 if has_chart else _MARGIN_IN
-        self._availability_table(slide, y, summary.availability_summary, left_in=table_x)
-
-        slide, y = self._section_slide("Seller comparison", SECTION_INTROS.get(SECTION_SELLER_COMPARISON))
-        has_chart = self._img(slide, charts, "seller_competitiveness_bar", _MARGIN_IN, y, 5.85, 3.2)
-        table_x = _MARGIN_IN + 6.1 if has_chart else _MARGIN_IN
-        self._seller_table(slide, y, summary.seller_summary[:12], left_in=table_x)
+        _render_sections(sections, {
+            SECTION_PRICE_COMPARISON: lambda n, i, o: chart_table(
+                n, i, o, "price_spread_bar", 3.2, self._pricing_table, pricing[:12]),
+            SECTION_AVAILABILITY: lambda n, i, o: chart_table(
+                n, i, o, "availability_stack", 3.0, self._availability_table, summary.availability_summary),
+            SECTION_SELLER_COMPARISON: lambda n, i, o: chart_table(
+                n, i, o, "seller_competitiveness_bar", 3.2, self._seller_table, summary.seller_summary[:12]),
+        }, lambda n, i, o, m: self._library_slides(
+            summary, charts, [x for x in insights or [] if x.get("section") == m], n, i, o, m))
 
         slide, y = self._section_slide(
             "Appendix: methodology & data caveats",
             "How the data was collected, and how far each number can be trusted.")
         self._appendix(slide, y, summary)
+
+    # ── module library sections ──────────────────────────────────────────
+
+    def _library_slides(self, summary, charts, points, name, intro, opts, module_id) -> None:
+        """A module-library result: KPI tiles, chart + table, then a findings
+        slide (insights, example mentions, method notes)."""
+        IN = self._Inches
+        res = (summary.module_results or {}).get(module_id) or {}
+        slide, y = self._section_slide(name, intro)
+        if res.get("status") != "ok":
+            reason = res.get("reason") or "the analysis was not computed for this summary"
+            self._caption(slide, y, f"Not enough data for this analysis: {reason}.")
+            return
+        kpis = res.get("kpis") or []
+        if kpis:
+            y = self._scorecard(slide, y, [(k["label"], fmt_value(k.get("value"), k.get("unit", "")))
+                                           for k in kpis])
+        left = _MARGIN_IN
+        if opts.get("show_charts", True) and (res.get("chart") or {}).get("values"):
+            n = len(res["chart"]["values"])
+            h = min(_SLIDE_H_IN - 0.75 - y, max(2.2, 0.32 * n + 1.0))
+            if self._img(slide, charts, f"lib:{module_id}", _MARGIN_IN, y, h * 6.4 / max(2.2, 0.32 * n + 1.0), h):
+                left = _MARGIN_IN + 6.1
+        table = res.get("table") or {}
+        max_rows = max(1, int((_SLIDE_H_IN - 0.75 - y) / 0.36) - 1)
+        rows = [[fmt_value(v) for v in row] for row in (table.get("rows") or [])[:max_rows]]
+        if rows:
+            width = _SLIDE_W_IN - _MARGIN_IN - left
+            frame = slide.shapes.add_table(len(rows) + 1, len(table["columns"]), IN(left), IN(y),
+                                           IN(width), IN(0.36 * (len(rows) + 1)))
+            self._style_table(frame.table, table["columns"], rows)
+            for cell in (c for r in frame.table.rows for c in r.cells):
+                for para in cell.text_frame.paragraphs:
+                    for run in para.runs:
+                        run.font.size = self._Pt(8.5)
+
+        slide, y = self._section_slide(f"{name}: key findings", None)
+        y = self._points(slide, y, points, opts.get("max_points", 3))
+        notes = [f"Example: “{e.get('text')}”" for e in (res.get("evidence") or [])[:2]]
+        notes += [f"Method: {n}" for n in res.get("notes") or []]
+        notes.append(f"Records analysed: {res.get('records_analysed', 0)}.")
+        for line in notes:
+            if y > _SLIDE_H_IN - 1.0:
+                break
+            self._caption(slide, y + 0.1, line)
+            y += 0.45
 
     def _cover_slide_pricing(self, title, cov, pricing, avg_spread) -> None:
         IN, RGB = self._Inches, self._RGBColor
@@ -627,9 +735,9 @@ class PptxReportGenerator:
             shp.line.width = self._Pt(0.75)
             shp.shadow.inherit = False
 
-    def _points(self, slide, top_in: float, items: list[dict]) -> float:
+    def _points(self, slide, top_in: float, items: list[dict], limit: int = 3) -> float:
         IN, Pt, RGB = self._Inches, self._Pt, self._RGBColor
-        items = items[:3]
+        items = items[:limit]
         if not items:
             return top_in
         cycle = [PALETTE["coral"], PALETTE["blue"], PALETTE["green"]]
@@ -852,3 +960,21 @@ class PptxReportGenerator:
             line("KPI definitions: Net sentiment = positive% − negative% over classified "
                 "reviews. Share of voice = brand mentions / branded mentions. "
                 "Complaints counted on negative/mixed reviews only.")
+
+
+def _render_sections(sections: list[dict], renderers: dict, library_renderer=None) -> None:
+    """Call each configured section's handler block in report order; a
+    module-library handler goes to ``library_renderer``; a handler this
+    generator has no block for is skipped (logged)."""
+    for sec in sections or []:
+        fn = renderers.get(sec.get("handler"))
+        if fn is None and library_renderer is not None and is_module_handler(sec.get("handler")):
+            library_renderer(sec.get("name") or sec.get("section_id"), sec.get("description") or None,
+                             sec.get("settings") or {}, module_key(sec))
+            continue
+        if fn is None:
+            _log.warning("event=section_not_rendered section=%s handler=%s",
+                         sec.get("section_id"), sec.get("handler"))
+            continue
+        fn(sec.get("name") or sec.get("section_id"), sec.get("description") or None,
+           sec.get("settings") or {})

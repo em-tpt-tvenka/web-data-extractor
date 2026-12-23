@@ -28,7 +28,6 @@ from app.reporting.constants import (
     SECTION_ENGAGEMENT_KPIS,
     SECTION_EXECUTIVE_SUMMARY,
     SECTION_INFLUENCER_VOICE,
-    SECTION_INTROS,
     SECTION_MEDIA_VOICE,
     SECTION_OUTLOOK,
     SECTION_PRICE_COMPARISON,
@@ -38,8 +37,11 @@ from app.reporting.constants import (
     SECTION_SCORECARD,
     SECTION_SELLER_COMPARISON,
     SECTION_SENTIMENT,
+    SECTION_TOPIC,
     SECTION_WHITESPACE,
 )
+from app.reporting.library import is_module_handler, module_key
+from app.reporting.library.base import fmt_value
 from app.reporting.schemas.report_summary import ReportSummary
 
 _log = get_logger("reporting.pdf")
@@ -165,15 +167,20 @@ class PdfReportGenerator:
     # ── public ───────────────────────────────────────────────────────────
 
     def generate(self, summary: ReportSummary, insights: list[dict],
-                 charts: dict[str, bytes], path: str | Path, title: str) -> str:
+                 charts: dict[str, bytes], path: str | Path, title: str,
+                 sections: list[dict]) -> str:
+        """``sections``: the report's configured sections in order, each
+        ``{section_id, name, description, handler, settings}`` (from
+        ``SectionCatalogService.sections_for_run``). Only these are rendered."""
         if not self.available:
             raise RuntimeError("ReportLab is not installed")
         if summary.summary_type in PRICING_SUMMARY_TYPES:
-            return self._generate_pricing(summary, path, title, charts)
-        return self._generate_review(summary, insights, charts, path, title)
+            return self._generate_pricing(summary, path, title, charts, sections, insights)
+        return self._generate_review(summary, insights, charts, path, title, sections)
 
     def _generate_review(self, summary: ReportSummary, insights: list[dict],
-                          charts: dict[str, bytes], path: str | Path, title: str) -> str:
+                          charts: dict[str, bytes], path: str | Path, title: str,
+                          sections: list[dict]) -> str:
         from reportlab.platypus import (  # noqa: PLC0415
             Image, PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle,
         )
@@ -271,8 +278,8 @@ class PdfReportGenerator:
             story.append(t)
             story.append(Spacer(1, 8))
 
-        def executive_cards(section):
-            items = by_section.get(section, [])[:6]
+        def executive_cards(section, limit=6):
+            items = by_section.get(section, [])[:limit]
             if not items:
                 return
             col_w = cw / 2 - 0.15
@@ -338,111 +345,176 @@ class PdfReportGenerator:
             f"With date: {cov.reviews_with_date}", "small")
         story.append(Spacer(1, 8))
 
-        heading("Executive summary", SECTION_INTROS.get(SECTION_EXECUTIVE_SUMMARY))
-        executive_cards(SECTION_EXECUTIVE_SUMMARY)
+        # ── configured sections (database catalog), in report order ─────
+        # Each section names a handler; the handler's block below is the
+        # existing analysis rendering. Heading + intro come from the section
+        # record, so a renamed/re-described section shows that way.
+        def r_executive(name, intro, opts):
+            heading(name, intro)
+            executive_cards(SECTION_EXECUTIVE_SUMMARY, opts.get("max_points", 6))
 
-        heading("KPI scorecard", SECTION_INTROS.get(SECTION_SCORECARD))
-        ss = summary.sentiment_summary
-        story.append(self._scorecard([
-            ("Net sentiment", str(ss.net_sentiment)),
-            ("Positive %", str(ss.positive_pct)),
-            ("Negative %", str(ss.negative_pct)),
-            ("Avg rating", str(ss.average_rating)),
-        ]))
-        img("sentiment_donut", 4.2, 3.0)
-
-        heading("Brand comparison", SECTION_INTROS.get(SECTION_BRAND_COMPARISON))
-        if summary.brand_metrics:
-            img_row([("share_of_voice", 4.4, 2.7), ("brand_net_sentiment", 6.0, 2.7)])
-            story.append(self._brand_table(summary))
-        points(SECTION_BRAND_COMPARISON, limit=2)
-
-        heading("Sentiment analysis", SECTION_INTROS.get(SECTION_SENTIMENT))
-        img("monthly_trend", 8.5, 3.2)
-        points(SECTION_SENTIMENT)
-
-        heading("Category & topic insights", SECTION_INTROS.get(SECTION_CATEGORY))
-        img_row([("theme_bubbles", 5.0, 2.8), ("topic_bar", 5.8, 2.8)])
-        points(SECTION_CATEGORY, limit=2)
-
-        heading("Complaint analysis", SECTION_INTROS.get(SECTION_COMPLAINT))
-        img("complaint_bar", 7.5, 3.0)
-        points(SECTION_COMPLAINT, limit=2)
-
-        heading("Risk & crisis watch", SECTION_INTROS.get(SECTION_RISK))
-        img("risk_quadrant", 6.8, 3.3)
-        points(SECTION_RISK, limit=2)
-
-        heading("Engagement KPIs", SECTION_INTROS.get(SECTION_ENGAGEMENT_KPIS))
-        es = summary.engagement_summary
-        story.append(self._scorecard([
-            ("Posts", str(es.total_posts)),
-            ("Likes", str(es.total_likes)),
-            ("Comments", str(es.total_comments)),
-            ("Shares", str(es.total_shares)),
-            ("Avg. engagement/post", str(es.average_engagement_per_post)),
-        ], col_width=cw / 5 - 0.12))
-
-        heading("Social channel mix", SECTION_INTROS.get(SECTION_CHANNEL_MIX))
-        if summary.channel_summary:
-            img_row([("channel_mix_bar", 4.4, 2.7), ("engagement_trend", 4.4, 2.7)])
-            story.append(self._channel_table(summary))
-
-        heading("Influencer voice", SECTION_INTROS.get(SECTION_INFLUENCER_VOICE))
-        inf = summary.influencer_summary
-        story.append(self._scorecard([
-            ("Influencer posts", str(inf.influencer_posts)),
-            ("Influencer share %", str(inf.influencer_share_pct)),
-            ("Verified posts", str(inf.verified_posts)),
-            ("Verified share %", str(inf.verified_share_pct)),
-        ], col_width=cw / 4 - 0.12))
-        if inf.by_tier:
-            story.append(Spacer(1, 8))
-            story.append(self._influencer_tier_table(summary))
-
-        heading("Promotion & campaign analysis", SECTION_INTROS.get(SECTION_PROMOTION))
-        if summary.promotion_summary:
-            story.append(self._promotion_table(summary))
-        else:
-            para("No promotional products were observed in the scraped data for this period.", "small")
-
-        heading("After-sales experience (review-derived proxy)", SECTION_INTROS.get(SECTION_AFTERSALES))
-        if summary.aftersales_summary:
-            para(f"<i>{_esc(summary.aftersales_summary[0].proxy_note)}</i>", "small")
-            story.append(Spacer(1, 6))
-            story.append(self._aftersales_table(summary))
-        else:
-            para("No installation/repair/spares/warranty mentions found in the scraped reviews.", "small")
-
-        heading("Competitive white space", SECTION_INTROS.get(SECTION_WHITESPACE))
-        if summary.whitespace_summary:
-            story.append(self._whitespace_table(summary))
-        else:
-            note = summary.unsupported_sections.get("competitive_white_space")
-            para(note or "No competitive gaps met the configured thresholds this period.", "small")
-
-        heading("Next-quarter outlook", SECTION_INTROS.get(SECTION_OUTLOOK))
-        para(f"<i>{_esc(summary.outlook_summary.caveat)}</i>", "small")
-        story.append(Spacer(1, 6))
-        img("outlook_projection", 6.8, 3.0)
-        story.append(self._outlook_table(summary))
-
-        heading("Media & news voice", SECTION_INTROS.get(SECTION_MEDIA_VOICE))
-        ms = summary.media_summary
-        if ms.total_mentions:
+        def r_scorecard(name, intro, opts):
+            heading(name, intro)
+            ss = summary.sentiment_summary
             story.append(self._scorecard([
-                ("Mentions", str(ms.total_mentions)),
-                ("Net sentiment", str(ms.net_sentiment)),
-                ("Top keyword", ms.top_keyword or "—"),
-                ("Top keyword mentions", str(ms.top_keyword_mentions)),
-            ], col_width=cw / 4 - 0.12))
-            img("media_source_bar", 6.8, 3.0)
-            story.append(self._media_source_table(summary))
-        else:
-            para("No Google News mentions found for this period.", "small")
+                ("Net sentiment", str(ss.net_sentiment)),
+                ("Positive %", str(ss.positive_pct)),
+                ("Negative %", str(ss.negative_pct)),
+                ("Avg rating", str(ss.average_rating)),
+            ]))
+            if opts.get("show_charts", True):
+                img("sentiment_donut", 4.2, 3.0)
 
-        heading("Recommendations", SECTION_INTROS.get(SECTION_RECOMMENDATIONS))
-        story.append(self._reco_table(by_section.get(SECTION_RECOMMENDATIONS, [])))
+        def r_brands(name, intro, opts):
+            heading(name, intro)
+            if summary.brand_metrics:
+                if opts.get("show_charts", True):
+                    img_row([("share_of_voice", 4.4, 2.7), ("brand_net_sentiment", 6.0, 2.7)])
+                story.append(self._brand_table(summary))
+            points(SECTION_BRAND_COMPARISON, limit=opts.get("max_points", 2))
+
+        def r_sentiment(name, intro, opts):
+            heading(name, intro)
+            if opts.get("show_charts", True):
+                img("monthly_trend", 8.5, 3.2)
+            points(SECTION_SENTIMENT, limit=opts.get("max_points", 3))
+
+        def r_category(name, intro, opts):
+            heading(name, intro)
+            if opts.get("show_charts", True):
+                img_row([("theme_bubbles", 5.0, 2.8), ("topic_bar", 5.8, 2.8)])
+            points(SECTION_CATEGORY, limit=opts.get("max_points", 2))
+
+        def r_topic(name, intro, opts):
+            # Topic insights are narrated with the category analysis.
+            heading(name, intro)
+            if opts.get("show_charts", True):
+                img("topic_bar", 7.5, 3.0)
+            points(SECTION_CATEGORY, limit=opts.get("max_points", 2))
+
+        def r_complaint(name, intro, opts):
+            heading(name, intro)
+            if opts.get("show_charts", True):
+                img("complaint_bar", 7.5, 3.0)
+            points(SECTION_COMPLAINT, limit=opts.get("max_points", 2))
+
+        def r_risk(name, intro, opts):
+            heading(name, intro)
+            if opts.get("show_charts", True):
+                img("risk_quadrant", 6.8, 3.3)
+            points(SECTION_RISK, limit=opts.get("max_points", 2))
+
+        def r_engagement(name, intro, opts):
+            heading(name, intro)
+            es = summary.engagement_summary
+            story.append(self._scorecard([
+                ("Posts", str(es.total_posts)),
+                ("Likes", str(es.total_likes)),
+                ("Comments", str(es.total_comments)),
+                ("Shares", str(es.total_shares)),
+                ("Avg. engagement/post", str(es.average_engagement_per_post)),
+            ], col_width=cw / 5 - 0.12))
+
+        def r_channels(name, intro, opts):
+            heading(name, intro)
+            if summary.channel_summary:
+                if opts.get("show_charts", True):
+                    img_row([("channel_mix_bar", 4.4, 2.7), ("engagement_trend", 4.4, 2.7)])
+                story.append(self._channel_table(summary))
+            else:
+                para("No social posts matched the report filters.", "small")
+
+        def r_influencers(name, intro, opts):
+            heading(name, intro)
+            inf = summary.influencer_summary
+            story.append(self._scorecard([
+                ("Influencer posts", str(inf.influencer_posts)),
+                ("Influencer share %", str(inf.influencer_share_pct)),
+                ("Verified posts", str(inf.verified_posts)),
+                ("Verified share %", str(inf.verified_share_pct)),
+            ], col_width=cw / 4 - 0.12))
+            if inf.by_tier:
+                story.append(Spacer(1, 8))
+                story.append(self._influencer_tier_table(summary))
+
+        def r_promotion(name, intro, opts):
+            heading(name, intro)
+            if summary.promotion_summary:
+                story.append(self._promotion_table(summary))
+            else:
+                para("No promotional products were observed in the scraped data for this period.", "small")
+
+        def r_aftersales(name, intro, opts):
+            heading(name, intro)
+            if summary.aftersales_summary:
+                para(f"<i>{_esc(summary.aftersales_summary[0].proxy_note)}</i>", "small")
+                story.append(Spacer(1, 6))
+                story.append(self._aftersales_table(summary))
+            else:
+                para("No installation/repair/spares/warranty mentions found in the scraped reviews.", "small")
+
+        def r_whitespace(name, intro, opts):
+            heading(name, intro)
+            if summary.whitespace_summary:
+                story.append(self._whitespace_table(summary))
+            else:
+                note = summary.unsupported_sections.get("competitive_white_space")
+                para(note or "No competitive gaps met the configured thresholds this period.", "small")
+
+        def r_outlook(name, intro, opts):
+            heading(name, intro)
+            para(f"<i>{_esc(summary.outlook_summary.caveat)}</i>", "small")
+            story.append(Spacer(1, 6))
+            if opts.get("show_charts", True):
+                img("outlook_projection", 6.8, 3.0)
+            story.append(self._outlook_table(summary))
+
+        def r_media(name, intro, opts):
+            heading(name, intro)
+            ms = summary.media_summary
+            if ms.total_mentions:
+                story.append(self._scorecard([
+                    ("Mentions", str(ms.total_mentions)),
+                    ("Net sentiment", str(ms.net_sentiment)),
+                    ("Top keyword", ms.top_keyword or "—"),
+                    ("Top keyword mentions", str(ms.top_keyword_mentions)),
+                ], col_width=cw / 4 - 0.12))
+                if opts.get("show_charts", True):
+                    img("media_source_bar", 6.8, 3.0)
+                story.append(self._media_source_table(summary))
+            else:
+                para("No Google News mentions found for this period.", "small")
+
+        def r_recommendations(name, intro, opts):
+            heading(name, intro)
+            story.append(self._reco_table(by_section.get(SECTION_RECOMMENDATIONS, [])))
+
+        renderers = {
+            SECTION_EXECUTIVE_SUMMARY: r_executive,
+            SECTION_SCORECARD: r_scorecard,
+            SECTION_BRAND_COMPARISON: r_brands,
+            SECTION_SENTIMENT: r_sentiment,
+            SECTION_CATEGORY: r_category,
+            SECTION_TOPIC: r_topic,
+            SECTION_COMPLAINT: r_complaint,
+            SECTION_RISK: r_risk,
+            SECTION_ENGAGEMENT_KPIS: r_engagement,
+            SECTION_CHANNEL_MIX: r_channels,
+            SECTION_INFLUENCER_VOICE: r_influencers,
+            SECTION_PROMOTION: r_promotion,
+            SECTION_AFTERSALES: r_aftersales,
+            SECTION_WHITESPACE: r_whitespace,
+            SECTION_OUTLOOK: r_outlook,
+            SECTION_MEDIA_VOICE: r_media,
+            SECTION_RECOMMENDATIONS: r_recommendations,
+        }
+        def r_library(name, intro, opts, module_id):
+            heading(name, intro)
+            self._library_block(story, summary, module_id, opts, img, para)
+            points(module_id, opts.get("max_points", 3))
+            self._library_footer(story, summary, module_id, para)
+
+        _render_sections(sections, renderers, r_library)
 
         heading("Appendix: methodology, definitions & data caveats",
                "How the data was collected and scored, and how far each number can be trusted.")
@@ -795,7 +867,8 @@ class PdfReportGenerator:
     # ── pricing/availability/seller domain ──────────────────────────────────
 
     def _generate_pricing(self, summary: ReportSummary, path: str | Path, title: str,
-                          charts: dict[str, bytes] | None = None) -> str:
+                          charts: dict[str, bytes] | None, sections: list[dict],
+                          insights: list[dict] | None = None) -> str:
         """Separate body from _generate_review: a pricing summary leaves every
         review-only field (sentiment_summary, brand_metrics, ...) at its empty
         default, so reusing the review layout would render a review report
@@ -882,18 +955,40 @@ class PdfReportGenerator:
         ], col_width=cw / 5 - 0.12))
         story.append(Spacer(1, 8))
 
-        heading("Price comparison across platforms & sellers",
-               SECTION_INTROS.get(SECTION_PRICE_COMPARISON))
-        img("price_spread_bar", 7.5, 3.0)
-        story.append(self._pricing_table(pricing))
+        def r_price(name, intro, opts):
+            heading(name, intro)
+            if opts.get("show_charts", True):
+                img("price_spread_bar", 7.5, 3.0)
+            story.append(self._pricing_table(pricing))
 
-        heading("Availability by platform", SECTION_INTROS.get(SECTION_AVAILABILITY))
-        img("availability_stack", 7.5, 2.9)
-        story.append(self._availability_table(summary.availability_summary))
+        def r_availability(name, intro, opts):
+            heading(name, intro)
+            if opts.get("show_charts", True):
+                img("availability_stack", 7.5, 2.9)
+            story.append(self._availability_table(summary.availability_summary))
 
-        heading("Seller comparison", SECTION_INTROS.get(SECTION_SELLER_COMPARISON))
-        img("seller_competitiveness_bar", 7.5, 3.0)
-        story.append(self._seller_table(summary.seller_summary))
+        def r_sellers(name, intro, opts):
+            heading(name, intro)
+            if opts.get("show_charts", True):
+                img("seller_competitiveness_bar", 7.5, 3.0)
+            story.append(self._seller_table(summary.seller_summary))
+
+        def r_library(name, intro, opts, module_id):
+            heading(name, intro)
+            self._library_block(story, summary, module_id, opts, img, para)
+            for p in [i for i in insights or [] if i.get("section") == module_id][:opts.get("max_points", 3)]:
+                text = f"• <b>{_esc(p.get('title'))}:</b> {_esc(p.get('observation'))}"
+                if p.get("business_implication"):
+                    text += f" {_esc(p['business_implication'])}"
+                para(text, "bullet")
+            story.append(Spacer(1, 6))
+            self._library_footer(story, summary, module_id, para)
+
+        _render_sections(sections, {
+            SECTION_PRICE_COMPARISON: r_price,
+            SECTION_AVAILABILITY: r_availability,
+            SECTION_SELLER_COMPARISON: r_sellers,
+        }, r_library)
 
         heading("Appendix: methodology & data caveats",
                "How the data was collected, and how far each number can be trusted.")
@@ -911,6 +1006,55 @@ class PdfReportGenerator:
         )
         doc.build(story, onFirstPage=self._cover_page, onLaterPages=self._footer_page)
         return str(path)
+
+    # ── module library sections ──────────────────────────────────────────
+
+    def _library_block(self, story, summary, module_id, opts, img, para) -> bool:
+        """KPI tiles, chart and table of a module-library result. Returns
+        False (after a note) when the module has no usable result."""
+        from reportlab.platypus import Paragraph, Spacer, Table  # noqa: PLC0415
+        res = (summary.module_results or {}).get(module_id) or {}
+        if res.get("status") != "ok":
+            reason = res.get("reason") or "the analysis was not computed for this summary"
+            para(f"<i>Not enough data for this analysis: {_esc(reason)}.</i>", "small")
+            return False
+        kpis = res.get("kpis") or []
+        if kpis:
+            story.append(self._scorecard([(k["label"], fmt_value(k.get("value"), k.get("unit", "")))
+                                          for k in kpis],
+                                         col_width=self._content_w_in / len(kpis) - 0.12))
+            story.append(Spacer(1, 8))
+        chart = res.get("chart") or {}
+        if opts.get("show_charts", True) and chart.get("values"):
+            n = len(chart["values"])
+            img(f"lib:{module_id}", 6.4, max(2.2, 0.32 * n + 1.0))
+        table = res.get("table") or {}
+        if table.get("rows"):
+            S = self._styles
+            head = [Paragraph(f"<b>{_esc(c)}</b>", S["table_cell"]) for c in table["columns"]]
+            body = [[Paragraph(_esc(fmt_value(v)), S["table_cell"]) for v in row] for row in table["rows"]]
+            width = self._content_w_in / len(table["columns"]) * self._inch
+            t = Table([head] + body, colWidths=[width] * len(table["columns"]), repeatRows=1)
+            t.setStyle(self._table_style())
+            para(f"<b>{_esc(table.get('title'))}</b>", "body")
+            story.append(Spacer(1, 4))
+            story.append(t)
+            story.append(Spacer(1, 8))
+        return True
+
+    def _library_footer(self, story, summary, module_id, para) -> None:
+        res = (summary.module_results or {}).get(module_id) or {}
+        if res.get("status") != "ok":
+            return
+        ev = res.get("evidence") or []
+        if ev:
+            para("<b>Example mentions</b>", "small")
+            for e in ev[:3]:
+                src = " · ".join(x for x in (e.get("brand"), e.get("platform")) if x)
+                para(f"“{_esc(e.get('text'))}”" + (f" <i>({_esc(src)})</i>" if src else ""), "small")
+        for note in res.get("notes") or []:
+            para(f"<i>Method: {_esc(note)}</i>", "small")
+        para(f"<i>Records analysed: {res.get('records_analysed', 0)}.</i>", "small")
 
     def _pricing_table(self, pricing):
         from reportlab.platypus import Paragraph, Table  # noqa: PLC0415
@@ -956,6 +1100,25 @@ class PdfReportGenerator:
         ])
         t.setStyle(self._table_style())
         return t
+
+
+def _render_sections(sections: list[dict], renderers: dict, library_renderer=None) -> None:
+    """Call each configured section's handler block in report order. A
+    module-library handler goes to ``library_renderer``. A handler without a
+    block in this generator is skipped (logged): its data is not part of
+    this report kind."""
+    for sec in sections or []:
+        fn = renderers.get(sec.get("handler"))
+        if fn is None and library_renderer is not None and is_module_handler(sec.get("handler")):
+            library_renderer(sec.get("name") or sec.get("section_id"), sec.get("description") or None,
+                             sec.get("settings") or {}, module_key(sec))
+            continue
+        if fn is None:
+            _log.warning("event=section_not_rendered section=%s handler=%s",
+                         sec.get("section_id"), sec.get("handler"))
+            continue
+        fn(sec.get("name") or sec.get("section_id"), sec.get("description") or None,
+           sec.get("settings") or {})
 
 
 class _Counter:

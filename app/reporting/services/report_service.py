@@ -17,9 +17,7 @@ from app.core.config import settings
 from app.core.exceptions import ReportNotFoundError, SummaryNotFoundError
 from app.core.logging import get_logger
 from app.reporting.constants import (
-    PRICING_SECTIONS,
     PRICING_SUMMARY_TYPES,
-    REVIEW_SECTIONS,
     OutputFormat,
     ReportStatus,
 )
@@ -27,8 +25,8 @@ from app.reporting.generators.chart_generator import ChartGenerator
 from app.reporting.generators.excel_generator import ExcelReportGenerator
 from app.reporting.generators.pdf_generator import PdfReportGenerator
 from app.reporting.generators.pptx_generator import PptxReportGenerator
+from app.reporting.library import resolve_module
 from app.reporting.repositories.artifact_repository import ArtifactRepository
-from app.reporting.repositories.indexes import ensure_reporting_indexes
 from app.reporting.repositories.insight_repository import InsightRepository
 from app.reporting.repositories.report_repository import ReportRepository
 from app.reporting.repositories.summary_repository import SummaryRepository
@@ -36,6 +34,7 @@ from app.reporting.schemas.report_request import ReportRequest, SummaryFiltersIn
 from app.reporting.schemas.report_summary import ReportSummary
 from app.reporting.services.insight_service import InsightService
 from app.reporting.services.report_summary_service import ReportSummaryService
+from app.reporting.services.section_catalog_service import SectionCatalogService, ensure_catalog
 from app.reporting.utils.report_helpers import now_iso
 
 _log = get_logger("reporting.report")
@@ -50,21 +49,19 @@ class ReportService:
         self.artifacts = ArtifactRepository()
         self.summary_service = ReportSummaryService()
         self.insight_service = InsightService()
+        self.catalog = SectionCatalogService()
 
     # ── creation / dispatch ────────────────────────────────────────────────
 
-    @staticmethod
-    def _default_sections(summary_type: str) -> list[str]:
-        """REVIEW_SECTIONS or PRICING_SECTIONS by domain -- not the combined
-        ALL_SECTIONS (config-schema's full catalog), so a pricing report
-        never tries to render empty review sections and vice versa."""
-        return (PRICING_SECTIONS if summary_type in PRICING_SUMMARY_TYPES
-                else REVIEW_SECTIONS)
-
     async def create_report(self, request: ReportRequest) -> dict:
-        await ensure_reporting_indexes()
+        await ensure_catalog()
+        # Validated against the database catalog before anything is stored:
+        # an unknown / inactive / other-domain section is a 404/422 here.
+        # No sections requested = the domain's featured catalog sections.
+        chosen = await self.catalog.sections_for_new_report(
+            request.summary_type.value, request.include_sections)
+        sections = [s["section_id"] for s in chosen]
         report_id = identifiers.report_id()
-        sections = request.include_sections or self._default_sections(request.summary_type.value)
         doc = {
             "_id": report_id,
             "tenant_id": request.tenant_id,
@@ -84,6 +81,7 @@ class ReportService:
             "completed_at": None,
         }
         await self.reports.create(doc)
+        await self.catalog.attach_new_report(report_id, chosen)
         self._dispatch(report_id)
         _log.info("event=report_created report_id=%s executor=%s",
                   report_id, settings.job_executor)
@@ -107,7 +105,7 @@ class ReportService:
     # ── pipeline ────────────────────────────────────────────────────────────
 
     async def run_report(self, report_id: str) -> None:
-        await ensure_reporting_indexes()
+        await ensure_catalog()
         doc = await self.reports.get(report_id)
         if doc is None:
             raise ReportNotFoundError(f"report '{report_id}' not found")
@@ -134,13 +132,30 @@ class ReportService:
                 _log.warning("event=report_no_data report_id=%s", report_id)
                 return
 
-            sections = request.include_sections or self._default_sections(request.summary_type.value)
+            # The report's configured sections (database), in order, each
+            # with its handler and effective settings.
+            sections = await self.catalog.sections_for_run(report_id, request.summary_type.value)
+            if not sections:
+                await self.reports.set_status(
+                    report_id, ReportStatus.failed.value,
+                    error="none of this report's sections is active in the report catalog",
+                    completed_at=now_iso())
+                _log.warning("event=report_no_sections report_id=%s", report_id)
+                return
+            handlers = list(dict.fromkeys(s["handler"] for s in sections))
+            # Module sections (library or user-built) run their own analysis
+            # on the dataset.
+            modules = [m for s in sections if (m := resolve_module(s)) is not None]
+            if modules:
+                summary = await self.summary_service.ensure_module_results(
+                    summary, self._filters(request), modules)
             await self.reports.set_status(report_id, ReportStatus.llm_generating.value)
             gen = await self.insight_service.generate(
-                report_id, summary, sections, llm_provider=request.llm_provider)
+                report_id, summary, handlers, llm_provider=request.llm_provider, modules=modules)
 
             await self.reports.set_status(report_id, ReportStatus.generating_files.value)
-            artifacts, failures = await self._generate_files(report_id, request, summary, gen.insights)
+            artifacts, failures = await self._generate_files(
+                report_id, request, summary, gen.insights, sections)
 
             status = (ReportStatus.partially_completed if failures
                       else ReportStatus.completed).value
@@ -164,23 +179,26 @@ class ReportService:
             _log.exception("event=report_failed report_id=%s", report_id)
             raise
 
+    @staticmethod
+    def _filters(request: ReportRequest) -> SummaryFiltersIn:
+        return SummaryFiltersIn(
+            tenant_id=request.tenant_id, project_id=request.project_id,
+            platforms=request.platforms, brands=request.brands,
+            categories=request.categories, products=request.products,
+            sellers=request.sellers, date_range=request.date_range,
+        )
+
     async def _resolve_summary(self, report_id: str, request: ReportRequest) -> ReportSummary:
         if request.summary_id:
             existing = await self.summaries.get(request.summary_id)
             if existing is None:
                 raise SummaryNotFoundError(f"summary '{request.summary_id}' not found")
             return ReportSummary.model_validate(existing)
-        filters = SummaryFiltersIn(
-            tenant_id=request.tenant_id, project_id=request.project_id,
-            platforms=request.platforms, brands=request.brands,
-            categories=request.categories, products=request.products,
-            sellers=request.sellers, date_range=request.date_range,
-        )
         summary, _reused = await self.summary_service.get_or_create(
-            filters, request.summary_type.value)
+            self._filters(request), request.summary_type.value)
         return summary
 
-    async def _generate_files(self, report_id, request, summary, insights):
+    async def _generate_files(self, report_id, request, summary, insights, sections):
         out_dir = Path(settings.report_export_dir) / report_id
         insight_dicts = [i.model_dump() for i in insights]
         formats = {f.value for f in request.output_formats}
@@ -203,7 +221,7 @@ class ReportService:
             try:
                 path = await asyncio.to_thread(
                     ExcelReportGenerator().generate, summary, insight_dicts,
-                    out_dir / "report.xlsx")
+                    out_dir / "report.xlsx", sections)
                 artifacts["xlsx"] = path
                 await self._save_artifact(report_id, request, "xlsx", path)
             except Exception as exc:
@@ -219,7 +237,7 @@ class ReportService:
                     title = request.title or default_title
                     path = await asyncio.to_thread(
                         pdf.generate, summary, insight_dicts, charts,
-                        out_dir / "report.pdf", title)
+                        out_dir / "report.pdf", title, sections)
                     artifacts["pdf"] = path
                     await self._save_artifact(report_id, request, "pdf", path)
                 except Exception as exc:
@@ -235,7 +253,7 @@ class ReportService:
                     title = request.title or default_title
                     path = await asyncio.to_thread(
                         pptx.generate, summary, insight_dicts, charts,
-                        out_dir / "report.pptx", title)
+                        out_dir / "report.pptx", title, sections)
                     artifacts["pptx"] = path
                     await self._save_artifact(report_id, request, "pptx", path)
                 except Exception as exc:
