@@ -57,9 +57,11 @@ def _clean_refs(
 
 
 def validate_section(
-    section: str, raw: dict[str, Any], summary: ReportSummary
+    section: str, raw: dict[str, Any], summary: ReportSummary, model_cls: Any = None
 ) -> ValidatedSection:
-    _, model_cls = SECTION_SPECS[section]
+    """``model_cls`` defaults to the section's SECTION_SPECS response model
+    (module-library sections pass SectionInsightOut)."""
+    model_cls = model_cls or SECTION_SPECS[section][1]
     try:
         parsed = model_cls.model_validate(raw)
     except ValidationError as exc:

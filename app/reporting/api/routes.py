@@ -21,9 +21,9 @@ from app.core.exceptions import (
     ReportNotFoundError,
     SummaryNotFoundError,
 )
+from app.reporting.catalog.handlers import HANDLERS, domain_of_summary_type
+from app.reporting.library import ModuleResult
 from app.reporting.constants import (
-    ALL_SECTIONS,
-    UNSUPPORTED_SECTIONS,
     OutputFormat,
     ReportType,
     SummaryType,
@@ -32,6 +32,16 @@ from app.reporting.repositories.artifact_repository import ArtifactRepository
 from app.reporting.repositories.insight_repository import InsightRepository
 from app.reporting.repositories.report_repository import ReportRepository
 from app.reporting.repositories.summary_repository import SummaryRepository
+from app.reporting.schemas.report_catalog import (
+    CustomModuleRequest,
+    ModuleCreate,
+    ModuleUpdate,
+    ReportSectionsAdd,
+    ReportSectionsReorder,
+    ReportSectionUpdate,
+    SectionCreate,
+    SectionUpdate,
+)
 from app.reporting.schemas.report_request import ReportRequest, SummaryFiltersIn, SummaryRequest
 from app.reporting.schemas.report_response import (
     ReportListResponse,
@@ -40,6 +50,7 @@ from app.reporting.schemas.report_response import (
 )
 from app.reporting.services.report_service import ReportService
 from app.reporting.services.report_summary_service import ReportSummaryService
+from app.reporting.services.section_catalog_service import SectionCatalogService
 from app.storage.database import get_db
 
 router = APIRouter(prefix="/reports", tags=["reports"])
@@ -50,6 +61,7 @@ _insights = InsightRepository()
 _artifacts = ArtifactRepository()
 _report_service = ReportService()
 _summary_service = ReportSummaryService()
+_catalog = SectionCatalogService()
 
 
 def _to_response(doc: dict) -> ReportResponse:
@@ -70,6 +82,7 @@ def _to_response(doc: dict) -> ReportResponse:
         error=doc.get("error"),
         created_at=doc.get("created_at"),
         completed_at=doc.get("completed_at"),
+        sections_updated_at=doc.get("sections_updated_at"),
     )
 
 
@@ -117,16 +130,145 @@ async def get_summary(summary_id: str) -> dict:
 # ── config schema (declared BEFORE /{report_id} so it is not shadowed) ──────
 
 @router.get("/config-schema")
-async def report_config_schema() -> dict:
+async def report_config_schema(
+    report_type: Annotated[str | None, Query(description="Only modules/sections usable by this report type")] = None,
+) -> dict:
+    """Everything the report wizard renders. ``modules`` (each with its
+    ``sections``) comes from the report_modules / report_sections
+    collections; ``sections`` is the flat list of usable section ids, kept
+    for existing clients."""
+    domain = domain_of_summary_type(report_type) if report_type else None
+    modules = await _catalog.catalog(domain=domain)
     return {
         "summary_types": [t.value for t in SummaryType],
         "report_types": [t.value for t in ReportType],
-        "sections": ALL_SECTIONS,
+        # Which catalog domain each report type draws its sections from.
+        "report_type_domains": {t.value: domain_of_summary_type(t.value) for t in ReportType},
+        "modules": modules,
+        "sections": [s["section_id"] for m in modules for s in m["sections"] if s["available"]],
         "output_formats": [f.value for f in OutputFormat],
         "llm_providers": ["fallback", "ollama", "gemini", "openrouter"],
-        "unsupported_sections": UNSUPPORTED_SECTIONS,
+        "unsupported_sections": await _catalog.unsupported_sections(),
         "notes": "tenant_id/project_id are optional scoping filters (no auth layer).",
     }
+
+
+# ── module library (declared before /{report_id}) ───────────────────────────
+
+@router.get("/library")
+async def module_library(
+    report_type: Annotated[str | None, Query(description="Only modules usable by this report type")] = None,
+    domain: Annotated[str | None, Query(description="Or: only modules of this domain (review | pricing)")] = None,
+) -> dict:
+    """The module library behind ``+ Add module``: real analytics modules
+    grouped by category, each with its data fields, metrics, analysis prompt,
+    report template, whether it is already added, and a data check of its
+    fields against the scraped collections."""
+    if report_type:
+        domain = domain_of_summary_type(report_type)
+    categories = await _catalog.library(domain=domain)
+    return {"categories": categories,
+            "count": sum(len(c["sections"]) for c in categories),
+            "result_schema": ModuleResult.model_json_schema()}
+
+
+def _custom_domain(body: CustomModuleRequest) -> str:
+    return domain_of_summary_type(body.report_type) if body.report_type else (body.domain or "review")
+
+
+@router.post("/library/build")
+async def build_custom_module(body: CustomModuleRequest) -> dict:
+    """Preview a module built from a typed name + analysis goal: its
+    generated definition (keywords, metrics, data fields, instructions,
+    report layout) and its result on the scraped data. Saves nothing."""
+    return await _catalog.build_module(body.name, body.goal, _custom_domain(body))
+
+
+@router.post("/library/create", status_code=status.HTTP_201_CREATED)
+async def create_custom_module(body: CustomModuleRequest) -> dict:
+    """Build, validate against the data and save a typed module so it can be
+    used in reports (422 when the data cannot support it)."""
+    return await _catalog.create_custom_module(body.name, body.goal, _custom_domain(body))
+
+
+@router.post("/library/{section_id}/add")
+async def add_library_module(section_id: str) -> dict:
+    """Add a library module to the catalog so it can be used in reports."""
+    return await _catalog.add_library_module(section_id)
+
+
+# ── report module / section catalog (database-backed) ───────────────────────
+
+@router.get("/handlers")
+async def list_handlers() -> dict:
+    """Analysis handlers a section record can point at."""
+    return {"handlers": [
+        {"handler": h.handler_id, "domain": h.domain, "has_narrative": h.has_narrative,
+         "library": h.library,
+         "settings": h.settings}
+        for h in HANDLERS.values()
+    ]}
+
+
+@router.get("/modules")
+async def list_modules(
+    domain: Annotated[str | None, Query()] = None,
+    include_inactive: Annotated[bool, Query()] = False,
+) -> dict:
+    modules = await _catalog.catalog(domain=domain, include_inactive=include_inactive)
+    return {"modules": modules, "count": len(modules)}
+
+
+@router.post("/modules", status_code=status.HTTP_201_CREATED)
+async def create_module(body: ModuleCreate) -> dict:
+    return await _catalog.create_module(body)
+
+
+@router.get("/modules/{module_id}/sections")
+async def get_module_sections(
+    module_id: str, include_inactive: Annotated[bool, Query()] = False,
+) -> dict:
+    return await _catalog.module_sections(module_id, include_inactive=include_inactive)
+
+
+@router.patch("/modules/{module_id}")
+async def update_module(module_id: str, body: ModuleUpdate) -> dict:
+    return await _catalog.update_module(module_id, body)
+
+
+@router.delete("/modules/{module_id}")
+async def delete_module(module_id: str) -> dict:
+    return await _catalog.delete_module(module_id)
+
+
+@router.get("/sections")
+async def list_sections(
+    domain: Annotated[str | None, Query()] = None,
+    include_inactive: Annotated[bool, Query()] = False,
+) -> dict:
+    modules = await _catalog.catalog(domain=domain, include_inactive=include_inactive)
+    sections = [{**s, "module_name": m["name"]} for m in modules for s in m["sections"]]
+    return {"sections": sections, "count": len(sections)}
+
+
+@router.get("/sections/{section_id}")
+async def get_section(section_id: str) -> dict:
+    return await _catalog.get_section(section_id)
+
+
+@router.post("/sections", status_code=status.HTTP_201_CREATED)
+async def create_section(body: SectionCreate) -> dict:
+    return await _catalog.create_section(body)
+
+
+@router.patch("/sections/{section_id}")
+async def update_section(section_id: str, body: SectionUpdate) -> dict:
+    return await _catalog.update_section(section_id, body)
+
+
+@router.delete("/sections/{section_id}")
+async def delete_section(section_id: str) -> dict:
+    return await _catalog.delete_section(section_id)
 
 
 # Registered before /{report_id} below (same reason as /config-schema) so
@@ -223,6 +365,42 @@ async def get_report_metrics(report_id: str) -> dict:
         "data_coverage": summary.get("data_coverage", {}),
         "data_quality": summary.get("data_quality", {}),
     }
+
+
+# ── a report's own sections ──────────────────────────────────────────────────
+
+@router.get("/{report_id}/sections")
+async def get_report_sections(report_id: str) -> dict:
+    """The report's sections in order, the sections it can still add, and
+    the catalog modules for its report type."""
+    await _load_report(report_id)
+    return await _catalog.report_configuration(report_id)
+
+
+@router.post("/{report_id}/sections")
+async def add_report_sections(report_id: str, body: ReportSectionsAdd) -> dict:
+    """Add sections (appended in the given order). Sections the report
+    already has are skipped and listed in ``skipped_duplicates``."""
+    await _load_report(report_id)
+    return await _catalog.add_to_report(report_id, body)
+
+
+@router.put("/{report_id}/sections/order")
+async def reorder_report_sections(report_id: str, body: ReportSectionsReorder) -> dict:
+    await _load_report(report_id)
+    return await _catalog.reorder_report_sections(report_id, body.section_ids)
+
+
+@router.patch("/{report_id}/sections/{section_id}")
+async def update_report_section(report_id: str, section_id: str, body: ReportSectionUpdate) -> dict:
+    await _load_report(report_id)
+    return await _catalog.update_report_section(report_id, section_id, body)
+
+
+@router.delete("/{report_id}/sections/{section_id}")
+async def remove_report_section(report_id: str, section_id: str) -> dict:
+    await _load_report(report_id)
+    return await _catalog.remove_from_report(report_id, section_id)
 
 
 @router.post("/{report_id}/regenerate", response_model=ReportResponse,

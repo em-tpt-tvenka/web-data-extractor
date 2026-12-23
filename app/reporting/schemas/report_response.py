@@ -40,6 +40,9 @@ class ReportResponse(BaseModel):
     error: str | None = None
     created_at: str | None = None
     completed_at: str | None = None
+    # Last add/remove/reorder of the report's sections; later than
+    # completed_at = the files predate the current configuration.
+    sections_updated_at: str | None = None
 
 
 class ReportListResponse(BaseModel):

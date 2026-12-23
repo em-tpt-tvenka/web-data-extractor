@@ -33,7 +33,8 @@ from app.reporting.analytics import (
     trend_analytics,
     whitespace_analytics,
 )
-from app.reporting.constants import PRICING_SUMMARY_TYPES, UNSUPPORTED_SECTIONS
+from app.reporting.constants import PRICING_SUMMARY_TYPES
+from app.reporting.library import LibraryModule, metric_index_entries, run_module
 from app.reporting.repositories.indexes import ensure_reporting_indexes
 from app.reporting.repositories.news_repository import NewsRepository
 from app.reporting.repositories.summary_repository import SummaryRepository
@@ -98,12 +99,49 @@ class ReportSummaryService:
                 _log.info("event=summary_reused summary_id=%s", existing["_id"])
                 return ReportSummary.model_validate(existing), True
 
+        # Catalog entries the data cannot back (report_sections with a
+        # config.unsupported_reason), read from the database each time.
+        from app.reporting.services.section_catalog_service import SectionCatalogService  # noqa: PLC0415
+        unsupported = await SectionCatalogService().unsupported_sections()
         summary = (self._build_pricing(filters, summary_type, bundle, key) if is_pricing
-                   else self._build(filters, summary_type, bundle, social_bundle, news_mentions, key))
+                   else self._build(filters, summary_type, bundle, social_bundle, news_mentions, key,
+                                    unsupported))
         await self.repo.save(summary)
         _log.info("event=summary_created summary_id=%s reviews=%d products=%d",
                   summary.id, summary.data_coverage.total_reviews, summary.data_coverage.total_products)
         return summary, False
+
+    async def ensure_module_results(
+        self, summary: ReportSummary, filters: SummaryFiltersIn, modules: list[LibraryModule]
+    ) -> ReportSummary:
+        """Compute the module results (library or user-built modules) that
+        the summary does not hold yet, or holds from another version of the
+        module, from the same dataset the summary was built from, and store
+        them on the summary (results + their metrics in ``metric_index``)."""
+        needed = [m for m in {m.module_id: m for m in modules}.values()
+                  if (summary.module_results.get(m.module_id) or {}).get("version") != m.version]
+        if not needed:
+            return summary
+        is_pricing = summary.summary_type in PRICING_SUMMARY_TYPES
+        records = ((await self.price_data.fetch(filters)).listings if is_pricing
+                   else (await self.data.fetch(filters)).reviews)
+        ctx = {"summary_type": summary.summary_type, "filters": filters.model_dump()}
+        for module in needed:
+            module_id = module.module_id
+            try:
+                result = run_module(module, records, ctx)
+            except Exception as exc:  # a module bug must not fail the report
+                _log.exception("event=library_module_failed module=%s", module_id)
+                result = {"module_id": module_id, "name": module.name,
+                          "version": module.version, "status": "error",
+                          "reason": f"calculation failed: {exc}", "records_analysed": len(records)}
+            summary.module_results[module_id] = result
+            summary.metric_index.update(metric_index_entries(result))
+            _log.info("event=library_module_computed module=%s status=%s records=%d",
+                      module_id, result.get("status"), len(records))
+        summary.updated_at = now_iso()
+        await self.repo.save(summary)
+        return summary
 
     # ── pricing/availability/seller assembly ────────────────────────────────
 
@@ -175,6 +213,7 @@ class ReportSummaryService:
         self, filters: SummaryFiltersIn, summary_type: str,
         bundle: DataBundle, social_bundle: SocialDataBundle,
         news_mentions: list[dict], key: str,
+        unsupported: dict[str, str] | None = None,
     ) -> ReportSummary:
         reviews = bundle.reviews
         posts = social_bundle.posts
@@ -212,7 +251,7 @@ class ReportSummaryService:
         )
         media, media_idx = media_voice_analytics.media_voice_summary(news_mentions)
 
-        unsupported_sections = dict(UNSUPPORTED_SECTIONS)
+        unsupported_sections = dict(unsupported or {})
         # Competitive white space needs exactly one brand in scope to name a
         # "client" vs. "competitors" -- otherwise it can't be inferred, so the
         # section is skipped rather than guessed.

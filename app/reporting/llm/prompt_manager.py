@@ -147,6 +147,20 @@ def _section_metric_ids(section: str, summary: ReportSummary) -> list[str]:
     return [k for k in keys if k.startswith(prefixes)] if prefixes else keys
 
 
+def render_library(analysis_prompt: str, context: dict[str, Any], response_schema: dict) -> str:
+    """Prompt for a module-library section: the module's own analysis
+    instructions over its computed result (app/reporting/library)."""
+    return (
+        f"{_ANALYST_SYSTEM_PRINCIPLES}\n"
+        f"TASK\n{analysis_prompt}\n\n"
+        "Write a one-sentence headline and 2-4 points. Every number you state must come from "
+        "CONTEXT (kpis / table). Put the ids of the metrics each point rests on, taken only from "
+        "available_metric_ids, in supporting_metric_ids; leave supporting_evidence_ids empty.\n\n"
+        f"CONTEXT\n{json.dumps(context, indent=2, default=str)}\n\n"
+        f"Respond with JSON only, matching this schema:\n{json.dumps(response_schema, indent=2, default=str)}\n"
+    )
+
+
 def render(section: str, context: dict[str, Any], response_schema: dict) -> str:
     template_file, _ = SECTION_SPECS[section]
     template = (_PROMPT_DIR / template_file).read_text(encoding="utf-8")

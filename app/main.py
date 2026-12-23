@@ -13,6 +13,7 @@ from app.core.exceptions import AppError
 from app.core.logging import configure_logging, get_logger
 from app.orchestrator.job_manager import _INLINE_TASKS, job_manager
 from app.reporting.api import routes as reporting_routes
+from app.reporting.catalog.migrations import run_reporting_migrations
 from app.reporting.repositories.indexes import ensure_reporting_indexes
 from app.storage.database import ensure_indexes
 
@@ -25,6 +26,9 @@ async def lifespan(app: FastAPI):
         await ensure_indexes()
         if settings.use_mongodb:
             await ensure_reporting_indexes()
+            # Report module/section catalog (database-backed): applies the
+            # one-time seed/backfill migration; a no-op once recorded.
+            await run_reporting_migrations()
             await captcha_state_repository.ensure_indexes()
             await anomaly_repository.ensure_indexes()
             await baseline_repository.ensure_indexes()

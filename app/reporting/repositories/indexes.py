@@ -8,7 +8,10 @@ from app.core.logging import get_logger
 from app.reporting.repositories import (
     REPORT_ARTIFACTS,
     REPORT_INSIGHTS,
+    REPORT_MODULES,
     REPORT_REVIEW_SENTIMENTS,
+    REPORT_SECTION_CONFIGS,
+    REPORT_SECTIONS,
     REPORT_SUMMARIES,
     REPORTS,
 )
@@ -46,6 +49,25 @@ _INDEXES = {
         ([("brand", ASCENDING)], {"name": "brand"}),
         ([("tenant_id", ASCENDING), ("project_id", ASCENDING)], {"name": "tenant_project"}),
         ([("sentiment", ASCENDING)], {"name": "sentiment"}),
+    ],
+    # Catalog: _id is the module/section id itself, so an id can exist once.
+    REPORT_MODULES: [
+        ([("display_order", ASCENDING)], {"name": "display_order"}),
+        ([("domain", ASCENDING), ("is_active", ASCENDING)], {"name": "domain_active"}),
+    ],
+    REPORT_SECTIONS: [
+        ([("module_id", ASCENDING), ("display_order", ASCENDING)], {"name": "module_order"}),
+        ([("handler", ASCENDING)], {"name": "handler"}),
+        ([("is_active", ASCENDING)], {"name": "is_active"}),
+    ],
+    # A report holds each section at most once: enforced by the database,
+    # not only by the service that adds sections.
+    REPORT_SECTION_CONFIGS: [
+        ([("report_id", ASCENDING), ("section_id", ASCENDING)],
+         {"name": "report_section_unique", "unique": True}),
+        ([("report_id", ASCENDING), ("display_order", ASCENDING)], {"name": "report_order"}),
+        ([("section_id", ASCENDING)], {"name": "section_id"}),
+        ([("module_id", ASCENDING)], {"name": "module_id"}),
     ],
 }
 
