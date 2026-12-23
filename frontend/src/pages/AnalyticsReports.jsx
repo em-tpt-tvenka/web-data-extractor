@@ -275,10 +275,10 @@ export default function AnalyticsReports() {
                   Leave a field empty to include everything currently stored for that dimension.
                 </p>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-x-5">
-                  <MultiSelectPicker label="Products" options={productOptions} value={products} onChange={setProducts} />
-                  <MultiSelectPicker label="Brands" options={brandOptions} value={brands} onChange={setBrands} />
-                  <MultiSelectPicker label="Platforms" options={platformOptions} value={platforms} onChange={setPlatforms} />
-                  <MultiSelectPicker label="Sellers" options={sellerOptions} value={sellers} onChange={setSellers} />
+                  <MultiSelectPicker label="Products" options={productOptions} value={products} onChange={setProducts} previewLimit={10} selectedFirst />
+                  <MultiSelectPicker label="Brands" options={brandOptions} value={brands} onChange={setBrands} previewLimit={10} selectedFirst />
+                  <MultiSelectPicker label="Platforms" options={platformOptions} value={platforms} onChange={setPlatforms} selectedFirst />
+                  <MultiSelectPicker label="Sellers" options={sellerOptions} value={sellers} onChange={setSellers} previewLimit={10} selectedFirst />
                 </div>
                 {!scopeOptions?.products?.length && (
                   <p className="text-xs text-plum/40 mt-1">
@@ -286,7 +286,7 @@ export default function AnalyticsReports() {
                   </p>
                 )}
                 {categoryOptions.length > 0 && (
-                  <MultiSelectPicker label="Categories" options={categoryOptions} value={categories} onChange={setCategories} />
+                  <MultiSelectPicker label="Categories" options={categoryOptions} value={categories} onChange={setCategories} previewLimit={10} selectedFirst />
                 )}
               </>
             )}

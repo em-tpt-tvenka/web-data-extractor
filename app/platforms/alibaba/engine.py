@@ -493,6 +493,19 @@ class AlibabaEngine:
         # fails fast with no extra DOM check, no extra notification, and no
         # extra request against an already-hostile session.
         self._captcha_block_confirmed = False
+        # Serializes the detect-and-notify sequence in _wait_for_captcha_clear
+        # so concurrent checkpoints (review_concurrency/product_concurrency >
+        # 1) can't all observe _captcha_block_confirmed as False and each run
+        # their own full handle_challenge() call before the first one has had
+        # a chance to set it -- several `await`s sit between that check and
+        # the flag being set, which a plain bool can't close by itself. Two
+        # distinct blocked URLs discovered within milliseconds of each other
+        # (two different seller/product pages, not a duplicate of the same
+        # one) were observed to each mint their own challenge this way, even
+        # with job_coordinator's own dedup in place (that check has the same
+        # race: both callers can see "no existing pending challenge" before
+        # either has finished creating one).
+        self._captcha_lock = asyncio.Lock()
         self._feedback_cache: dict = {}
         self._feedback_inflight: dict = {}
         self._feedback_sem = asyncio.Semaphore(max(1, cfg.feedback_concurrency))
@@ -719,46 +732,56 @@ class AlibabaEngine:
             raise BlockedError("alibaba: session already confirmed CAPTCHA-blocked this run")
         if not await self._has_captcha(page):
             return
-        _log.warning("event=captcha_detected url=%s", page.url[:90])
-        await asyncio.sleep(4)  # the slider sometimes clears on its own
-        if not await self._has_captcha(page):
+        async with self._captcha_lock:
+            # Re-check both conditions now that the lock is held: another
+            # checkpoint may have confirmed the block (nothing left to do but
+            # fail fast) or already resolved/cleared the session (this page's
+            # own apparent block may have been transient) while this task was
+            # waiting its turn.
+            if self._captcha_block_confirmed:
+                raise BlockedError("alibaba: session already confirmed CAPTCHA-blocked this run")
+            if not await self._has_captcha(page):
+                return
+            _log.warning("event=captcha_detected url=%s", page.url[:90])
+            await asyncio.sleep(4)  # the slider sometimes clears on its own
+            if not await self._has_captcha(page):
+                _log.info("event=captcha_cleared")
+                return
+
+            async def _clear_check() -> bool:
+                return not await self._has_captcha(page)
+
+            # _has_captcha already confirmed this is blocked, via mechanisms
+            # (the `punish-component` element, `window._config_.action`) that
+            # aren't expressible as a text/URL marker -- checkpoint_kind forces
+            # CaptchaDetector to treat it as CAPTCHA without re-deriving that
+            # from page text, so there's no risk of a mismatch between the two.
+            try:
+                await captcha_manager.handle_challenge(
+                    platform="alibaba", job_id=self.cfg.job_id, url=page.url,
+                    checkpoint_kind="slider_or_punish_challenge",
+                    headless=self.cfg.headless, wait_for_clear=_clear_check,
+                    wait_seconds=self.cfg.captcha_wait_seconds,
+                    # A headless worker has no visible browser to wait on this
+                    # in -- notify_only still creates and notifies a real,
+                    # resolvable challenge (Action Center/popup) instead of
+                    # silently failing with nothing for the user to see or act
+                    # on. Resolved out-of-band via alibaba.login_flow, mirroring
+                    # amazon.engine._ensure_signed_in.
+                    notify_only=self.cfg.headless,
+                )
+            except CaptchaUnresolvedError as exc:
+                # Confirmed unresolved (headless notify_only always lands here;
+                # headed mode lands here too once the human's wait times out or
+                # they give up) -- latch the breaker so every other checkpoint
+                # and every other concurrently-running product stops hitting
+                # Alibaba and re-reporting the same block for the rest of this
+                # run, instead of each rediscovering it independently.
+                self._captcha_block_confirmed = True
+                # Thin wrapper so downstream `except BlockedError` clauses elsewhere
+                # in this engine don't need to change.
+                raise BlockedError(str(exc)) from exc
             _log.info("event=captcha_cleared")
-            return
-
-        async def _clear_check() -> bool:
-            return not await self._has_captcha(page)
-
-        # _has_captcha already confirmed this is blocked, via mechanisms
-        # (the `punish-component` element, `window._config_.action`) that
-        # aren't expressible as a text/URL marker -- checkpoint_kind forces
-        # CaptchaDetector to treat it as CAPTCHA without re-deriving that
-        # from page text, so there's no risk of a mismatch between the two.
-        try:
-            await captcha_manager.handle_challenge(
-                platform="alibaba", job_id=self.cfg.job_id, url=page.url,
-                checkpoint_kind="slider_or_punish_challenge",
-                headless=self.cfg.headless, wait_for_clear=_clear_check,
-                wait_seconds=self.cfg.captcha_wait_seconds,
-                # A headless worker has no visible browser to wait on this
-                # in -- notify_only still creates and notifies a real,
-                # resolvable challenge (Action Center/popup) instead of
-                # silently failing with nothing for the user to see or act
-                # on. Resolved out-of-band via alibaba.login_flow, mirroring
-                # amazon.engine._ensure_signed_in.
-                notify_only=self.cfg.headless,
-            )
-        except CaptchaUnresolvedError as exc:
-            # Confirmed unresolved (headless notify_only always lands here;
-            # headed mode lands here too once the human's wait times out or
-            # they give up) -- latch the breaker so every other checkpoint
-            # and every other concurrently-running product stops hitting
-            # Alibaba and re-reporting the same block for the rest of this
-            # run, instead of each rediscovering it independently.
-            self._captcha_block_confirmed = True
-            # Thin wrapper so downstream `except BlockedError` clauses elsewhere
-            # in this engine don't need to change.
-            raise BlockedError(str(exc)) from exc
-        _log.info("event=captcha_cleared")
 
     async def _goto(self, page, url: str, *, wait_until: str = "domcontentloaded",
                     timeout_ms: int | None = None, settle_ms: int = 0) -> None:
