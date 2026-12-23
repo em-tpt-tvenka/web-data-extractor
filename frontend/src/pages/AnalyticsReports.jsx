@@ -7,7 +7,7 @@ import DataTable from "../components/DataTable.jsx";
 import LoadingSpinner from "../components/LoadingSpinner.jsx";
 import WizardSteps from "../components/WizardSteps.jsx";
 import MultiSelectPicker from "../components/MultiSelectPicker.jsx";
-import SectionPickerModal from "../components/SectionPickerModal.jsx";
+import ModuleSectionGroups from "../components/ModuleSectionGroups.jsx";
 import ReportSectionsModal from "../components/ReportSectionsModal.jsx";
 import AddModuleModal from "../components/AddModuleModal.jsx";
 import { PlusCircleIcon } from "../components/icons.jsx";
@@ -65,14 +65,12 @@ export default function AnalyticsReports() {
   const [submitted, setSubmitted] = useState(false);
   const [reports, setReports] = useState([]);
   const [metricsByReport, setMetricsByReport] = useState({});
-  const [sectionQuery, setSectionQuery] = useState("");
-  // "View more" popup: null (closed) | "all".
-  const [picker, setPicker] = useState(null);
-  const [pickerModules, setPickerModules] = useState([]);
-  const [pickerLoading, setPickerLoading] = useState(false);
-  const [pickerError, setPickerError] = useState(null);
   const [sectionsReportId, setSectionsReportId] = useState(null);
   const [catalogOpen, setCatalogOpen] = useState(false);
+  // After "Add module": the new module (its section is opened) and a note
+  // saying which section it went into.
+  const [revealSectionId, setRevealSectionId] = useState(null);
+  const [addedNote, setAddedNote] = useState(null);
 
   function refreshReports() {
     listReports()
@@ -103,24 +101,6 @@ export default function AnalyticsReports() {
     // Keep only chosen sections the new report type can use.
     const usable = new Set(modulesForType(schema, value).flatMap((m) => m.sections.map((s) => s.section_id)));
     setSections((prev) => prev.filter((id) => usable.has(id)));
-    setSectionQuery("");
-  }
-
-  // Fetched fresh each time the popup opens, so sections added to the
-  // database since the page loaded are offered too.
-  async function openPicker(mode) {
-    setPicker(mode);
-    setPickerLoading(true);
-    setPickerError(null);
-    try {
-      const fresh = await getReportConfigSchema(reportType);
-      setSchema((prev) => ({ ...prev, ...fresh }));
-      setPickerModules(modulesForType(fresh, reportType));
-    } catch (err) {
-      setPickerError(err.message);
-    } finally {
-      setPickerLoading(false);
-    }
   }
 
   const platformOptions = useMemo(() => {
@@ -160,24 +140,6 @@ export default function AnalyticsReports() {
     () => Object.fromEntries(allTypeSections.map((s) => [s.section_id, s])),
     [allTypeSections]
   );
-  // Shown up front: the featured (core) sections plus anything already
-  // chosen; a search looks through every section of the report type.
-  const visibleSections = useMemo(() => {
-    const q = sectionQuery.trim().toLowerCase();
-    if (q) {
-      return allTypeSections.filter(
-        (s) => s.name.toLowerCase().includes(q) || (s.description || "").toLowerCase().includes(q)
-      );
-    }
-    return allTypeSections.filter((s) => s.featured || sections.includes(s.section_id));
-  }, [allTypeSections, sectionQuery, sections]);
-  const hiddenCount = allTypeSections.length - allTypeSections.filter(
-    (s) => s.featured || sections.includes(s.section_id)
-  ).length;
-
-  function toggleSection(id) {
-    setSections((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
-  }
 
   async function loadMetrics(reportId) {
     try {
@@ -304,8 +266,8 @@ export default function AnalyticsReports() {
                         {isPricing ? "Pricing / availability / seller sections" : "Report sections"}
                       </label>
                       <p className="text-xs text-plum/50">
-                        Tick the sections to include. Search for others, use View more to see every listed
-                        section, or Add module to create the analysis you need.
+                        Open a category to see its sections. Tick a category to include all of its sections,
+                        then untick any you don't want, or Add module to create the analysis you need.
                       </p>
                     </div>
                     <div className="flex gap-2 shrink-0">
@@ -315,91 +277,45 @@ export default function AnalyticsReports() {
                     </div>
                   </div>
 
-                  <input
-                    type="text"
-                    value={sectionQuery}
-                    onChange={(e) => setSectionQuery(e.target.value)}
-                    placeholder="Search all sections…"
-                    className="w-full rounded-lg border border-violet/25 bg-white px-3 py-1.5 text-sm text-plum mb-1.5 focus:outline-none focus:ring-2 focus:ring-violet/40"
-                  />
-
                   {allTypeSections.length === 0 ? (
                     <p className="text-xs text-plum/40 px-1 py-2">
                       No sections are configured for this report type.
                     </p>
                   ) : (
-                    <div className="rounded-lg border border-violet/15 bg-white divide-y divide-violet/10">
-                      {visibleSections.length === 0 && (
-                        <p className="text-xs text-plum/40 px-3 py-2">No sections match your search.</p>
-                      )}
-                      {visibleSections.map((s) => (
-                        <label
-                          key={s.section_id}
-                          className={`flex items-start gap-2.5 px-3 py-1.5 cursor-pointer hover:bg-lavender/30 ${
-                            sections.includes(s.section_id) ? "bg-violet/10" : ""
-                          }`}
-                        >
-                          <input
-                            type="checkbox"
-                            className="accent-violet mt-0.5"
-                            checked={sections.includes(s.section_id)}
-                            onChange={() => toggleSection(s.section_id)}
-                          />
-                          <span>
-                            <span className="block text-sm text-plum">
-                              {s.name}
-                              <span className="ml-2 text-[10px] uppercase text-plum/40">{s.module_name}</span>
-                            </span>
-                            {s.description && <span className="block text-xs text-plum/50">{s.description}</span>}
-                          </span>
-                        </label>
-                      ))}
-                    </div>
+                    <ModuleSectionGroups
+                      modules={typeModules}
+                      selected={sections}
+                      onChange={setSections}
+                      revealSectionId={revealSectionId}
+                    />
                   )}
+                  {addedNote && <p className="text-xs text-emerald-700 mt-1.5">{addedNote}</p>}
 
-                  <div className="flex items-center justify-between mt-1.5">
-                    <p className="text-xs text-plum/50">
-                      {sections.length
-                        ? `${sections.length} selected`
-                        : "None selected: the core sections will be used."}
-                    </p>
-                    {!sectionQuery && hiddenCount > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => openPicker("all")}
-                        className="text-xs font-semibold text-violet hover:underline"
-                      >
-                        View more ({hiddenCount})
-                      </button>
-                    )}
-                  </div>
+                  <p className="text-xs text-plum/50 mt-1.5">
+                    {sections.length
+                      ? `${sections.length} selected`
+                      : "None selected: the core sections will be used."}
+                  </p>
                 </div>
-
-                <SectionPickerModal
-                  open={picker !== null}
-                  title="All sections"
-                  modules={pickerModules}
-                  loading={pickerLoading}
-                  error={pickerError}
-                  onRetry={() => openPicker(picker)}
-                  selected={sections}
-                  confirmLabel="Apply"
-                  onConfirm={(ids) =>
-                    setSections(ids)
-                  }
-                  onClose={() => setPicker(null)}
-                />
 
                 <AddModuleModal
                   open={catalogOpen}
                   reportType={reportType}
                   onClose={() => setCatalogOpen(false)}
                   onAdd={async (added) => {
-                    // Re-read the catalog so the added module is listed, then tick it.
+                    // Re-read the catalog so the added module is listed, then tick it
+                    // and open the section it was put in.
                     const fresh = await getReportConfigSchema(reportType);
                     setSchema((prev) => ({ ...prev, ...fresh }));
                     setSections((prev) =>
                       prev.includes(added.section_id) ? prev : [...prev, added.section_id]
+                    );
+                    setRevealSectionId(added.section_id);
+                    const where = added.placement?.name;
+                    setAddedNote(
+                      where
+                        ? `Added “${added.name}” to ${added.new_section ? "the new" : "the"} ${where} section.`
+                        : `Added “${added.name}”.`
                     );
                   }}
                 />

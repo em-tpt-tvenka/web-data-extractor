@@ -48,13 +48,6 @@ CUSTOM_PRICING_HANDLER = "custom_pricing_analysis"
 CUSTOM_HANDLERS = {DOMAIN_REVIEW: CUSTOM_REVIEW_HANDLER, DOMAIN_PRICING: CUSTOM_PRICING_HANDLER}
 
 # Catalog group (report_modules) custom modules are stored in, per domain.
-CUSTOM_CATEGORIES = {
-    DOMAIN_REVIEW: ("custom_review_modules", "Custom Modules",
-                    "Analytics modules added by users from their own analysis goal.", 100),
-    DOMAIN_PRICING: ("custom_pricing_modules", "Custom Modules",
-                     "Analytics modules added by users from their own analysis goal.", 110),
-}
-
 MIN_MATCHES = 3
 
 # ── goal interpretation ─────────────────────────────────────────────────────
@@ -514,7 +507,7 @@ def build_custom_module(module_id: str, definition: dict) -> LibraryModule:
         compute = _review_compute(definition)
 
     return LibraryModule(
-        module_id=module_id, name=definition["name"], category=CUSTOM_CATEGORIES[domain][0], domain=domain,
+        module_id=module_id, name=definition["name"], category="custom", domain=domain,
         summary=definition.get("goal") or definition["name"],
         description=definition.get("goal") or f"Custom analysis of {definition['name']}.",
         fields=fields, metrics=metrics, template=template,
