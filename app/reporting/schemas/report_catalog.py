@@ -88,10 +88,20 @@ class ReportSectionsReorder(BaseModel):
     section_ids: list[str] = Field(min_length=1, description="The report's sections, in the new order")
 
 
+class NewSectionRequest(BaseModel):
+    """A new report category (UI: "section"), created together with the
+    module that needs it -- never on its own."""
+    name: str = Field(min_length=3, max_length=80)
+    description: str = Field(default="", max_length=400)
+
+
 class CustomModuleRequest(BaseModel):
     """``+ Add module``: what the user typed. ``report_type`` (or ``domain``)
-    says which data the module analyses."""
+    says which data the module analyses. ``new_section``: only when the
+    module is related to no existing section (the preview's ``placement`` is
+    null) -- the section is created with this module as its first one."""
     name: str = Field(min_length=3, max_length=80)
     goal: str = Field(default="", max_length=600)
     report_type: str | None = None
     domain: str | None = None
+    new_section: NewSectionRequest | None = None

@@ -30,13 +30,18 @@ import re
 
 from app.reporting.library import CUSTOM_HANDLER_IDS, LIBRARY, run_module
 from app.reporting.library.builder import (
-    CUSTOM_CATEGORIES,
     CUSTOM_HANDLERS,
     build_custom_module,
     build_definition,
     match_library,
     preview_payload,
     validate_definition,
+)
+from app.reporting.library.placement import (
+    best_category,
+    catalog_vocabulary,
+    is_analysis_topic,
+    module_words,
 )
 from app.reporting.repositories.catalog_repository import (
     ModuleRepository,
@@ -60,6 +65,10 @@ _log = get_logger("reporting.catalog")
 
 _ORDER_STEP = 10
 
+# Shown when a typed module / section is not a data-analysis topic.
+INCORRECT_MODULE = "Incorrect module"
+INCORRECT_SECTION = "Incorrect section"
+
 
 async def ensure_catalog() -> None:
     """Indexes + pending catalog migrations (both cached after the first call)."""
@@ -78,6 +87,13 @@ def _module_out(doc: dict) -> dict:
         "created_at": doc.get("created_at"),
         "updated_at": doc.get("updated_at"),
     }
+
+
+def _placement_out(category: dict | None) -> dict | None:
+    """The report category (UI: "section") a new module goes into."""
+    if category is None:
+        return None
+    return {"module_id": category["_id"], "name": category.get("name")}
 
 
 def _section_out(doc: dict, module: dict | None = None) -> dict:
@@ -255,44 +271,118 @@ class SectionCatalogService:
                    else (await ReportDataService().fetch(filters)).reviews)
         return preview_payload(run_module(module, records, {}))
 
+    async def _placement_context(self, domain: str) -> tuple[list[dict], dict[str, list[dict]], set[str]]:
+        """Active report categories of ``domain`` (UI: "sections", in display
+        order), the modules in each, and the topic words the catalog already
+        uses. User-built modules are left out of the vocabulary so a bad
+        name saved earlier can't vouch for itself."""
+        categories = await self.modules.list(active_only=True, domain=domain)
+        docs = await self.sections.list(module_ids=[c["_id"] for c in categories])
+        by_category: dict[str, list[dict]] = {}
+        for doc in docs:
+            by_category.setdefault(doc["module_id"], []).append(doc)
+        vocab = catalog_vocabulary(categories, [d for d in docs if not d.get("custom")])
+        return categories, by_category, vocab
+
     async def build_module(self, name: str, goal: str, domain: str) -> dict:
         """Turn a typed module name + goal into a module definition and run it
-        on the scraped data as a preview. Nothing is saved."""
+        on the scraped data as a preview. Nothing is saved.
+
+        Rejected with "Incorrect module" when the text is not a data-analysis
+        topic. ``placement`` names the existing category (UI: "section") the
+        module will be added to, or is None when it is not related to any:
+        the user then adds a new section for it."""
         await ensure_catalog()
         name, goal = (name or "").strip(), (goal or "").strip()
         if domain not in DOMAINS:
             raise ReportCatalogValidationError(f"domain must be one of {DOMAINS}")
         if len(name) < 3:
             raise ReportCatalogValidationError("give the module a name of at least 3 characters")
+        categories, by_category, vocab = await self._placement_context(domain)
+        if not await is_analysis_topic(f"{name} {goal}", domain, kind="module", extra_vocab=vocab):
+            raise ReportCatalogValidationError(INCORRECT_MODULE)
+
         library_id = match_library(name, goal, domain)
         if library_id:
             lib = LIBRARY[library_id]
+            doc = await self.sections.get(library_id)
+            category = next((c for c in categories if doc and c["_id"] == doc.get("module_id")), None)
             return {"kind": "library", "section_id": library_id, "name": lib.name,
-                    "definition": lib.definition(), "preview": await self._preview(lib, domain)}
+                    "definition": lib.definition(), "preview": await self._preview(lib, domain),
+                    "placement": _placement_out(category)}
         try:
             definition = validate_definition(await build_definition(name, goal, domain))
         except ValueError as exc:
             raise ReportCatalogValidationError(str(exc)) from exc
         module = build_custom_module("preview", definition)
+        words = module_words(name, goal, definition.get("keywords") or [])
+        category = best_category(words, categories, by_category)
         return {"kind": "custom", "name": name, "definition": definition,
-                "preview": await self._preview(module, domain)}
+                "preview": await self._preview(module, domain),
+                "placement": _placement_out(category)}
 
-    async def create_custom_module(self, name: str, goal: str, domain: str) -> dict:
+    async def _create_category(self, new_section: dict, domain: str) -> dict:
+        """A new report category (UI: "section") for a module that fits no
+        existing one. Validated like a module: it must be a data-analysis
+        topic. Created only together with its first module (see
+        ``create_custom_module``), so a section never exists empty."""
+        name = (new_section.get("name") or "").strip()
+        description = (new_section.get("description") or "").strip()
+        if len(name) < 3:
+            raise ReportCatalogValidationError("give the section a name of at least 3 characters")
+        categories, _, vocab = await self._placement_context(domain)
+        if not await is_analysis_topic(f"{name} {description}", domain, kind="section", extra_vocab=vocab):
+            raise ReportCatalogValidationError(INCORRECT_SECTION)
+        everything = await self.modules.list()
+        if any((c.get("name") or "").strip().lower() == name.lower() for c in everything):
+            raise ReportCatalogConflictError(f"a section named '{name}' already exists")
+        slug = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")[:48] or "section"
+        if not slug[0].isalpha():
+            slug = f"s_{slug}"
+        order = max((c.get("display_order", 0) for c in everything), default=0) + _ORDER_STEP
+        for i in range(1, 100):
+            module_id = f"user_{slug}" if i == 1 else f"user_{slug}_{i}"
+            if await self.modules.create({
+                "module_id": module_id, "name": name,
+                "description": description or f"{name} analyses.",
+                "domain": domain, "display_order": order, "is_active": True, "user_created": True,
+            }):
+                break
+        else:
+            raise ReportCatalogConflictError(f"no free id for section '{name}'")
+        _log.info("event=user_section_created module=%s domain=%s", module_id, domain)
+        return await self.modules.get(module_id)
+
+    async def create_custom_module(
+        self, name: str, goal: str, domain: str, new_section: dict | None = None,
+    ) -> dict:
         """Build (again, server-side), validate against the data and save a
-        typed module so it can be used in reports. A goal naming a built-in
-        library analysis adds that module; a name already used by a custom
-        module returns that module."""
+        typed module so it can be used in reports.
+
+        It goes into the existing category it is most related to. When it is
+        related to none, ``new_section`` ({name, description}) must be given:
+        that section is created with this module as its first one (409 with
+        "add a new section" when it is missing). A goal naming a built-in
+        library analysis adds that module; a name already used in the target
+        category returns that module."""
         built = await self.build_module(name, goal, domain)
         if built["preview"]["status"] != "ok":
             raise ReportCatalogValidationError(
                 f"cannot add '{built['name']}': {built['preview']['reason']}")
         if built["kind"] == "library":
-            return {**await self.add_library_module(built["section_id"]), "kind": "library"}
+            return {**await self.add_library_module(built["section_id"]), "kind": "library",
+                    "placement": built["placement"]}
 
-        cat_id, cat_name, cat_desc, cat_order = CUSTOM_CATEGORIES[domain]
-        await self.modules.seed({"module_id": cat_id, "name": cat_name, "description": cat_desc,
-                                 "domain": domain, "display_order": cat_order, "is_active": True})
-        category = await self.modules.get(cat_id)
+        created_category = False
+        if built["placement"] is not None:
+            category = await self.modules.get(built["placement"]["module_id"])
+        elif new_section:
+            category = await self._create_category(new_section, domain)
+            created_category = True
+        else:
+            raise ReportCatalogConflictError(
+                f"'{built['name']}' is not related to any existing section: add a new section for it")
+        cat_id = category["_id"]
         siblings = await self.sections.list(module_ids=[cat_id])
         for doc in siblings:
             if (doc.get("name") or "").strip().lower() == built["name"].lower():
@@ -319,10 +409,14 @@ class SectionCatalogService:
             if created:
                 break
         else:
+            if created_category:
+                await self.modules.delete(cat_id)  # never leave a section without a module
             raise ReportCatalogConflictError(f"no free id for module '{built['name']}'")
-        _log.info("event=custom_module_created section=%s keywords=%d group_by=%s source=%s",
-                  section_id, len(definition["keywords"]), definition["group_by"], definition.get("source"))
-        return {**_section_out(await self.sections.get(section_id), category), "kind": "custom"}
+        _log.info("event=custom_module_created section=%s category=%s keywords=%d group_by=%s source=%s",
+                  section_id, cat_id, len(definition["keywords"]), definition["group_by"],
+                  definition.get("source"))
+        return {**_section_out(await self.sections.get(section_id), category), "kind": "custom",
+                "placement": _placement_out(category), "new_section": created_category}
 
     # ── validation ────────────────────────────────────────────────────────
 

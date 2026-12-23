@@ -32,6 +32,10 @@ export default function AddModuleModal({ open, reportType, domain, onAdd, onClos
   const [previewFor, setPreviewFor] = useState("");
   const [busy, setBusy] = useState(null); // "preview" | "add" | null
   const [error, setError] = useState(null);
+  // "Add section": shown only when the module fits no existing section.
+  const [sectionMode, setSectionMode] = useState(false);
+  const [sectionName, setSectionName] = useState("");
+  const [sectionDesc, setSectionDesc] = useState("");
 
   useEffect(() => {
     if (!open) return;
@@ -40,16 +44,23 @@ export default function AddModuleModal({ open, reportType, domain, onAdd, onClos
     setPreview(null);
     setPreviewFor("");
     setError(null);
+    setSectionMode(false);
+    setSectionName("");
+    setSectionDesc("");
   }, [open]);
 
   const body = { name: name.trim(), goal: goal.trim(), ...(reportType ? { report_type: reportType } : { domain }) };
   const key = `${body.name}|${body.goal}`;
   const fresh = preview && previewFor === key;
   const ok = fresh && preview.preview?.status === "ok";
+  const placement = fresh ? preview.placement : null;
+  // The module is valid and has data, but belongs to no existing section.
+  const needsSection = ok && !placement;
 
   async function runPreview() {
     setBusy("preview");
     setError(null);
+    setSectionMode(false);
     try {
       setPreview(await buildCustomModule(body));
       setPreviewFor(key);
@@ -65,7 +76,11 @@ export default function AddModuleModal({ open, reportType, domain, onAdd, onClos
     setBusy("add");
     setError(null);
     try {
-      const saved = await createCustomModule(body);
+      const saved = await createCustomModule(
+        sectionMode
+          ? { ...body, new_section: { name: sectionName.trim(), description: sectionDesc.trim() } }
+          : body
+      );
       await onAdd?.(saved);
       onClose();
     } catch (err) {
@@ -96,8 +111,8 @@ export default function AddModuleModal({ open, reportType, domain, onAdd, onClos
           <div>
             <h3 className="text-base font-semibold text-plum">Add module</h3>
             <p className="text-xs text-plum/55 mt-0.5">
-              Name the analysis you want. It is built into a data module with its own metrics and report
-              section, and checked against your scraped data before it is added.
+              Name the analysis you want. It is checked against your scraped data and added to the most
+              related existing section. If no section fits, you can add a new section for it.
             </p>
           </div>
           <button onClick={onClose} disabled={!!busy} className="text-plum/40 hover:text-plum text-lg leading-none" aria-label="Close">
@@ -146,6 +161,17 @@ export default function AddModuleModal({ open, reportType, domain, onAdd, onClos
                 <p className="text-[11px] text-plum/60">This matches the built-in “{preview.name}” analysis, which will be used.</p>
               )}
               {!ok && <p className="text-xs text-amber-700">{pv.reason}</p>}
+              {ok && placement && (
+                <p className="text-xs text-emerald-700">
+                  Will be added to the <span className="font-semibold">{placement.name}</span> section.
+                </p>
+              )}
+              {needsSection && (
+                <p className="text-xs text-amber-700">
+                  This module isn&apos;t related to any existing section. Use <span className="font-semibold">Add
+                  section</span> to create a new section for it.
+                </p>
+              )}
 
               {def.keywords && (
                 <p className="text-[11px] text-plum/65">
@@ -209,15 +235,76 @@ export default function AddModuleModal({ open, reportType, domain, onAdd, onClos
           )}
         </div>
 
+        {needsSection && sectionMode && (
+          <div className="px-5 py-3 border-t border-violet/10 bg-white/60 space-y-2">
+            <p className="text-sm font-semibold text-plum">New section</p>
+            <p className="text-[11px] text-plum/55">
+              The section is created with “{preview.name}” as its first module. A section can&apos;t be
+              added without a module.
+            </p>
+            <div>
+              <label className="block text-xs font-medium text-plum mb-1">Section name *</label>
+              <input
+                className={inputCls}
+                value={sectionName}
+                maxLength={80}
+                onChange={(e) => setSectionName(e.target.value)}
+                placeholder="e.g. Product quality, Environmental impact"
+                autoFocus
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-plum mb-1">Description (optional)</label>
+              <input
+                className={inputCls}
+                value={sectionDesc}
+                maxLength={400}
+                onChange={(e) => setSectionDesc(e.target.value)}
+                placeholder="What the modules in this section analyse"
+              />
+            </div>
+          </div>
+        )}
+
         <div className="flex items-center justify-between gap-3 px-5 py-3 border-t border-violet/10">
-          <p className="text-xs text-coral">{error}</p>
+          <p className={`text-xs ${/^incorrect (module|section)$/i.test(error || "") ? "font-semibold text-coral text-sm" : "text-coral"}`}>
+            {error}
+          </p>
           <div className="flex gap-2 shrink-0">
             <Button variant="secondary" disabled={!!busy || body.name.length < 3} onClick={runPreview}>
               {busy === "preview" ? "Building…" : fresh ? "Preview again" : "Preview"}
             </Button>
-            <Button disabled={!!busy || !ok} onClick={add} title={!ok ? "Preview the module first" : undefined}>
-              {busy === "add" ? "Adding…" : (<><PlusCircleIcon /> Add module</>)}
-            </Button>
+            {sectionMode && needsSection ? (
+              <>
+                <Button variant="secondary" disabled={!!busy} onClick={() => setSectionMode(false)}>
+                  Back
+                </Button>
+                <Button disabled={!!busy || sectionName.trim().length < 3} onClick={add}>
+                  {busy === "add" ? "Adding…" : (<><PlusCircleIcon /> Add section & module</>)}
+                </Button>
+              </>
+            ) : (
+              <>
+                <Button
+                  variant="secondary"
+                  disabled={!!busy || !needsSection}
+                  onClick={() => {
+                    setError(null);
+                    setSectionMode(true);
+                  }}
+                  title={!needsSection ? "Available when the module isn't related to any existing section" : undefined}
+                >
+                  <PlusCircleIcon /> Add section
+                </Button>
+                <Button
+                  disabled={!!busy || !ok || !placement}
+                  onClick={add}
+                  title={!ok ? "Preview the module first" : !placement ? "Add a new section for this module" : undefined}
+                >
+                  {busy === "add" ? "Adding…" : (<><PlusCircleIcon /> Add module</>)}
+                </Button>
+              </>
+            )}
           </div>
         </div>
       </div>

@@ -188,8 +188,14 @@ async def build_custom_module(body: CustomModuleRequest) -> dict:
 @router.post("/library/create", status_code=status.HTTP_201_CREATED)
 async def create_custom_module(body: CustomModuleRequest) -> dict:
     """Build, validate against the data and save a typed module so it can be
-    used in reports (422 when the data cannot support it)."""
-    return await _catalog.create_custom_module(body.name, body.goal, _custom_domain(body))
+    used in reports, in the existing section it is most related to (422
+    "Incorrect module" / "Incorrect section" for text that is not a
+    data-analysis topic, 422 when the data cannot support it, 409 when it
+    fits no section and no ``new_section`` was given)."""
+    return await _catalog.create_custom_module(
+        body.name, body.goal, _custom_domain(body),
+        new_section=body.new_section.model_dump() if body.new_section else None,
+    )
 
 
 @router.post("/library/{section_id}/add")

@@ -208,7 +208,52 @@ async def _migrate_0002() -> dict:
     return counts
 
 
-_MIGRATIONS = [(_MIGRATION_ID, _migrate_0001), ("0002_module_library", _migrate_0002)]
+async def _migrate_0003() -> dict:
+    """Retire the "Custom Modules" categories: every user-built module in one
+    moves into the existing category it is most related to; a module related
+    to none (e.g. a person's name typed as a module) is deactivated instead.
+    The emptied custom categories are then deleted."""
+    from app.reporting.library.placement import best_category, module_words  # noqa: PLC0415
+
+    modules, sections = ModuleRepository(), SectionRepository()
+    counts = {"moved": 0, "deactivated": 0, "categories_deleted": 0}
+    all_categories = await modules.list()
+    custom_ids = [c["_id"] for c in all_categories if c["_id"].startswith("custom_")]
+    if not custom_ids:
+        return counts
+    for doc in await sections.list(module_ids=custom_ids):
+        old = next(c for c in all_categories if c["_id"] == doc["module_id"])
+        domain = old.get("domain")
+        targets = [c for c in all_categories
+                   if c.get("domain") == domain and c.get("is_active") and c["_id"] not in custom_ids]
+        by_category: dict[str, list[dict]] = {}
+        for s in await sections.list(module_ids=[c["_id"] for c in targets]):
+            by_category.setdefault(s["module_id"], []).append(s)
+        definition = (doc.get("config") or {}).get("definition") or {}
+        words = module_words(doc.get("name") or "", definition.get("goal") or "",
+                             definition.get("keywords") or [])
+        target = best_category(words, targets, by_category)
+        if target is None:
+            fallback = targets[0]["_id"] if targets else doc["module_id"]
+            await sections.update(doc["_id"], {"module_id": fallback, "is_active": False})
+            counts["deactivated"] += 1
+            _log.info("event=custom_module_deactivated section=%s reason=no_related_category", doc["_id"])
+            continue
+        order = max((s.get("display_order", 0) for s in by_category.get(target["_id"], [])), default=0) + 10
+        await sections.update(doc["_id"], {"module_id": target["_id"], "display_order": order})
+        counts["moved"] += 1
+        _log.info("event=custom_module_moved section=%s category=%s", doc["_id"], target["_id"])
+    for cid in custom_ids:
+        if not await sections.count_for_module(cid):
+            counts["categories_deleted"] += int(await modules.delete(cid))
+    return counts
+
+
+_MIGRATIONS = [
+    (_MIGRATION_ID, _migrate_0001),
+    ("0002_module_library", _migrate_0002),
+    ("0003_custom_into_categories", _migrate_0003),
+]
 _done: set[int] = set()
 _lock = asyncio.Lock()
 
