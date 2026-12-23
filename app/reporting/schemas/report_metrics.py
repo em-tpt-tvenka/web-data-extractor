@@ -305,9 +305,22 @@ class MediaSourceMetric(BaseModel):
     net_sentiment: float = 0.0
 
 
+class ArticleTypeMetric(BaseModel):
+    """One News Intelligence article-type bucket (launch/review/complaint/
+    recall/pricing/competitor/market_trends/announcement/general) --
+    metric_index prefix "media.*"."""
+    model_config = _cfg
+    article_type: str
+    count: int = 0
+    share_pct: float = 0.0
+
+
 class MediaVoiceSummary(BaseModel):
-    """Google News RSS coverage volume, sentiment split and per-source
-    breakdown -- metric_index prefix "media.*"."""
+    """News Intelligence coverage volume, sentiment split, per-source and
+    per-article-type breakdown -- metric_index prefix "media.*". Sourced
+    from whichever providers actually ran for each job (see
+    ``providers_used``/``coverage_note`` -- never a claim of complete
+    internet news coverage)."""
     model_config = _cfg
     total_mentions: int = 0
     net_sentiment: float = 0.0
@@ -316,3 +329,12 @@ class MediaVoiceSummary(BaseModel):
     top_keyword: str | None = None
     top_keyword_mentions: int = 0
     by_source: list[MediaSourceMetric] = Field(default_factory=list)
+    by_article_type: list[ArticleTypeMetric] = Field(default_factory=list)
+    by_country: dict[str, int] = Field(default_factory=dict)
+    providers_used: list[str] = Field(default_factory=list)
+    relevant_pct: float = 0.0
+    coverage_note: str = (
+        "Coverage reflects only the providers that ran for the underlying "
+        "extraction jobs; this is not a claim of complete internet news "
+        "coverage."
+    )

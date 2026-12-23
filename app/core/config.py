@@ -371,7 +371,31 @@ class Settings(BaseSettings):
     # Comma-separated "brand" or "brand:keyword" pairs the daily beat task
     # (jobs.refresh_tracked_news) turns into one google_news job each, e.g.
     # "Acme,Acme:warranty,Globex". Empty = the beat task does nothing.
+    # Legacy/back-compat only -- user-driven extraction (News & Media tab,
+    # POST /api/v1/news/configs) never depends on this being set.
     google_news_tracked_brands: str = ""
+
+    # ── News Intelligence (query generation, dedup, classification) ────────
+    # Infra-level knobs only -- never a brand/product/category/keyword list;
+    # those always live in the request or in news_search_configurations.
+    news_default_search_depth: str = "standard"  # basic | standard | deep
+    news_max_queries_per_job: int = 8
+    news_max_total_articles: int = 150
+    news_dedup_enabled: bool = True
+    news_classification_enabled: bool = True
+    # Provider credentials/toggles -- infra secrets, never product/category
+    # config. None/False = provider reports itself unavailable. Google News
+    # and GDELT both need no credential, so both run by default, together,
+    # for every job -- GDELT is never a separate opt-in path.
+    newsapi_api_key: str | None = None
+    gdelt_enabled: bool = True
+    # GDELT's DOC 2.0 API asks clients to keep to one request per 5 seconds
+    # (observed directly: faster callers get HTTP 429 with that message in
+    # the body); GdeltProvider serializes its own requests to respect this.
+    gdelt_min_request_interval_seconds: float = 5.0
+    publisher_rss_feed_urls: str = ""  # comma-separated, operator-configured
+    # Scheduled News Monitoring (DB-driven; see news_search_configurations)
+    news_scheduler_poll_seconds: int = 900
 
     def profile_for(self, platform: str) -> str:
         return str(Path(self.profile_base_dir) / platform)

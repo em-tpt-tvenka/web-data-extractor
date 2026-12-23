@@ -49,10 +49,17 @@ class DateRange(BaseModel):
         return self
 
 class SearchParams(BaseModel):
-    product: str = Field(min_length=1)
+    # Required for every platform except google_news (enforced below in
+    # ScrapeJobRequest._validate_marketplace_for_platform, not here) -- the
+    # News Intelligence module supports arbitrary search modes (brand-only,
+    # category-only, keywords-only) where no single "product" exists.
+    product: str | None = Field(default=None, min_length=1)
     category: str | None = None
     brand: str | None = None
     keywords: list[str] = Field(default_factory=list)
+    # Named rivals to generate competitor-activity queries against (news
+    # search only today; harmless no-op default for every other platform).
+    competitors: list[str] = Field(default_factory=list)
     marketplace: str = Field(default="")
     language: str | None = None
 
@@ -338,6 +345,18 @@ class ScrapeJobRequest(BaseModel):
                 self.search.marketplace = "news.google.com"
         elif not mp:
             raise ValueError("search.marketplace is required (must be at least 1 character)")
+
+        if self.platform is Platform.google_news:
+            # Arbitrary search mode: any one of product/brand/category/keywords
+            # is enough to build a query -- never restricted to "product".
+            if not (self.search.product or self.search.brand or self.search.category
+                    or self.search.keywords):
+                raise ValueError(
+                    "search: at least one of product, brand, category or keywords "
+                    "is required for google_news"
+                )
+        elif not (self.search.product or "").strip():
+            raise ValueError("search.product is required (must be at least 1 character)")
         return self
 
     @field_validator("platform_options")

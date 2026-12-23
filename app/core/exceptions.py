@@ -72,3 +72,7 @@ class ReportCatalogValidationError(AppError):
     (unknown handler, wrong report domain, inactive section, ...)."""
     status_code = 422
     code = "report_catalog_invalid"
+
+class NewsConfigNotFoundError(AppError):
+    status_code = 404
+    code = "news_config_not_found"

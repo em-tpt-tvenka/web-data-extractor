@@ -127,6 +127,9 @@ class PptxReportGenerator:
         for i in insights:
             by_section.setdefault(i.get("section"), []).append(i)
 
+        def show(section_id: str) -> bool:
+            return included is None or section_id in included
+
         cov = summary.data_coverage
         ss = summary.sentiment_summary
 
@@ -218,6 +221,7 @@ class PptxReportGenerator:
                 ("Comments", str(es.total_comments)), ("Shares", str(es.total_shares)),
                 ("Avg. engagement/post", str(es.average_engagement_per_post)),
             ])
+            self._points(slide, y + 1.5, by_section.get(SECTION_ENGAGEMENT_KPIS, []), opts.get("max_points", 2))
 
         def r_channels(name, intro, opts):
             slide, y = self._section_slide(name, intro)

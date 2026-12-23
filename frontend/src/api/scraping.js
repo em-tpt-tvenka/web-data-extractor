@@ -11,6 +11,8 @@ export function createScrapeJob({
   platform,
   product,
   brand,
+  category,
+  competitors,
   keywords,
   marketplace,
   language,
@@ -26,8 +28,10 @@ export function createScrapeJob({
   const body = {
     platform,
     search: {
-      product,
+      product: product || undefined,
       brand: brand || undefined,
+      category: category || undefined,
+      competitors: competitors || [],
       keywords: keywords || [],
       marketplace: marketplace || "",
       language: language || undefined,

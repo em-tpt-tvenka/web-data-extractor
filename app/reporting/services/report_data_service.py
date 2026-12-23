@@ -85,6 +85,17 @@ class ReportDataService:
 
     async def fetch(self, filters: SummaryFiltersIn) -> DataBundle:
         products = await self._product_map(filters)
+        # Reuse sentiment/aspects/complaints already computed for this review
+        # (at scrape time, via review_sentiment_sync.sync_records -- which for
+        # social platforms may carry that platform's own, more accurate
+        # classifier label) instead of unconditionally reclassifying from raw
+        # text every time a report is built. Only reused when its
+        # aggregation_version still matches: a bump there means the
+        # classifier/extractor logic changed since that row was computed, so
+        # it is stale and must be recomputed.
+        precomputed = await self.sentiments.for_scope(
+            tenant_id=filters.tenant_id, project_id=filters.project_id,
+            platforms=filters.platforms)
         wanted_brands = {b for b in (filters.brands or [])}
         wanted_brands_lc = {b.lower() for b in wanted_brands}
         wanted_cats_lc = {c.lower() for c in (filters.categories or [])}
@@ -130,11 +141,18 @@ class ReportDataService:
             except (TypeError, ValueError):
                 rating = None
             text = rv.get("review_text") or rv.get("title") or ""
-            sentiment = classify(rating, text)
-            aspects = extract_aspects(text, sentiment)
-            complaints = extract_complaints(text, sentiment)
             review_id = str(rv.get("review_id") or rv.get("_id"))
             platform = rv.get("platform")
+
+            prior = precomputed.get(f"{platform}:{rv.get('product_id')}:{review_id}")
+            if prior and prior.get("aggregation_version") == AGGREGATION_VERSION and prior.get("sentiment"):
+                sentiment = prior["sentiment"]
+                aspects = prior.get("aspects") or []
+                complaints = prior.get("complaints") or []
+            else:
+                sentiment = classify(rating, text)
+                aspects = extract_aspects(text, sentiment)
+                complaints = extract_complaints(text, sentiment)
 
             enriched.append({
                 "review_id": review_id,

@@ -33,7 +33,20 @@ from app.reporting.analytics import (
     trend_analytics,
     whitespace_analytics,
 )
-from app.reporting.constants import PRICING_SUMMARY_TYPES
+from app.reporting.constants import (
+    PRICING_SUMMARY_TYPES,
+    SECTION_AFTERSALES,
+    SECTION_AVAILABILITY,
+    SECTION_CHANNEL_MIX,
+    SECTION_ENGAGEMENT_KPIS,
+    SECTION_INFLUENCER_VOICE,
+    SECTION_MEDIA_VOICE,
+    SECTION_OUTLOOK,
+    SECTION_PRICE_COMPARISON,
+    SECTION_PROMOTION,
+    SECTION_SELLER_COMPARISON,
+    SECTION_TOPIC,
+)
 from app.reporting.library import LibraryModule, metric_index_entries, run_module
 from app.reporting.repositories.indexes import ensure_reporting_indexes
 from app.reporting.repositories.news_repository import NewsRepository
@@ -176,6 +189,19 @@ class ReportSummaryService:
         )
         quality = DataQuality(notes=notes)
 
+        # Zero listings is "unavailable data" for a whole section (nothing was
+        # ever scraped/matched), distinct from e.g. zero complaints on a
+        # review report, which is itself a meaningful finding -- so these are
+        # marked unsupported (and skipped by insight generation) rather than
+        # narrated as a zero.
+        unsupported_sections: dict[str, str] = {}
+        if not pricing:
+            unsupported_sections[SECTION_PRICE_COMPARISON] = "no matched product listings in scope"
+        if not availability:
+            unsupported_sections[SECTION_AVAILABILITY] = "no availability data in scope"
+        if not sellers:
+            unsupported_sections[SECTION_SELLER_COMPARISON] = "no seller data in scope"
+
         dr = filters.date_range
         now = now_iso()
         return ReportSummary(
@@ -198,6 +224,7 @@ class ReportSummaryService:
             availability_summary=availability,
             seller_summary=sellers,
             metric_index=metric_index,
+            unsupported_sections=unsupported_sections,
             source_metadata={
                 "source_collections": ["products", "retailers"],
                 "aggregation_version": AGGREGATION_VERSION,
@@ -269,6 +296,31 @@ class ReportSummaryService:
             unsupported_sections["competitive_white_space"] = (
                 "requires exactly one brand in scope to infer the client brand "
                 f"(got {len(filters.brands)})"
+            )
+
+        # Zero backing records for a whole domain is "unavailable data" (never
+        # scraped/matched for this scope), distinct from e.g. zero complaints
+        # on a review report, which is itself a meaningful finding -- these
+        # are marked unsupported (and skipped by insight generation) rather
+        # than narrated as a zero.
+        if not topics:
+            unsupported_sections[SECTION_TOPIC] = "no themes detected in the reviews in scope"
+        if not posts:
+            no_posts = "no social posts (Instagram/Twitter/YouTube) in scope"
+            unsupported_sections[SECTION_ENGAGEMENT_KPIS] = no_posts
+            unsupported_sections[SECTION_CHANNEL_MIX] = no_posts
+            unsupported_sections[SECTION_INFLUENCER_VOICE] = no_posts
+        if not promotions:
+            unsupported_sections[SECTION_PROMOTION] = "no promotional products observed in scope"
+        if not aftersales:
+            unsupported_sections[SECTION_AFTERSALES] = (
+                "no installation/repair/spares/warranty mentions found in the reviews in scope"
+            )
+        if not outlook.points:
+            unsupported_sections[SECTION_OUTLOOK] = "insufficient trend history to project an outlook"
+        if not news_mentions:
+            unsupported_sections[SECTION_MEDIA_VOICE] = (
+                "no Google News mentions found for the brands/keywords in scope"
             )
 
         metric_index: dict = {}

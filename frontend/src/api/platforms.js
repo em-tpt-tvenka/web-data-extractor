@@ -2,8 +2,10 @@ import { get } from "./client";
 
 export const ECOMMERCE_PLATFORMS = ["amazon", "flipkart", "alibaba", "walmart", "bestbuy", "samsung"];
 export const SOCIAL_PLATFORMS = ["instagram", "youtube", "twitter"];
+export const NEWS_PLATFORMS = ["google_news"];
 
 export function categoryOf(platform) {
+  if (NEWS_PLATFORMS.includes(platform)) return "News & Media";
   return SOCIAL_PLATFORMS.includes(platform) ? "Social Media" : "E-commerce";
 }
 
@@ -28,7 +30,12 @@ export const MARKETPLACE_OPTIONS = {
   instagram: ["instagram.com"],
   youtube: ["youtube.com"],
   twitter: ["x.com"],
+  google_news: ["news.google.com"],
 };
+
+export function listNewsProviders() {
+  return get("/platforms/google_news/providers");
+}
 
 export function defaultMarketplace(platform) {
   return MARKETPLACE_OPTIONS[platform]?.[0] ?? "";

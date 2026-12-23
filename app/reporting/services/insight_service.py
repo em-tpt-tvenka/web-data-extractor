@@ -13,7 +13,7 @@ from app.core import identifiers
 from app.core.config import settings
 from app.core.logging import get_logger
 from app.reporting import PROMPT_VERSION
-from app.reporting.constants import SECTION_RECOMMENDATIONS
+from app.reporting.constants import SECTION_EXECUTIVE_SUMMARY, SECTION_RECOMMENDATIONS
 from app.reporting.llm import fallback_provider
 from app.reporting.llm.base import BaseLLMProvider, LLMError
 from app.reporting.llm.factory import get_provider_chain
@@ -65,22 +65,35 @@ class InsightService:
             f"{chain[0].name}:{_provider_model(chain[0].name)}" if chain else "fallback"
         )
 
-        # Built-in handlers by id, then module sections (library / user-built)
-        # keyed by their module id.
-        jobs = [(s, None) for s in sections if s in SECTION_SPECS and not is_module_handler(s)]
+        # Built-in handlers by id (narrative sections only: a section with no
+        # backing data, or no SECTION_SPECS entry at all -- e.g. a
+        # metrics-only scorecard -- is skipped, never fabricating a
+        # narrative), then module sections (library / user-built) keyed by
+        # their module id. Executive summary runs last (if requested at
+        # all), grounded in the already-validated findings from every other
+        # section generated below, rather than independently re-deriving its
+        # own view of the same raw metrics from scratch.
+        ordered = [s for s in sections if s != SECTION_EXECUTIVE_SUMMARY]
+        if SECTION_EXECUTIVE_SUMMARY in sections:
+            ordered.append(SECTION_EXECUTIVE_SUMMARY)
+        jobs = [(s, None) for s in ordered
+                if s in SECTION_SPECS and not is_module_handler(s) and s not in summary.unsupported_sections]
         jobs += [(m.module_id, m) for m in {m.module_id: m for m in modules or []}.values()]
+
+        validated_so_far: list[dict] = []
         for section, module in jobs:
             if module is not None:
                 validated, via_llm, used = await self._run_library(module, summary, chain)
             else:
-                validated, via_llm, used = await self._run_section(section, summary, chain)
+                prior = validated_so_far if section == SECTION_EXECUTIVE_SUMMARY else None
+                validated, via_llm, used = await self._run_section(section, summary, chain, prior_insights=prior)
             (result.sections_via_llm if via_llm else result.sections_via_fallback).append(section)
             model = _provider_model(used.name) if used else None
-            result.insights.extend(
-                self._to_insights(section, validated, report_id, summary,
-                                   source="llm" if via_llm else "deterministic_fallback",
-                                   model=model)
-            )
+            new_insights = self._to_insights(
+                section, validated, report_id, summary,
+                source="llm" if via_llm else "deterministic_fallback", model=model)
+            result.insights.extend(new_insights)
+            validated_so_far.extend(i.model_dump() for i in new_insights)
 
         if persist and result.insights:
             await self.repo.save_many(result.insights)
@@ -89,11 +102,12 @@ class InsightService:
         return result
 
     async def _run_section(
-        self, section, summary, chain: list[BaseLLMProvider]
+        self, section, summary, chain: list[BaseLLMProvider],
+        *, prior_insights: list[dict] | None = None,
     ) -> tuple[ValidatedSection, bool, BaseLLMProvider | None]:
         _, model_cls = SECTION_SPECS[section]
         schema = model_cls.model_json_schema()
-        context = build_context(section, summary)
+        context = build_context(section, summary, prior_insights=prior_insights)
 
         for provider in chain:
             try:

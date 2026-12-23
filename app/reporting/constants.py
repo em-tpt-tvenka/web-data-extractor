@@ -25,6 +25,7 @@ class SummaryType(str, Enum):
     brand_health = "brand_health"
     category_overview = "category_overview"
     voice_of_customer = "voice_of_customer"
+    sentiment_analysis = "sentiment_analysis"
     pricing_intelligence = "pricing_intelligence"
 
 
@@ -33,6 +34,7 @@ class ReportType(str, Enum):
     brand_health = "brand_health"
     category_overview = "category_overview"
     voice_of_customer = "voice_of_customer"
+    sentiment_analysis = "sentiment_analysis"
     pricing_intelligence = "pricing_intelligence"
 
 

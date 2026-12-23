@@ -149,6 +149,7 @@ class ReportService:
             if modules:
                 summary = await self.summary_service.ensure_module_results(
                     summary, self._filters(request), modules)
+
             await self.reports.set_status(report_id, ReportStatus.llm_generating.value)
             gen = await self.insight_service.generate(
                 report_id, summary, handlers, llm_provider=request.llm_provider, modules=modules)

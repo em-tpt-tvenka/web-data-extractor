@@ -85,7 +85,13 @@ class GoogleNewsEngine:
         self.api_calls += 1
         if self._http_get is not None:
             return await self._http_get(_BASE_URL, params)
-        async with httpx.AsyncClient(timeout=self.cfg.timeout_seconds) as client:
+        # Google News RSS redirects (302) before serving the feed; without
+        # follow_redirects this silently returned an empty, unparseable body
+        # on every real query (never surfaced because raise_for_status()
+        # doesn't treat a 3xx as an error) -- the scraper looked like it was
+        # working (no exception, a clean "0 articles" result) while never
+        # actually returning a single real article.
+        async with httpx.AsyncClient(timeout=self.cfg.timeout_seconds, follow_redirects=True) as client:
             resp = await client.get(_BASE_URL, params=params)
             resp.raise_for_status()
             return resp.text

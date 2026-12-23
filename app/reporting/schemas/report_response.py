@@ -32,6 +32,7 @@ class ReportResponse(BaseModel):
     status: str
     summary_id: str | None = None
     include_sections: list[str] = Field(default_factory=list)
+    plan: dict[str, Any] = Field(default_factory=dict)
     output_formats: list[str] = Field(default_factory=list)
     llm: dict[str, Any] = Field(default_factory=dict)
     artifacts: dict[str, str] = Field(default_factory=dict)

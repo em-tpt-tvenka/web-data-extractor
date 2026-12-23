@@ -654,28 +654,48 @@ def _social_comment_docs(d: dict, platform: str, post_id: str) -> list[dict]:
 
 
 def _news_mention_doc(d: dict) -> dict:
-    """``news_mentions`` row for one Google News RSS article -- the
+    """``news_mentions`` row for one news article (any provider) -- the
     news-domain counterpart of ``_social_post_doc`` for every other social
     platform; no comments/engagement exist for a news feed item, so this is
-    considerably slimmer."""
+    considerably slimmer. Carries the News Intelligence module's extra
+    fields (article type, relevance, dedup fingerprints, provider, matched
+    queries) stored as ``extra="allow"`` attributes on the source record's
+    own blocks -- additive, no schema change needed upstream."""
     src, content, author = d.get("source") or {}, d.get("content") or {}, d.get("author") or {}
     prov, tenant = d.get("provenance") or {}, d.get("tenant") or {}
+    dedup, quality = d.get("deduplication") or {}, d.get("quality") or {}
     pe = _product_entity(d)
     brands = [b.get("brand_name") for b in (d.get("entities") or {}).get("brands") or [] if b.get("brand_name")]
     article_id = str(src.get("source_item_id"))
     linked_pid = pe.get("product_id")
+    provider = src.get("provider") or "google_news"
+    # article_id is already provider-qualified ("google_news:abc123"/
+    # "gdelt:xyz") by the adapter, so it is globally unique on its own --
+    # wrapping it again in doc_id() would double the provider prefix.
     return {
-        "_id": doc_id("google_news", article_id),
+        "_id": article_id,
         "platform": "google_news",
+        "provider": provider,
         "article_id": article_id,
         "title": content.get("title"),
         "snippet": content.get("text"),
         "url": src.get("source_url"),
+        "canonical_url": dedup.get("canonical_url"),
+        "url_fingerprint": dedup.get("url_fingerprint"),
+        "title_fingerprint": dedup.get("title_fingerprint"),
+        "duplicate_folded_count": dedup.get("duplicate_folded_count", 0),
         "source_name": author.get("display_name"),
         "source_url": author.get("profile_url"),
         "language": content.get("language"),
         "sentiment": content.get("sentiment"),
+        "country_code": src.get("country_code"),
         "published_at": src.get("published_at"),
+        "article_type": quality.get("article_type"),
+        "relevance_score": quality.get("relevance_score"),
+        "relevance_confidence": quality.get("relevance_confidence"),
+        "relevance_reason": quality.get("relevance_reason"),
+        "search_queries": prov.get("search_queries") or [],
+        "query_groups": prov.get("query_groups") or [],
         "linked_product_id": linked_pid,
         "linked_product_name": pe.get("product_name"),
         "linked_product_ids": [linked_pid] if linked_pid else [],
@@ -685,6 +705,10 @@ def _news_mention_doc(d: dict) -> dict:
         "marketplace": src.get("marketplace"),
         "last_collection_run_id": prov.get("collection_run_id"),
         "last_scraped_at": src.get("collected_at"),
+        # first_seen_at/last_seen_at: set generically by _upsert_op's own
+        # $setOnInsert/$set pair (every collection gets this for free), so
+        # it is deliberately not set here -- doing so would overwrite
+        # first_seen_at on every re-scrape instead of only on first insert.
         "source_record_id": d.get("_id"),
     }
 

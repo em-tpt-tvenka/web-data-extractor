@@ -78,4 +78,11 @@ celery_app.conf.beat_schedule = {
         "schedule": crontab(hour=5, minute=0),
         "options": {"queue": "maintenance"},
     },
+    # DB-driven News Intelligence scheduling (news_search_configurations) --
+    # the user-driven path; no-op when no config is due.
+    "run-scheduled-news-configs": {
+        "task": "news.run_scheduled_configs",
+        "schedule": float(settings.news_scheduler_poll_seconds),
+        "options": {"queue": "maintenance"},
+    },
 }

@@ -3,7 +3,7 @@ import asyncio
 from app.core.logging import get_logger
 from app.orchestrator.engine import Orchestrator
 from app.orchestrator.recovery import recover_stuck_jobs
-from app.platforms.google_news.scheduler import refresh_tracked_news
+from app.platforms.google_news.scheduler import refresh_tracked_news, run_scheduled_news_configs
 from app.storage.database import ensure_indexes
 from app.workers.celery_app import celery_app
 
@@ -27,3 +27,7 @@ def recover_stuck_jobs_task() -> dict:
 @celery_app.task(name="news.refresh_tracked_brands")
 def refresh_tracked_news_task() -> dict:
     return asyncio.run(refresh_tracked_news())
+
+@celery_app.task(name="news.run_scheduled_configs")
+def run_scheduled_news_configs_task() -> dict:
+    return asyncio.run(run_scheduled_news_configs())

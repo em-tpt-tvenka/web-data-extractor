@@ -73,6 +73,7 @@ def _to_response(doc: dict) -> ReportResponse:
         status=doc.get("status"),
         summary_id=doc.get("summary_id"),
         include_sections=doc.get("include_sections", []),
+        plan=doc.get("plan", {}),
         output_formats=doc.get("output_formats", []),
         llm=doc.get("llm", {}),
         artifacts={k: f"/api/v1/reports/{doc['_id']}/download/{ 'excel' if k=='xlsx' else k }"

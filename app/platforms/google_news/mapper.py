@@ -37,8 +37,21 @@ from app.schemas.scraping import ScrapeJobRequest
 
 PLATFORM = "google_news"
 CONNECTOR_NAME = "google_news_connector"
-CONNECTOR_VERSION = "1.0.0"
-NORMALIZER_VERSION = "1.0.0"
+CONNECTOR_VERSION = "2.0.0"
+NORMALIZER_VERSION = "2.0.0"
+
+_PROVIDER_MARKETPLACE = {
+    "google_news": "news.google.com",
+    "gdelt": "gdelt.org",
+    "newsapi": "newsapi.org",
+}
+
+
+def _marketplace_for(article: dict[str, Any]) -> str:
+    provider = article.get("provider") or "google_news"
+    if provider == "publisher_rss":
+        return article.get("source_url") or "publisher_rss"
+    return _PROVIDER_MARKETPLACE.get(provider, provider)
 
 
 def _entities_for(request: ScrapeJobRequest) -> EntitiesBlock:
@@ -93,18 +106,22 @@ def _article_record(
             source_url=article.get("url"),
             published_at=article.get("published_at"),
             collected_at=scraped_at,
-            marketplace="news.google.com",
+            marketplace=_marketplace_for(article),
+            country_code=article.get("country"),
+            # News Intelligence extras -- additive, SourceBlock allows extra
+            # fields, so no schema change is needed to carry them.
+            provider=article.get("provider"),
         ),
         content=ContentBlock(
             title=title,
             text=body,
-            language=detect_language(body),
+            language=article.get("language") or detect_language(body),
             content_type=content_type,
             sentiment=sentiment,
         ),
         entities=_entities_for(request),
         taxonomy=TaxonomyBlock(
-            industry=infer_industry(title or request.search.product or ""),
+            industry=infer_industry(title or request.search.product or request.search.category or ""),
             category="news_media",
             product_type=request.search.product,
             mapping_method="search_derived",
@@ -119,6 +136,14 @@ def _article_record(
         deduplication=DeduplicationBlock(
             content_hash=identifiers.content_hash(PLATFORM, "article", article_id),
             canonical_record_id=rec_id,
+            duplicate_status="unique",
+            # Extras (DeduplicationBlock allows them): the dedup engine's own
+            # canonical URL/fingerprints, so a later pass can match against
+            # them without recomputing from the raw URL.
+            canonical_url=article.get("canonical_url"),
+            url_fingerprint=article.get("url_fingerprint"),
+            title_fingerprint=article.get("title_fingerprint"),
+            duplicate_folded_count=article.get("duplicate_folded_count", 0),
         ),
         provenance=ProvenanceBlock(
             collection_run_id=run_id,
@@ -126,8 +151,17 @@ def _article_record(
             connector_version=CONNECTOR_VERSION,
             normalizer_version=NORMALIZER_VERSION,
             ingestion_timestamp=now_iso(),
+            search_queries=article.get("search_queries") or [],
+            query_groups=article.get("query_groups") or [],
         ),
-        quality=QualityBlock(),
+        quality=QualityBlock(
+            # Extras (QualityBlock allows them): Relevance/Classification
+            # Engine output, kept alongside the existing accept/reject flags.
+            article_type=article.get("article_type"),
+            relevance_score=article.get("relevance_score"),
+            relevance_confidence=article.get("relevance_confidence"),
+            relevance_reason=article.get("relevance_reason"),
+        ),
         lifecycle=LifecycleBlock(first_seen_at=scraped_at, last_seen_at=scraped_at),
         review_summary=None,
         reviews=[],

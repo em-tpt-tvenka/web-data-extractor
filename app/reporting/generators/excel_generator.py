@@ -81,7 +81,6 @@ class ExcelReportGenerator:
         path.parent.mkdir(parents=True, exist_ok=True)
         wb = Workbook()
         wb.remove(wb.active)
-
         s = summary
         # sheet key -> writer; each section handler lists the sheets it owns.
         writers = {

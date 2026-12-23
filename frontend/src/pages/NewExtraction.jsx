@@ -13,9 +13,19 @@ import {
   defaultMarketplace,
   ECOMMERCE_PLATFORMS,
   SOCIAL_PLATFORMS,
+  NEWS_PLATFORMS,
+  listNewsProviders,
 } from "../api/platforms.js";
 import { createScrapeJob } from "../api/scraping.js";
+import { createNewsConfig } from "../api/newsConfigs.js";
 import { DATE_RANGE_GROUPS, resolveDateRange } from "../lib/dateRange.js";
+
+const CATEGORIES = ["E-commerce", "Social Media", "News & Media"];
+const CATEGORY_PLATFORMS = {
+  "E-commerce": ECOMMERCE_PLATFORMS,
+  "Social Media": SOCIAL_PLATFORMS,
+  "News & Media": NEWS_PLATFORMS,
+};
 
 function todayISO() {
   return new Date().toISOString().slice(0, 10);
@@ -51,9 +61,22 @@ export default function NewExtraction() {
   }, []);
 
   const platformsInCategory = useMemo(() => {
-    const known = category === "E-commerce" ? ECOMMERCE_PLATFORMS : SOCIAL_PLATFORMS;
+    const known = CATEGORY_PLATFORMS[category] || [];
     return allPlatforms.filter((p) => known.includes(p) && categoryOf(p) === category);
   }, [allPlatforms, category]);
+
+  const isNews = platform === "google_news";
+  const [productCategory, setProductCategory] = useState(""); // search.category (product category/industry)
+  const [competitorsText, setCompetitorsText] = useState("");
+  const [newsFrequency, setNewsFrequency] = useState("once");
+  const [newsProviders, setNewsProviders] = useState([]);
+  const [configSubmitted, setConfigSubmitted] = useState(null);
+
+  useEffect(() => {
+    if (isNews) {
+      listNewsProviders().then(setNewsProviders).catch(() => setNewsProviders([]));
+    }
+  }, [isNews]);
 
   useEffect(() => {
     if (platformsInCategory.length && !platformsInCategory.includes(platform)) {
@@ -82,20 +105,47 @@ export default function NewExtraction() {
     e.preventDefault();
     setSubmitError(null);
     setSubmitting(true);
+    const keywords = keywordsText.split(",").map((s) => s.trim()).filter(Boolean);
+    const competitors = competitorsText.split(",").map((s) => s.trim()).filter(Boolean);
     try {
-      const result = await createScrapeJob({
-        platform,
-        product,
-        brand,
-        keywords: keywordsText.split(",").map((s) => s.trim()).filter(Boolean),
-        marketplace,
-        maxProducts: maxProducts === null || maxProducts === "" ? 20 : Number(maxProducts),
-        maxPages: Number(maxPages),
-        dateRange: resolveDateRange(dateRangeSelection, customStart, customEnd),
-        formats,
-        platformOptions: platformValues,
-      });
-      setSubmitted(result);
+      if (isNews && newsFrequency !== "once") {
+        // Recurring: save a Scheduled News Monitoring config instead of a
+        // one-off job -- Celery beat dispatches a normal google_news job
+        // for it whenever it's due (see app.platforms.google_news.scheduler).
+        const result = await createNewsConfig({
+          name: [brand, product, productCategory].filter(Boolean).join(" ") || "News monitor",
+          search: {
+            product: product || undefined,
+            brand: brand || undefined,
+            category: productCategory || undefined,
+            competitors,
+            keywords,
+            marketplace: marketplace || "news.google.com",
+            language: undefined,
+          },
+          options: platformValues,
+          frequency: newsFrequency,
+        });
+        setConfigSubmitted(result);
+        setSubmitted(null);
+      } else {
+        const result = await createScrapeJob({
+          platform,
+          product,
+          brand,
+          category: isNews ? productCategory : undefined,
+          competitors: isNews ? competitors : undefined,
+          keywords,
+          marketplace,
+          maxProducts: maxProducts === null || maxProducts === "" ? 20 : Number(maxProducts),
+          maxPages: Number(maxPages),
+          dateRange: resolveDateRange(dateRangeSelection, customStart, customEnd),
+          formats,
+          platformOptions: platformValues,
+        });
+        setSubmitted(result);
+        setConfigSubmitted(null);
+      }
     } catch (err) {
       setSubmitError(err.message);
     } finally {
@@ -126,10 +176,26 @@ export default function NewExtraction() {
         </Card>
       )}
 
+      {configSubmitted && (
+        <Card className="mb-4 border-emerald-200">
+          <p className="text-sm text-plum">
+            Scheduled news monitor <span className="font-mono font-semibold">{configSubmitted.config_id}</span>{" "}
+            created (<span className="font-semibold">{configSubmitted.frequency}</span>). Its first job runs
+            automatically at the next scheduler pass.
+          </p>
+          <div className="mt-2.5 flex gap-2.5">
+            <Button onClick={() => navigate("/jobs")}>Go to Jobs Monitor</Button>
+            <Button variant="secondary" onClick={() => setConfigSubmitted(null)}>
+              Start another
+            </Button>
+          </div>
+        </Card>
+      )}
+
       <form onSubmit={handleSubmit}>
         <Card title="Platform" subtitle="Choose where to collect data from" className="mb-4">
           <div className="flex gap-2 mb-3">
-            {["E-commerce", "Social Media"].map((c) => (
+            {CATEGORIES.map((c) => (
               <button
                 type="button"
                 key={c}
@@ -163,10 +229,28 @@ export default function NewExtraction() {
           </div>
         </Card>
 
-        <Card title="Search" subtitle="What to look for" className="mb-4">
+        <Card
+          title="Search"
+          subtitle={
+            isNews
+              ? "Arbitrary search mode: fill in any one of product, brand, category or keywords"
+              : "What to look for"
+          }
+          className="mb-4"
+        >
+          {isNews && newsProviders.length > 0 && (
+            <p className="text-xs text-plum/60 mb-3">
+              Providers: {newsProviders.map((p) => `${p.name} (${p.available ? "available" : "unavailable"})`).join(", ")}
+            </p>
+          )}
           <div className="grid grid-cols-1 md:grid-cols-2 gap-x-5">
             <FormField
-              field={{ name: "product", label: "Product / keyword", type: "string", validation: { required: true } }}
+              field={{
+                name: "product",
+                label: isNews ? "Product (optional)" : "Product / keyword",
+                type: "string",
+                validation: { required: !isNews },
+              }}
               value={product}
               onChange={setProduct}
             />
@@ -175,6 +259,23 @@ export default function NewExtraction() {
               value={brand}
               onChange={setBrand}
             />
+            {isNews && (
+              <>
+                <FormField
+                  field={{ name: "category", label: "Category / industry (optional)", type: "string" }}
+                  value={productCategory}
+                  onChange={setProductCategory}
+                />
+                <FormField
+                  field={{
+                    name: "competitors", label: "Competitors (optional)", type: "array",
+                    description: "Comma-separated -- drives competitor-activity queries",
+                  }}
+                  value={competitorsText.split(",").map((s) => s.trim()).filter(Boolean)}
+                  onChange={(arr) => setCompetitorsText(arr.join(", "))}
+                />
+              </>
+            )}
             <FormField
               field={{ name: "keywords", label: "Extra keywords", type: "array", description: "Comma-separated" }}
               value={keywordsText.split(",").map((s) => s.trim()).filter(Boolean)}
@@ -297,6 +398,30 @@ export default function NewExtraction() {
           )}
         </Card>
 
+        {isNews && (
+          <Card title="Scheduling" subtitle="Run once now, or save a recurring monitor" className="mb-4">
+            <FormField
+              field={{
+                name: "frequency", label: "Frequency", type: "enum",
+                options: [
+                  { value: "once", label: "Run once now" },
+                  { value: "6h", label: "Every 6 hours" },
+                  { value: "daily", label: "Daily" },
+                  { value: "weekly", label: "Weekly" },
+                ],
+              }}
+              value={newsFrequency}
+              onChange={setNewsFrequency}
+            />
+            {newsFrequency !== "once" && (
+              <p className="text-xs text-plum/50 -mt-2">
+                Saves a Scheduled News Monitoring config; the scheduler dispatches a job for it whenever
+                it's due. Manage saved monitors from the Jobs Monitor page.
+              </p>
+            )}
+          </Card>
+        )}
+
         <Card title="Output" subtitle="Export formats for this job" className="mb-4">
           <div className="flex gap-4">
             {["json", "csv", "excel"].map((fmt) => (
@@ -321,13 +446,21 @@ export default function NewExtraction() {
           type="submit"
           disabled={
             submitting ||
-            !product ||
             !platform ||
+            (isNews
+              ? !(product || brand || productCategory || keywordsText.trim())
+              : !product) ||
             (dateRangeSelection === "custom" && (!customStart || !customEnd))
           }
           className="w-full justify-center py-2.5"
         >
-          {submitting ? "Starting extraction…" : "Start Extraction"}
+          {submitting
+            ? isNews && newsFrequency !== "once"
+              ? "Saving monitor…"
+              : "Starting extraction…"
+            : isNews && newsFrequency !== "once"
+              ? "Save Scheduled Monitor"
+              : "Start Extraction"}
         </Button>
       </form>
     </div>

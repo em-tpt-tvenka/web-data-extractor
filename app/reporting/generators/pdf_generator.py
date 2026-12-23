@@ -414,6 +414,7 @@ class PdfReportGenerator:
                 ("Shares", str(es.total_shares)),
                 ("Avg. engagement/post", str(es.average_engagement_per_post)),
             ], col_width=cw / 5 - 0.12))
+            points(SECTION_ENGAGEMENT_KPIS, limit=opts.get("max_points", 2))
 
         def r_channels(name, intro, opts):
             heading(name, intro)
@@ -423,6 +424,7 @@ class PdfReportGenerator:
                 story.append(self._channel_table(summary))
             else:
                 para("No social posts matched the report filters.", "small")
+            points(SECTION_CHANNEL_MIX, limit=opts.get("max_points", 2))
 
         def r_influencers(name, intro, opts):
             heading(name, intro)
@@ -436,6 +438,7 @@ class PdfReportGenerator:
             if inf.by_tier:
                 story.append(Spacer(1, 8))
                 story.append(self._influencer_tier_table(summary))
+            points(SECTION_INFLUENCER_VOICE, limit=opts.get("max_points", 2))
 
         def r_promotion(name, intro, opts):
             heading(name, intro)
@@ -443,6 +446,7 @@ class PdfReportGenerator:
                 story.append(self._promotion_table(summary))
             else:
                 para("No promotional products were observed in the scraped data for this period.", "small")
+            points(SECTION_PROMOTION, limit=opts.get("max_points", 2))
 
         def r_aftersales(name, intro, opts):
             heading(name, intro)
@@ -452,6 +456,7 @@ class PdfReportGenerator:
                 story.append(self._aftersales_table(summary))
             else:
                 para("No installation/repair/spares/warranty mentions found in the scraped reviews.", "small")
+            points(SECTION_AFTERSALES, limit=opts.get("max_points", 2))
 
         def r_whitespace(name, intro, opts):
             heading(name, intro)
@@ -460,6 +465,7 @@ class PdfReportGenerator:
             else:
                 note = summary.unsupported_sections.get("competitive_white_space")
                 para(note or "No competitive gaps met the configured thresholds this period.", "small")
+            points(SECTION_WHITESPACE, limit=opts.get("max_points", 2))
 
         def r_outlook(name, intro, opts):
             heading(name, intro)
@@ -468,6 +474,7 @@ class PdfReportGenerator:
             if opts.get("show_charts", True):
                 img("outlook_projection", 6.8, 3.0)
             story.append(self._outlook_table(summary))
+            points(SECTION_OUTLOOK, limit=opts.get("max_points", 2))
 
         def r_media(name, intro, opts):
             heading(name, intro)
@@ -484,6 +491,7 @@ class PdfReportGenerator:
                 story.append(self._media_source_table(summary))
             else:
                 para("No Google News mentions found for this period.", "small")
+            points(SECTION_MEDIA_VOICE, limit=opts.get("max_points", 2))
 
         def r_recommendations(name, intro, opts):
             heading(name, intro)

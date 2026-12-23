@@ -65,6 +65,12 @@ class NewsRepository:
                 "date": d,
                 "brand": brand,
                 "keyword": m.get("linked_product_name"),
+                # News Intelligence extras (absent on any pre-upgrade stored
+                # row -- every consumer below treats these as optional).
+                "provider": m.get("provider") or "google_news",
+                "article_type": m.get("article_type"),
+                "relevance_score": m.get("relevance_score"),
+                "country_code": m.get("country_code"),
             })
 
         _log.info("event=news_data_fetched matched=%d", len(out))
