@@ -124,6 +124,11 @@ update causing a sentiment shift) unless CONTEXT itself states that link.
 supports a defensible calculation.
 - Write at an executive, evidence-driven level: concise, no filler, no \
 repeating the same metric across points without adding new interpretation.
+- If CONTEXT includes a "guidance" block, it describes HOW to structure and \
+frame this section (methodology, KPI definitions, emphasis) and is never a \
+source of facts: never copy a number, example or claim from "guidance" into \
+your output -- every figure still comes only from the metrics/evidence \
+elsewhere in CONTEXT.
 """
 
 # section -> (template filename, response model)
@@ -154,17 +159,22 @@ def _evidence_for(summary: ReportSummary, section: str, limit: int = 6) -> list[
 
 def build_context(
     section: str, summary: ReportSummary, *, prior_insights: list[dict] | None = None,
+    guidance_context: dict | None = None,
 ) -> dict[str, Any]:
     """Tailored, compact metric context for one section. ``prior_insights``
     (validated findings from sections already generated this run) is only
     consumed by the executive-summary branch, which runs last precisely so
-    it can ground itself in them rather than in unverified raw metrics."""
+    it can ground itself in them rather than in unverified raw metrics.
+    ``guidance_context`` (optional) is how-to-report guidance, never a source
+    of facts -- see _ANALYST_SYSTEM_PRINCIPLES."""
     s = summary
     base: dict[str, Any] = {
         "report_filters": s.filters.model_dump(),
         "data_coverage": s.data_coverage.model_dump(),
         "evidence": _evidence_for(summary, section),
     }
+    if guidance_context:
+        base["guidance"] = guidance_context
     if section == SECTION_EXECUTIVE_SUMMARY:
         base.update({
             "sentiment": s.sentiment_summary.model_dump(),

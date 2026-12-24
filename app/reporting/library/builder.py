@@ -257,6 +257,128 @@ async def _llm_refine(name: str, goal: str, domain: str, definition: dict) -> di
     return definition
 
 
+async def suggest_module_ideas(
+    existing_names: list[str], sample_texts: list[str], domain: str, limit: int = 5,
+) -> list[dict]:
+    """Ask the configured LLM for new "+ Add module" ideas grounded in a real
+    sample of the scraped data, each on a theme not already covered by an
+    existing module/section name -- a typing shortcut: pick one, its name and
+    goal fill the form, and it still goes through the normal
+    build/preview/create validation from there. Returns [] (never raises)
+    when no LLM is configured, there is no sample to ground it in, or every
+    provider fails -- this is a convenience, not something a report depends
+    on."""
+    from app.reporting.llm.factory import get_provider_chain  # noqa: PLC0415
+
+    chain = [p for p in get_provider_chain(None) if p.name != "fallback"]
+    if not chain or not sample_texts:
+        return []
+    schema = {
+        "type": "object",
+        "properties": {
+            "suggestions": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {"name": {"type": "string"}, "goal": {"type": "string"}},
+                    "required": ["name", "goal"],
+                },
+            },
+        },
+        "required": ["suggestions"],
+    }
+    source = "product listing titles" if domain == DOMAIN_PRICING else "customer review text"
+    prompt = (
+        "You suggest new analytics modules for a market-research report, each a distinct topic a "
+        "section can be built from.\n"
+        f"Already covered (do not suggest anything overlapping these): {', '.join(existing_names) or 'none yet'}\n"
+        f"A real sample of the actual scraped {source} this report is built from:\n"
+        + "\n".join(f"- {t[:200]}" for t in sample_texts) + "\n"
+        f"Suggest up to {limit} new, specific module ideas grounded in what this sample actually "
+        "discusses -- not generic retail boilerplate -- each on a genuinely different theme from the "
+        "list above and from each other. For each, give a short 'name' (2-5 words) and a one-sentence "
+        "'goal' describing what it analyses; name a comparison dimension only if it adds something "
+        "(brand, platform, product, month, country / seller, category).\n"
+        f"Schema: {json.dumps(schema)}"
+    )
+    for provider in chain:
+        try:
+            raw = await provider.generate_structured(prompt, schema)
+        except Exception:  # noqa: BLE001 - try the next provider
+            continue
+        out = []
+        for item in raw.get("suggestions") or []:
+            name = (item.get("name") or "").strip()
+            goal = (item.get("goal") or "").strip()
+            if 3 <= len(name) <= 80 and goal:
+                out.append({"name": name, "goal": goal[:400]})
+        if out:
+            return out[:limit]
+    return []
+
+
+async def refine_module_idea(
+    name: str, goal: str, existing_names: list[str], sample_texts: list[str], domain: str, limit: int = 4,
+) -> list[dict]:
+    """Ask the configured LLM to improvise on a module the user is *already
+    typing* (name + goal): sharper, more specific phrasings of the same idea,
+    checked against a real sample of the scraped data and the catalog's
+    existing names so a variant doesn't just restate something already
+    covered. Unlike ``suggest_module_ideas`` (fresh, unrelated ideas), every
+    variant here must stay the same topic as ``name``/``goal`` -- a rename
+    and sharpening, not a new subject. Returns [] (never raises) when there
+    is nothing typed yet, no LLM configured, or no sample to ground it in."""
+    from app.reporting.llm.factory import get_provider_chain  # noqa: PLC0415
+
+    chain = [p for p in get_provider_chain(None) if p.name != "fallback"]
+    if not chain or not sample_texts or not name.strip():
+        return []
+    schema = {
+        "type": "object",
+        "properties": {
+            "variants": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {"name": {"type": "string"}, "goal": {"type": "string"}},
+                    "required": ["name", "goal"],
+                },
+            },
+        },
+        "required": ["variants"],
+    }
+    source = "product listing titles" if domain == DOMAIN_PRICING else "customer review text"
+    prompt = (
+        "A user is drafting a new analytics module for a market-research report. They typed:\n"
+        f"Name: {name!r}\nGoal: {goal!r}\n"
+        f"A real sample of the actual scraped {source} this report is built from:\n"
+        + "\n".join(f"- {t[:200]}" for t in sample_texts) + "\n"
+        f"Already covered by other modules/sections (do not just restate one of these): "
+        f"{', '.join(existing_names) or 'none yet'}\n"
+        f"Verify this idea against the sample, then suggest up to {limit} improvised variants of "
+        "THE SAME module -- sharper or more specific names and goals that better match the language and "
+        "themes the sample actually uses, or narrow an overly broad goal into a clearer scope. Every "
+        "variant must stay about the same subject the user typed, not a different theme. For each, give "
+        "a short 'name' (2-5 words) and a one-sentence 'goal'; name a comparison dimension only if it "
+        "adds something (brand, platform, product, month, country / seller, category).\n"
+        f"Schema: {json.dumps(schema)}"
+    )
+    for provider in chain:
+        try:
+            raw = await provider.generate_structured(prompt, schema)
+        except Exception:  # noqa: BLE001 - try the next provider
+            continue
+        out = []
+        for item in raw.get("variants") or []:
+            v_name = (item.get("name") or "").strip()
+            v_goal = (item.get("goal") or "").strip()
+            if 3 <= len(v_name) <= 80 and v_goal:
+                out.append({"name": v_name, "goal": v_goal[:400]})
+        if out:
+            return out[:limit]
+    return []
+
+
 async def build_definition(name: str, goal: str, domain: str) -> dict:
     """A custom module definition for the typed name + goal (not yet saved)."""
     text = f"{name} {goal}"

@@ -18,6 +18,12 @@ const STATUS_STYLES = {
   validating: "bg-sky-100 text-sky-700",
   generating_files: "bg-sky-100 text-sky-700",
   partially_completed: "bg-amber-100 text-amber-700",
+  // Report Guidance Knowledge Base: document ingestion + spec review states.
+  parsing: "bg-sky-100 text-sky-700",
+  ready: "bg-emerald-100 text-emerald-700",
+  draft: "bg-amber-100 text-amber-700",
+  approved: "bg-emerald-100 text-emerald-700",
+  deprecated: "bg-plum/10 text-plum/60",
 };
 
 const STATUS_LABELS = {
@@ -38,6 +44,11 @@ const STATUS_LABELS = {
   validating: "Validating",
   generating_files: "Generating Files",
   partially_completed: "Partially Completed",
+  parsing: "Parsing",
+  ready: "Ready",
+  draft: "Draft",
+  approved: "Approved",
+  deprecated: "Deprecated",
 };
 
 export default function Badge({ status, children, title }) {

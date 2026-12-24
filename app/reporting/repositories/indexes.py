@@ -7,6 +7,9 @@ from pymongo import ASCENDING, DESCENDING
 from app.core.logging import get_logger
 from app.reporting.repositories import (
     REPORT_ARTIFACTS,
+    REPORT_GUIDANCE_CHUNKS,
+    REPORT_GUIDANCE_DOCUMENTS,
+    REPORT_GUIDANCE_SPECS,
     REPORT_INSIGHTS,
     REPORT_MODULES,
     REPORT_REVIEW_SENTIMENTS,
@@ -68,6 +71,22 @@ _INDEXES = {
         ([("report_id", ASCENDING), ("display_order", ASCENDING)], {"name": "report_order"}),
         ([("section_id", ASCENDING)], {"name": "section_id"}),
         ([("module_id", ASCENDING)], {"name": "module_id"}),
+    ],
+    REPORT_GUIDANCE_DOCUMENTS: [
+        ([("tenant_id", ASCENDING), ("project_id", ASCENDING), ("report_type", ASCENDING)],
+         {"name": "scope"}),
+        ([("content_hash", ASCENDING)], {"name": "content_hash"}),
+        ([("status", ASCENDING)], {"name": "status"}),
+    ],
+    REPORT_GUIDANCE_SPECS: [
+        ([("tenant_id", ASCENDING), ("project_id", ASCENDING), ("report_type", ASCENDING),
+          ("status", ASCENDING)], {"name": "scope_status"}),
+        ([("document_id", ASCENDING)], {"name": "document_id"}),
+    ],
+    REPORT_GUIDANCE_CHUNKS: [
+        ([("tenant_id", ASCENDING), ("project_id", ASCENDING), ("report_type", ASCENDING)],
+         {"name": "scope"}),
+        ([("document_id", ASCENDING)], {"name": "document_id"}),
     ],
 }
 

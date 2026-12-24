@@ -94,3 +94,79 @@ export function ChevronDownIcon(props) {
     </svg>
   );
 }
+
+export function SearchIcon(props) {
+  return (
+    <svg viewBox="0 0 24 24" width={18} height={18} {...base} {...props}>
+      <circle cx="11" cy="11" r="7" />
+      <path d="M21 21l-4.3-4.3" />
+    </svg>
+  );
+}
+
+export function UsersIcon(props) {
+  return (
+    <svg viewBox="0 0 24 24" width={18} height={18} {...base} {...props}>
+      <circle cx="9" cy="8" r="3.2" />
+      <path d="M3.5 19c0-3.3 2.5-5.5 5.5-5.5s5.5 2.2 5.5 5.5" />
+      <path d="M16 8.3a3 3 0 1 1 1.8 5.5" />
+      <path d="M15.5 13.6c2.5.3 4.5 2.3 4.5 5.4" />
+    </svg>
+  );
+}
+
+export function TargetIcon(props) {
+  return (
+    <svg viewBox="0 0 24 24" width={18} height={18} {...base} {...props}>
+      <circle cx="12" cy="12" r="8.5" />
+      <circle cx="12" cy="12" r="4.8" />
+      <circle cx="12" cy="12" r="1.2" fill="currentColor" stroke="none" />
+    </svg>
+  );
+}
+
+export function TrophyIcon(props) {
+  return (
+    <svg viewBox="0 0 24 24" width={18} height={18} {...base} {...props}>
+      <path d="M7 4h10v5a5 5 0 0 1-10 0z" />
+      <path d="M7 5H4v2a3 3 0 0 0 3 3M17 5h3v2a3 3 0 0 1-3 3" />
+      <path d="M12 14v3M9 20h6M9 20l.6-3h4.8l.6 3" />
+    </svg>
+  );
+}
+
+export function ListCheckIcon(props) {
+  return (
+    <svg viewBox="0 0 24 24" width={18} height={18} {...base} {...props}>
+      <path d="M9 6h11M9 12h11M9 18h11" />
+      <path d="M4 6l1 1 2-2M4 12l1 1 2-2M4 18l1 1 2-2" />
+    </svg>
+  );
+}
+
+export function TagIcon(props) {
+  return (
+    <svg viewBox="0 0 24 24" width={18} height={18} {...base} {...props}>
+      <path d="M12.5 3h-5L3 7.5v5L12.5 22 21 13.5z" />
+      <circle cx="8.3" cy="8.3" r="1.3" fill="currentColor" stroke="none" />
+    </svg>
+  );
+}
+
+export function ChatBubblesIcon(props) {
+  return (
+    <svg viewBox="0 0 24 24" width={18} height={18} {...base} {...props}>
+      <path d="M3 5.5h11v7H9l-3.5 3v-3H3z" />
+      <path d="M11 9.5h8v6h-2.5v3L13.5 15.5H11" opacity="0.6" />
+    </svg>
+  );
+}
+
+export function SparkleIcon(props) {
+  return (
+    <svg viewBox="0 0 24 24" width={18} height={18} {...base} {...props}>
+      <path d="M11 3l1.6 5.4L18 10l-5.4 1.6L11 17l-1.6-5.4L4 10l5.4-1.6z" />
+      <path d="M18.5 15l.7 2.3L21.5 18l-2.3.7-.7 2.3-.7-2.3-2.3-.7 2.3-.7z" opacity="0.6" />
+    </svg>
+  );
+}

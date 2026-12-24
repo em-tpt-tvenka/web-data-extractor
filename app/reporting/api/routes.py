@@ -173,6 +173,27 @@ async def module_library(
             "result_schema": ModuleResult.model_json_schema()}
 
 
+@router.get("/library/suggestions")
+async def suggest_modules(
+    report_type: Annotated[str | None, Query(description="Only modules usable by this report type")] = None,
+    domain: Annotated[str | None, Query(description="Or: only modules of this domain (review | pricing)")] = None,
+    tenant_id: Annotated[str | None, Query()] = None,
+    project_id: Annotated[str | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=10)] = 5,
+) -> dict:
+    """New "+ Add module" ideas: the configured LLM looks at a sample of the
+    actual scraped data (scoped by tenant_id/project_id when given) plus the
+    catalog's existing module/section names, and proposes name + goal pairs
+    for themes not already covered -- a one-click starting point for the
+    typed-name form, not a saved module. Empty list (not an error) when no
+    LLM is configured."""
+    if report_type:
+        domain = domain_of_summary_type(report_type)
+    suggestions = await _catalog.suggest_modules(
+        domain or "review", tenant_id=tenant_id, project_id=project_id, limit=limit)
+    return {"suggestions": suggestions}
+
+
 def _custom_domain(body: CustomModuleRequest) -> str:
     return domain_of_summary_type(body.report_type) if body.report_type else (body.domain or "review")
 
@@ -183,6 +204,19 @@ async def build_custom_module(body: CustomModuleRequest) -> dict:
     generated definition (keywords, metrics, data fields, instructions,
     report layout) and its result on the scraped data. Saves nothing."""
     return await _catalog.build_module(body.name, body.goal, _custom_domain(body))
+
+
+@router.post("/library/suggestions/refine")
+async def refine_module_name(body: CustomModuleRequest) -> dict:
+    """Improvised variants of the module the user is already typing (its
+    ``name``/``goal`` in ``body``): sharper or more specific name + goal
+    phrasings of the SAME idea, verified against a real sample of the
+    scraped data and the catalog's existing names -- not a fresh, unrelated
+    idea (see ``/library/suggestions``). A one-click refinement for the
+    typed-name form, not a saved module. Empty list (not an error) when
+    there is nothing typed yet or no LLM is configured."""
+    variants = await _catalog.suggest_module_variants(body.name, body.goal, _custom_domain(body))
+    return {"variants": variants}
 
 
 @router.post("/library/create", status_code=status.HTTP_201_CREATED)

@@ -10,11 +10,11 @@ export default defineConfig({
       // backend runs on 8731 here; override with VITE_BACKEND_PORT if it's
       // running elsewhere, e.g. `VITE_BACKEND_PORT=8000 npm run dev`.
       "/api": {
-        target: `http://localhost:${process.env.VITE_BACKEND_PORT || 8000}`,
+        target: `http://localhost:${process.env.VITE_BACKEND_PORT || 8005}`,
         changeOrigin: true,
       },
       "/health": {
-        target: `http://localhost:${process.env.VITE_BACKEND_PORT || 8000}`,
+        target: `http://localhost:${process.env.VITE_BACKEND_PORT || 8005}`,
         changeOrigin: true,
       },
     },

@@ -63,17 +63,21 @@ Open http://127.0.0.1:8000/docs to try `POST /api/v1/scraping/jobs`.
 ### 4. Run a worker + beat (for `job_executor=celery`)
 
 Scrape jobs are dispatched to a Celery worker, so start one in a second terminal.
-`-Q celery,maintenance` is required -- `celery_app.py` routes the stuck-job
-recovery task and other housekeeping (backups, disk monitor, captcha expiry)
-to a separate `maintenance` queue so they can never be delayed by a wedged
-scrape; a worker not listening on both queues will never run them:
+`-Q wde_default,wde_maintenance` is required -- `celery_app.py` routes the
+stuck-job recovery task and other housekeeping (backups, disk monitor,
+captcha expiry, guidance document ingestion) to a separate `wde_maintenance`
+queue so they can never be delayed by a wedged scrape; a worker not listening
+on both queues will never run them. These queue names are app-specific (not
+Celery's generic `celery`/`maintenance` defaults) so a worker from another
+app sharing the same Redis instance can never silently consume one of this
+app's tasks:
 
 ```bash
 # Windows: run from the repo root, using the same Python environment as the API
-.\.venv\Scripts\python.exe -m celery -A app.workers.celery_app worker --loglevel=info --pool=solo -Q celery,maintenance
+.\.venv\Scripts\python.exe -m celery -A app.workers.celery_app worker --loglevel=info --pool=solo -Q wde_default,wde_maintenance
 
 # Linux/macOS
-python -m celery -A app.workers.celery_app worker --loglevel=info -Q celery,maintenance
+python -m celery -A app.workers.celery_app worker --loglevel=info -Q wde_default,wde_maintenance
 ```
 
 Beat (a second, continuously-running process) drives the scheduled recovery

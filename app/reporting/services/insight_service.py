@@ -42,6 +42,7 @@ def _provider_model(name: str | None) -> str | None:
         "ollama": settings.ollama_model,
         "gemini": settings.gemini_model,
         "openrouter": settings.openrouter_model,
+        "groq": settings.groq_model,
     }.get(name)
 
 
@@ -58,6 +59,7 @@ class InsightService:
         llm_provider: str | None = None,
         persist: bool = True,
         modules: list[LibraryModule] | None = None,
+        guidance_context: dict | None = None,
     ) -> InsightGenerationResult:
         result = InsightGenerationResult()
         chain = get_provider_chain(llm_provider)
@@ -86,7 +88,8 @@ class InsightService:
                 validated, via_llm, used = await self._run_library(module, summary, chain)
             else:
                 prior = validated_so_far if section == SECTION_EXECUTIVE_SUMMARY else None
-                validated, via_llm, used = await self._run_section(section, summary, chain, prior_insights=prior)
+                validated, via_llm, used = await self._run_section(
+                    section, summary, chain, prior_insights=prior, guidance_context=guidance_context)
             (result.sections_via_llm if via_llm else result.sections_via_fallback).append(section)
             model = _provider_model(used.name) if used else None
             new_insights = self._to_insights(
@@ -103,11 +106,12 @@ class InsightService:
 
     async def _run_section(
         self, section, summary, chain: list[BaseLLMProvider],
-        *, prior_insights: list[dict] | None = None,
+        *, prior_insights: list[dict] | None = None, guidance_context: dict | None = None,
     ) -> tuple[ValidatedSection, bool, BaseLLMProvider | None]:
         _, model_cls = SECTION_SPECS[section]
         schema = model_cls.model_json_schema()
-        context = build_context(section, summary, prior_insights=prior_insights)
+        context = build_context(
+            section, summary, prior_insights=prior_insights, guidance_context=guidance_context)
 
         for provider in chain:
             try:

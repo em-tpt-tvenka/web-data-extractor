@@ -16,3 +16,9 @@ REPORT_SECTIONS = "report_sections"
 REPORT_SECTION_CONFIGS = "report_section_configs"
 # Applied reporting data migrations (one document per migration id).
 REPORTING_MIGRATIONS = "reporting_migrations"
+
+# Report Guidance Knowledge Base -- uploaded reference reports/templates, the
+# versioned structured specs drafted from them, and their retrieval chunks.
+REPORT_GUIDANCE_DOCUMENTS = "report_guidance_documents"
+REPORT_GUIDANCE_SPECS = "report_guidance_specs"
+REPORT_GUIDANCE_CHUNKS = "report_guidance_chunks"

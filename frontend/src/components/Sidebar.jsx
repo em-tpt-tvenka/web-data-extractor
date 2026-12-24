@@ -7,6 +7,7 @@ import {
   TrendUpIcon,
   LayersIcon,
   ShieldIcon,
+  SettingsIcon,
 } from "./icons.jsx";
 
 const NAV_ITEMS = [
@@ -15,6 +16,7 @@ const NAV_ITEMS = [
   { to: "/jobs", label: "Jobs Monitor", icon: ActivityIcon },
   { to: "/data-explorer", label: "Data Explorer", icon: DatabaseIcon },
   { to: "/analytics", label: "Analytics & Reports", icon: TrendUpIcon },
+  { to: "/report-guidance", label: "Report Guidance", icon: SettingsIcon },
   { to: "/platforms", label: "Platforms", icon: LayersIcon },
   { to: "/captcha", label: "CAPTCHA & Access", icon: ShieldIcon },
 ];

@@ -29,12 +29,22 @@ from app.reporting.library.builder import _GROUP_WORDS, _PRICING_METRIC_WORDS, _
 _log = get_logger("reporting.library.placement")
 
 # Words that say nothing about the subject on their own ("navatha analysis"
-# is still not an analysis topic).
+# is still not an analysis topic). Also: words that only ask for a
+# comparison/breakdown ("compared by platform", as the UI's own hint text
+# suggests typing) rather than naming one -- without this, "compared"
+# stems to the same 5 letters as "comparison" (_stem truncates at 5 chars),
+# which collides with the literal word "comparison" in both the
+# brand_comparison section's name and the "competition" theme's word list.
+# Before this exclusion, a module's own grouping request (e.g. "...compared
+# by platform" on a module with nothing to do with brand comparison) could
+# make it score against -- and silently get placed into -- an unrelated
+# category, purely from that boilerplate phrase.
 _GENERIC = set("""
 analysis analyse analyze analyzing analysing analytics analytic module modules report reports reporting
 section sections insight insights data metric metrics dashboard summary overview study research
 new my our custom test testing sample demo example misc miscellaneous other others general stuff thing
 things item items hello hi name names
+compare compares compared comparing comparison comparisons versus vs
 """.split())
 
 # Subjects a review / pricing report can analyse, beyond the builder's own
@@ -216,6 +226,33 @@ def best_category(
         if score > best_score:
             best, best_score = cat, score
     return best if best_score >= _MIN_SCORE else None
+
+
+def confidence_label(score: int) -> str:
+    """Rough confidence band for a ``score_category`` result, surfaced to the
+    AI-assisted module/section creation UI -- a hint for the user to judge,
+    never applied automatically."""
+    if score >= _MIN_SCORE * 3:
+        return "high"
+    if score >= _MIN_SCORE:
+        return "medium"
+    return "low"
+
+
+def related_modules(words: set[str], candidates: Iterable[dict], *, limit: int = 3) -> list[dict]:
+    """Existing sections (UI: modules) most related to ``words`` by name /
+    description overlap, most related first -- surfaced so a near-duplicate
+    module can be reused instead of recreated (today's only duplicate check
+    is an exact, case-insensitive name match)."""
+    scored = []
+    for doc in candidates:
+        other = _weighted(doc.get("name") or "") | _weighted(doc.get("description") or "")
+        score = len(words & other)
+        if score > 0:
+            scored.append((score, doc))
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    return [{"section_id": doc["_id"], "name": doc.get("name"), "score": score}
+            for score, doc in scored[:limit]]
 
 
 def catalog_vocabulary(categories: Iterable[dict], sections: Iterable[dict]) -> set[str]:

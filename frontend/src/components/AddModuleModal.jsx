@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import Button from "./Button.jsx";
-import { PlusCircleIcon } from "./icons.jsx";
-import { buildCustomModule, createCustomModule } from "../api/reports.js";
+import { PlusCircleIcon, SparkleIcon } from "./icons.jsx";
+import { buildCustomModule, createCustomModule, refineModuleName, suggestModules } from "../api/reports.js";
 
 const inputCls =
   "w-full rounded-lg border border-violet/20 bg-white px-3 py-1.5 text-sm text-plum placeholder:text-plum/35 focus:outline-none focus:ring-2 focus:ring-violet/30";
@@ -36,6 +36,15 @@ export default function AddModuleModal({ open, reportType, domain, onAdd, onClos
   const [sectionMode, setSectionMode] = useState(false);
   const [sectionName, setSectionName] = useState("");
   const [sectionDesc, setSectionDesc] = useState("");
+  // New-idea suggestions (LLM, grounded in the scraped data): click one to
+  // fill the name/goal fields with it.
+  const [ideas, setIdeas] = useState([]);
+  const [ideasLoading, setIdeasLoading] = useState(false);
+  // Improvised variants of what's typed (same topic, sharper name/goal),
+  // fetched when Preview is clicked.
+  const [variants, setVariants] = useState([]);
+  const [variantsFor, setVariantsFor] = useState("");
+  const [variantsLoading, setVariantsLoading] = useState(false);
 
   useEffect(() => {
     if (!open) return;
@@ -47,7 +56,27 @@ export default function AddModuleModal({ open, reportType, domain, onAdd, onClos
     setSectionMode(false);
     setSectionName("");
     setSectionDesc("");
-  }, [open]);
+    setIdeas([]);
+    setIdeasLoading(true);
+    setVariants([]);
+    setVariantsFor("");
+    let cancelled = false;
+    suggestModules({ reportType, domain })
+      .then((res) => { if (!cancelled) setIdeas(res?.suggestions || []); })
+      .catch(() => { if (!cancelled) setIdeas([]); })
+      .finally(() => { if (!cancelled) setIdeasLoading(false); });
+    return () => { cancelled = true; };
+  }, [open, reportType, domain]);
+
+  function pickIdea(idea) {
+    setName(idea.name);
+    setGoal(idea.goal);
+    setPreview(null);
+    setPreviewFor("");
+    setError(null);
+    setVariants([]);
+    setVariantsFor("");
+  }
 
   const body = { name: name.trim(), goal: goal.trim(), ...(reportType ? { report_type: reportType } : { domain }) };
   const key = `${body.name}|${body.goal}`;
@@ -56,6 +85,7 @@ export default function AddModuleModal({ open, reportType, domain, onAdd, onClos
   const placement = fresh ? preview.placement : null;
   // The module is valid and has data, but belongs to no existing section.
   const needsSection = ok && !placement;
+  const variantsFresh = variantsFor === key;
 
   async function runPreview() {
     setBusy("preview");
@@ -69,6 +99,18 @@ export default function AddModuleModal({ open, reportType, domain, onAdd, onClos
       setError(err.message);
     } finally {
       setBusy(null);
+    }
+    setVariants([]);
+    setVariantsLoading(true);
+    const requestKey = key;
+    try {
+      const res = await refineModuleName(body);
+      setVariants(res?.variants || []);
+    } catch {
+      setVariants([]);
+    } finally {
+      setVariantsFor(requestKey);
+      setVariantsLoading(false);
     }
   }
 
@@ -147,6 +189,56 @@ export default function AddModuleModal({ open, reportType, domain, onAdd, onClos
             </p>
           </div>
 
+          {(ideasLoading || ideas.length > 0) && (
+            <div>
+              <p className="flex items-center gap-1 text-[11px] font-medium text-plum/60 mb-1.5">
+                <SparkleIcon width={13} height={13} /> New ideas from your scraped data
+              </p>
+              {ideasLoading ? (
+                <p className="text-[11px] text-plum/40">Looking for ideas not covered yet…</p>
+              ) : (
+                <div className="flex flex-wrap gap-1.5">
+                  {ideas.map((idea, i) => (
+                    <button
+                      key={i}
+                      type="button"
+                      title={idea.goal}
+                      onClick={() => pickIdea(idea)}
+                      className="rounded-full border border-violet/25 bg-violet/5 px-2.5 py-1 text-[11px] text-plum/80 hover:bg-violet/15 hover:border-violet/40 transition-colors"
+                    >
+                      {idea.name}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {(variantsLoading || (variantsFresh && variants.length > 0)) && (
+            <div>
+              <p className="flex items-center gap-1 text-[11px] font-medium text-plum/60 mb-1.5">
+                <SparkleIcon width={13} height={13} /> Improvised names for this module
+              </p>
+              {variantsLoading ? (
+                <p className="text-[11px] text-plum/40">Sharpening this idea against your scraped data…</p>
+              ) : (
+                <div className="flex flex-wrap gap-1.5">
+                  {variants.map((variant, i) => (
+                    <button
+                      key={i}
+                      type="button"
+                      title={variant.goal}
+                      onClick={() => pickIdea(variant)}
+                      className="rounded-full border border-violet/25 bg-violet/5 px-2.5 py-1 text-[11px] text-plum/80 hover:bg-violet/15 hover:border-violet/40 transition-colors"
+                    >
+                      {variant.name}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
           {fresh && (
             <div className="rounded-xl border border-violet/15 bg-white p-3 space-y-2">
               <div className="flex items-center justify-between gap-2">
@@ -163,13 +255,27 @@ export default function AddModuleModal({ open, reportType, domain, onAdd, onClos
               {!ok && <p className="text-xs text-amber-700">{pv.reason}</p>}
               {ok && placement && (
                 <p className="text-xs text-emerald-700">
-                  Will be added to the <span className="font-semibold">{placement.name}</span> section.
+                  Will be added to the <span className="font-semibold">{placement.name}</span> section
+                  {preview.confidence && <span className="text-emerald-700/70"> ({preview.confidence} confidence match)</span>}.
                 </p>
               )}
               {needsSection && (
                 <p className="text-xs text-amber-700">
                   This module isn&apos;t related to any existing section. Use <span className="font-semibold">Add
                   section</span> to create a new section for it.
+                </p>
+              )}
+              {ok && preview.related_modules?.length > 0 && (
+                <p className="text-[11px] text-amber-700">
+                  <span className="font-semibold">Similar existing modules:</span>{" "}
+                  {preview.related_modules.map((m) => m.name).join(", ")} — consider reusing one instead of
+                  creating a near-duplicate.
+                </p>
+              )}
+              {ok && preview.guidance_references?.length > 0 && (
+                <p className="text-[11px] text-violet-700">
+                  <span className="font-semibold">Matches guided report section(s):</span>{" "}
+                  {preview.guidance_references.join(", ")}
                 </p>
               )}
 

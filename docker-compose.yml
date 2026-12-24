@@ -56,19 +56,21 @@ services:
   # job_executor=celery -- the host API process dispatches jobs to these
   # workers over the redis broker instead of running them in its own process.
   # No container_name (replicas need Compose to generate unique names).
-  # -Q celery,maintenance: celery_app.py routes recovery/ops/captcha
-  # housekeeping tasks to a separate "maintenance" queue so a wedged scrape
-  # can never delay jobs.recover_stuck_jobs; every replica here still
+  # -Q wde_default,wde_maintenance: celery_app.py routes recovery/ops/captcha
+  # housekeeping tasks to a separate "wde_maintenance" queue so a wedged
+  # scrape can never delay jobs.recover_stuck_jobs; every replica here still
   # consumes both queues (no dedicated low-concurrency maintenance worker
   # yet -- fine at this scale, revisit if maintenance tasks start queuing
-  # behind scraping ones).
+  # behind scraping ones). App-specific queue names (not Celery's generic
+  # "celery"/"maintenance" defaults) so another app sharing this Redis
+  # instance can never silently consume one of this app's tasks.
   worker:
     build:
       context: .
       dockerfile: Dockerfile
     image: web-data-extractor-worker
     command: ["celery", "-A", "app.workers.celery_app", "worker", "--loglevel=info",
-              "--concurrency=1", "-Q", "celery,maintenance"]
+              "--concurrency=1", "-Q", "wde_default,wde_maintenance"]
     volumes:
       # Job status (local_data/jobs/*.json), exports, debug output and
       # persistent Chrome profiles are all plain files under local_data/ --

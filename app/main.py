@@ -12,6 +12,7 @@ from app.core.config import settings
 from app.core.exceptions import AppError
 from app.core.logging import configure_logging, get_logger
 from app.orchestrator.job_manager import _INLINE_TASKS, job_manager
+from app.reporting.api import guidance_routes as reporting_guidance_routes
 from app.reporting.api import routes as reporting_routes
 from app.reporting.catalog.migrations import run_reporting_migrations
 from app.reporting.repositories.indexes import ensure_reporting_indexes
@@ -81,5 +82,6 @@ async def _app_error_handler(request: Request, exc: AppError) -> JSONResponse:
 async def health() -> dict[str, str]:
     return {"status": "ok"}
 
-for module in (scraping, social, jobs, platforms, captcha, records, reporting_routes, ops, news_configs):
+for module in (scraping, social, jobs, platforms, captcha, records, reporting_routes,
+               reporting_guidance_routes, ops, news_configs):
     app.include_router(module.router, prefix=settings.api_v1_prefix)

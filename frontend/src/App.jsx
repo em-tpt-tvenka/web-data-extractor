@@ -10,6 +10,7 @@ import AnalyticsReports from "./pages/AnalyticsReports.jsx";
 import Platforms from "./pages/Platforms.jsx";
 import PlatformDetail from "./pages/PlatformDetail.jsx";
 import CaptchaAccess from "./pages/CaptchaAccess.jsx";
+import ReportGuidance from "./pages/ReportGuidance.jsx";
 import { useInterventions } from "./lib/useInterventions.js";
 
 export default function App() {
@@ -28,6 +29,7 @@ export default function App() {
               <Route path="/jobs" element={<JobsMonitor />} />
               <Route path="/data-explorer" element={<DataExplorer />} />
               <Route path="/analytics" element={<AnalyticsReports />} />
+              <Route path="/report-guidance" element={<ReportGuidance />} />
               <Route path="/platforms" element={<Platforms />} />
               <Route path="/platforms/:platform" element={<PlatformDetail />} />
               <Route path="/captcha" element={<CaptchaAccess />} />

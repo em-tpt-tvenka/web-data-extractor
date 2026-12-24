@@ -76,3 +76,14 @@ class ReportCatalogValidationError(AppError):
 class NewsConfigNotFoundError(AppError):
     status_code = 404
     code = "news_config_not_found"
+
+class GuidanceNotFoundError(AppError):
+    """A guidance document or spec id that has no database record."""
+    status_code = 404
+    code = "guidance_not_found"
+
+class GuidanceValidationError(AppError):
+    """An uploaded document or requested action the guidance KB cannot accept
+    (bad file type, too large, invalid status transition, ...)."""
+    status_code = 422
+    code = "guidance_invalid"

@@ -24,5 +24,9 @@ export const patch = (path, data) =>
 export const put = (path, data) =>
   request(path, { method: "PUT", body: JSON.stringify(data ?? {}) });
 export const del = (path) => request(path, { method: "DELETE" });
+// multipart/form-data upload: headers explicitly unset so the browser sets
+// its own Content-Type with the multipart boundary (JSON's can't be reused).
+export const postForm = (path, formData) =>
+  request(path, { method: "POST", body: formData, headers: undefined });
 
 export const downloadUrl = (path) => `${BASE}${path}`;

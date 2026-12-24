@@ -16,12 +16,14 @@ from app.core import identifiers
 from app.core.config import settings
 from app.core.exceptions import ReportNotFoundError, SummaryNotFoundError
 from app.core.logging import get_logger
+from app.reporting.catalog.handlers import domain_of_summary_type
 from app.reporting.constants import (
     PRICING_SUMMARY_TYPES,
     OutputFormat,
     ReportStatus,
 )
 from app.reporting.generators.chart_generator import ChartGenerator
+from app.reporting.guidance.retrieval_service import GuidanceRetrievalService
 from app.reporting.generators.excel_generator import ExcelReportGenerator
 from app.reporting.generators.pdf_generator import PdfReportGenerator
 from app.reporting.generators.pptx_generator import PptxReportGenerator
@@ -50,6 +52,7 @@ class ReportService:
         self.summary_service = ReportSummaryService()
         self.insight_service = InsightService()
         self.catalog = SectionCatalogService()
+        self.guidance = GuidanceRetrievalService()
 
     # ── creation / dispatch ────────────────────────────────────────────────
 
@@ -60,6 +63,7 @@ class ReportService:
         # No sections requested = the domain's featured catalog sections.
         chosen = await self.catalog.sections_for_new_report(
             request.summary_type.value, request.include_sections)
+        chosen = await self._apply_mandatory_guidance(request, chosen)
         sections = [s["section_id"] for s in chosen]
         report_id = identifiers.report_id()
         doc = {
@@ -101,6 +105,47 @@ class ReportService:
             await self.run_report(report_id)
         except Exception:
             _log.exception("event=report_crashed report_id=%s", report_id)
+
+    async def _apply_mandatory_guidance(self, request: ReportRequest, chosen: list[dict]) -> list[dict]:
+        """Force-include any catalog section backing a required guidance
+        handler that the request's own selection left out -- a mandatory
+        section must never silently disappear. No-op when the feature is
+        disabled or no approved spec applies to this scope."""
+        spec = await self.guidance.resolve_spec(
+            request.report_type.value, request.tenant_id, request.project_id)
+        mandatory = self.guidance.mandatory_handler_ids(spec)
+        missing = mandatory - {s["handler"] for s in chosen}
+        if not missing:
+            return chosen
+        domain = domain_of_summary_type(request.summary_type.value)
+        by_handler = {s["handler"]: s for s in await self.catalog.ordered_sections(domain)}
+        have_ids = {s["section_id"] for s in chosen}
+        added = []
+        for handler_id in missing:
+            section = by_handler.get(handler_id)
+            if section is None:
+                _log.warning("event=mandatory_guidance_section_unavailable handler=%s", handler_id)
+            elif section["section_id"] not in have_ids:
+                added.append(section)
+        return chosen + added
+
+    async def _guidance_context(self, request: ReportRequest) -> dict | None:
+        """Supplementary how-to-report context for the LLM prompt: KPI
+        definitions/methodology from the approved spec plus scope-matched
+        narrative chunks. ``None`` when disabled or no approved spec applies
+        -- existing report generation is then byte-for-byte unaffected."""
+        spec = await self.guidance.resolve_spec(
+            request.report_type.value, request.tenant_id, request.project_id)
+        if not spec:
+            return None
+        chunks = await self.guidance.retrieve_chunks(
+            request.report_type.value, request.tenant_id, request.project_id,
+            query_text=f"{request.summary_type.value} report guidance methodology")
+        return {
+            "kpi_definitions": spec.get("kpi_definitions") or [],
+            "methodology_notes": spec.get("methodology_notes") or "",
+            "supplementary_guidance": chunks,
+        }
 
     # ── pipeline ────────────────────────────────────────────────────────────
 
@@ -150,9 +195,12 @@ class ReportService:
                 summary = await self.summary_service.ensure_module_results(
                     summary, self._filters(request), modules)
 
+            guidance_context = await self._guidance_context(request)
+
             await self.reports.set_status(report_id, ReportStatus.llm_generating.value)
             gen = await self.insight_service.generate(
-                report_id, summary, handlers, llm_provider=request.llm_provider, modules=modules)
+                report_id, summary, handlers, llm_provider=request.llm_provider, modules=modules,
+                guidance_context=guidance_context)
 
             await self.reports.set_status(report_id, ReportStatus.generating_files.value)
             artifacts, failures = await self._generate_files(

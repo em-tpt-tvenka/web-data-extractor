@@ -1,4 +1,24 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import Badge from "./Badge.jsx";
+import {
+  SearchIcon, TrendUpIcon, UsersIcon, TargetIcon, TrophyIcon,
+  ListCheckIcon, TagIcon, ChatBubblesIcon, LayersIcon, ChevronDownIcon,
+} from "./icons.jsx";
+
+/** Per-module (category) icon + accent colour, keyed by the backend's
+ * module_id (report_modules collection -- see app/reporting/catalog/
+ * migrations.py's _MODULES_0001/LIBRARY_CATEGORIES). Purely a presentation
+ * mapping: an unrecognised module_id (a future catalog addition) still
+ * renders correctly via DEFAULT_STYLE, just without a bespoke icon/colour. */
+const MODULE_STYLE = {
+  core_review_insights: { icon: TrendUpIcon, decoration: SearchIcon, chip: "bg-violet/15 text-violet", glow: "text-violet" },
+  social_engagement: { icon: UsersIcon, decoration: ChatBubblesIcon, chip: "bg-teal-50 text-teal-600", glow: "text-teal-500" },
+  market_strategy: { icon: TargetIcon, decoration: TrophyIcon, chip: "bg-amber-50 text-amber-600", glow: "text-amber-500" },
+  actions: { icon: ListCheckIcon, decoration: ListCheckIcon, chip: "bg-emerald-50 text-emerald-600", glow: "text-emerald-500" },
+  pricing_availability: { icon: TagIcon, decoration: TagIcon, chip: "bg-sky-50 text-sky-600", glow: "text-sky-500" },
+};
+const DEFAULT_STYLE = { icon: LayersIcon, decoration: LayersIcon, chip: "bg-plum/10 text-plum/70", glow: "text-plum" };
+const styleFor = (moduleId) => MODULE_STYLE[moduleId] || DEFAULT_STYLE;
 
 /** A checkbox that can also show the "some selected" (indeterminate) state. */
 function TriStateCheckbox({ checked, indeterminate, onChange, ariaLabel }) {
@@ -92,14 +112,17 @@ export default function ModuleSectionGroups({ modules, selected, onChange, revea
 
   return (
     <div>
-      <div className="flex items-center gap-3 mb-1.5">
-        <input
-          type="text"
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          placeholder="Search sections or categories…"
-          className="flex-1 rounded-lg border border-violet/25 bg-white px-3 py-1.5 text-sm text-plum focus:outline-none focus:ring-2 focus:ring-violet/40"
-        />
+      <div className="flex items-center gap-3 mb-3">
+        <div className="relative flex-1">
+          <SearchIcon className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-plum/40" />
+          <input
+            type="text"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Search sections or categories…"
+            className="w-full rounded-lg border border-violet/25 bg-white pl-9 pr-3 py-1.5 text-sm text-plum focus:outline-none focus:ring-2 focus:ring-violet/40"
+          />
+        </div>
         {!q && groups.length > 0 && (
           <button
             type="button"
@@ -111,16 +134,30 @@ export default function ModuleSectionGroups({ modules, selected, onChange, revea
         )}
       </div>
 
-      <div className="rounded-lg border border-violet/15 bg-white divide-y divide-violet/10">
-        {groups.length === 0 && (
-          <p className="text-xs text-plum/40 px-3 py-2">No sections match your search.</p>
-        )}
+      {groups.length === 0 && (
+        <p className="text-xs text-plum/40 px-1 py-2">No sections match your search.</p>
+      )}
+
+      <div className="flex flex-col gap-3">
         {groups.map((m) => {
           const ids = allIds(m);
           const count = ids.filter((id) => selectedSet.has(id)).length;
           const expanded = isOpen(m);
+          const style = styleFor(m.module_id);
+          const Icon = style.icon;
+          const Decoration = style.decoration;
           return (
-            <div key={keyOf(m)}>
+            <div
+              key={keyOf(m)}
+              className="relative overflow-hidden rounded-xl border border-violet/15 bg-white"
+            >
+              <Decoration
+                aria-hidden="true"
+                className={`pointer-events-none absolute -right-3 -top-3 opacity-[0.07] ${style.glow}`}
+                width={84}
+                height={84}
+                strokeWidth={1.2}
+              />
               <div
                 role="button"
                 tabIndex={0}
@@ -132,39 +169,38 @@ export default function ModuleSectionGroups({ modules, selected, onChange, revea
                     toggleOpen(m);
                   }
                 }}
-                className={`flex items-start gap-2.5 px-3 py-2 cursor-pointer select-none hover:bg-lavender/30 ${
+                className={`relative flex items-center gap-3 px-3.5 py-3 cursor-pointer select-none hover:bg-lavender/30 ${
                   count ? "bg-violet/5" : ""
                 }`}
               >
-                <span
-                  className={`mt-0.5 text-plum/50 text-xs transition-transform ${expanded ? "rotate-90" : ""}`}
+                <ChevronDownIcon
+                  className={`text-plum/40 shrink-0 transition-transform ${expanded ? "" : "-rotate-90"}`}
                   aria-hidden="true"
-                >
-                  ▶
-                </span>
+                />
                 <TriStateCheckbox
                   checked={count === ids.length}
                   indeterminate={count > 0 && count < ids.length}
                   onChange={() => toggleModule(m)}
                   ariaLabel={`Select all sections in ${m.name}`}
                 />
+                <span className={`flex items-center justify-center w-9 h-9 rounded-lg shrink-0 ${style.chip}`}>
+                  <Icon aria-hidden="true" />
+                </span>
                 <span className="flex-1 min-w-0">
-                  <span className="flex items-center gap-2">
+                  <span className="flex items-center gap-2 flex-wrap">
                     <span className="text-sm font-semibold uppercase tracking-wide text-plum">{m.name}</span>
-                    <span className="text-[11px] text-plum/50">
-                      {count}/{ids.length} selected
-                    </span>
+                    <Badge>{count} / {ids.length} selected</Badge>
                   </span>
-                  {m.description && <span className="block text-xs text-plum/50">{m.description}</span>}
+                  {m.description && <span className="block text-xs text-plum/50 mt-0.5">{m.description}</span>}
                 </span>
               </div>
 
               {expanded && (
-                <div className="bg-lavender/10 border-t border-violet/10 divide-y divide-violet/10">
+                <div className="relative bg-lavender/10 border-t border-violet/10 divide-y divide-violet/10">
                   {m.shown.map((s) => (
                     <label
                       key={s.section_id}
-                      className={`flex items-start gap-2.5 pl-12 pr-3 py-1.5 cursor-pointer hover:bg-lavender/30 ${
+                      className={`flex items-start gap-2.5 pl-16 pr-3.5 py-2 cursor-pointer hover:bg-lavender/30 ${
                         selectedSet.has(s.section_id) ? "bg-violet/10" : ""
                       }`}
                     >

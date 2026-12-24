@@ -21,6 +21,9 @@ def get_provider(name: str | None = None) -> BaseLLMProvider | None:
         if provider == "openrouter":
             from app.reporting.llm.openrouter_provider import OpenRouterProvider
             return OpenRouterProvider()
+        if provider == "groq":
+            from app.reporting.llm.groq_provider import GroqProvider
+            return GroqProvider()
     except LLMUnavailable as exc:
         _log.warning("event=provider_unavailable provider=%s reason=%s", provider, exc)
         return None

@@ -28,6 +28,7 @@ from app.reporting.catalog.handlers import (
 from app.reporting.catalog.migrations import run_reporting_migrations
 import re
 
+from app.reporting.guidance.retrieval_service import GuidanceRetrievalService
 from app.reporting.library import CUSTOM_HANDLER_IDS, LIBRARY, run_module
 from app.reporting.library.builder import (
     CUSTOM_HANDLERS,
@@ -35,13 +36,19 @@ from app.reporting.library.builder import (
     build_definition,
     match_library,
     preview_payload,
+    refine_module_idea,
+    suggest_module_ideas,
     validate_definition,
 )
 from app.reporting.library.placement import (
     best_category,
     catalog_vocabulary,
+    confidence_label,
     is_analysis_topic,
     module_words,
+    related_modules,
+    score_category,
+    tokens,
 )
 from app.reporting.repositories.catalog_repository import (
     ModuleRepository,
@@ -136,6 +143,7 @@ class SectionCatalogService:
         self.sections = SectionRepository()
         self.report_sections = ReportSectionRepository()
         self.reports = ReportRepository()
+        self.guidance = GuidanceRetrievalService()
 
     # ── catalog reads ─────────────────────────────────────────────────────
 
@@ -282,7 +290,87 @@ class SectionCatalogService:
         for doc in docs:
             by_category.setdefault(doc["module_id"], []).append(doc)
         vocab = catalog_vocabulary(categories, [d for d in docs if not d.get("custom")])
+        for spec in await self.guidance.approved_specs_for_domain(domain):
+            for section in spec.get("sections") or ():
+                vocab.update(tokens(section.get("name") or ""))
+            for kpi in spec.get("kpi_definitions") or ():
+                vocab.update(tokens(kpi.get("name") or ""))
         return categories, by_category, vocab
+
+    async def _guidance_references(self, domain: str, words: set[str]) -> list[str]:
+        """Approved guidance section names this module's words overlap with --
+        a hint that the module may satisfy (or duplicate) a guided report
+        section, surfaced to the user, never auto-applied."""
+        out = []
+        for spec in await self.guidance.approved_specs_for_domain(domain):
+            for section in spec.get("sections") or ():
+                name = section.get("name") or ""
+                if set(tokens(name)) & words:
+                    out.append(name)
+        return out
+
+    async def _sample_texts(
+        self, domain: str, *, tenant_id: str | None, project_id: str | None, limit: int = 40,
+    ) -> list[str]:
+        """A spread-out sample of the real scraped text this domain's
+        modules are built from (review text, or product listing titles for
+        pricing), scoped the same way a report would be. Used only to ground
+        ``suggest_modules``'s LLM prompt in what the data actually says --
+        never previewed or saved."""
+        from app.reporting.schemas.report_request import SummaryFiltersIn  # noqa: PLC0415
+        from app.reporting.services.price_data_service import PriceDataService  # noqa: PLC0415
+        from app.reporting.services.report_data_service import ReportDataService  # noqa: PLC0415
+
+        filters = SummaryFiltersIn(tenant_id=tenant_id, project_id=project_id)
+        if domain == "pricing":
+            texts = [listing.get("product_name") or ""
+                     for listing in (await PriceDataService().fetch(filters)).listings]
+        else:
+            texts = [review.get("text") or ""
+                     for review in (await ReportDataService().fetch(filters)).reviews]
+        texts = [t.strip() for t in texts if t.strip()]
+        if len(texts) <= limit:
+            return texts
+        step = len(texts) / limit
+        return [texts[int(i * step)] for i in range(limit)]
+
+    async def suggest_modules(
+        self, domain: str, *, tenant_id: str | None = None, project_id: str | None = None, limit: int = 5,
+    ) -> list[dict]:
+        """New "+ Add module" ideas: the configured LLM looks at a sample of
+        the actual scraped data plus the catalog's existing module/section
+        names, and proposes name + goal pairs for themes not already
+        covered -- a one-click starting point, not a saved module. Each
+        suggestion still goes through the normal build/preview/create
+        validation once picked. Empty list (not an error) when no LLM is
+        configured or there is no data to ground it in."""
+        await ensure_catalog()
+        if domain not in DOMAINS:
+            raise ReportCatalogValidationError(f"domain must be one of {DOMAINS}")
+        categories, by_category, _ = await self._placement_context(domain)
+        existing_names = [c["name"] for c in categories] + [
+            s["name"] for sections in by_category.values() for s in sections]
+        sample = await self._sample_texts(domain, tenant_id=tenant_id, project_id=project_id)
+        return await suggest_module_ideas(existing_names, sample, domain, limit)
+
+    async def suggest_module_variants(
+        self, name: str, goal: str, domain: str, *,
+        tenant_id: str | None = None, project_id: str | None = None, limit: int = 4,
+    ) -> list[dict]:
+        """Improvised variants of a module the user is already typing (its
+        ``name``/``goal``): sharper or more specific phrasings of the SAME
+        idea, verified against a real sample of the scraped data and the
+        catalog's existing names. Empty list (not an error) when there is
+        nothing typed yet, no LLM is configured, or there is no data to
+        ground it in."""
+        await ensure_catalog()
+        if domain not in DOMAINS:
+            raise ReportCatalogValidationError(f"domain must be one of {DOMAINS}")
+        categories, by_category, _ = await self._placement_context(domain)
+        existing_names = [c["name"] for c in categories] + [
+            s["name"] for sections in by_category.values() for s in sections]
+        sample = await self._sample_texts(domain, tenant_id=tenant_id, project_id=project_id)
+        return await refine_module_idea(name, goal, existing_names, sample, domain, limit)
 
     async def build_module(self, name: str, goal: str, domain: str) -> dict:
         """Turn a typed module name + goal into a module definition and run it
@@ -307,9 +395,11 @@ class SectionCatalogService:
             lib = LIBRARY[library_id]
             doc = await self.sections.get(library_id)
             category = next((c for c in categories if doc and c["_id"] == doc.get("module_id")), None)
+            words = module_words(name, goal, lib.definition().get("keywords") or [])
             return {"kind": "library", "section_id": library_id, "name": lib.name,
                     "definition": lib.definition(), "preview": await self._preview(lib, domain),
-                    "placement": _placement_out(category)}
+                    "placement": _placement_out(category), "confidence": "high",
+                    "related_modules": [], "guidance_references": await self._guidance_references(domain, words)}
         try:
             definition = validate_definition(await build_definition(name, goal, domain))
         except ValueError as exc:
@@ -317,9 +407,13 @@ class SectionCatalogService:
         module = build_custom_module("preview", definition)
         words = module_words(name, goal, definition.get("keywords") or [])
         category = best_category(words, categories, by_category)
+        siblings = by_category.get(category["_id"], []) if category else []
+        score = score_category(words, category, siblings) if category else 0
         return {"kind": "custom", "name": name, "definition": definition,
                 "preview": await self._preview(module, domain),
-                "placement": _placement_out(category)}
+                "placement": _placement_out(category), "confidence": confidence_label(score),
+                "related_modules": related_modules(words, siblings),
+                "guidance_references": await self._guidance_references(domain, words)}
 
     async def _create_category(self, new_section: dict, domain: str) -> dict:
         """A new report category (UI: "section") for a module that fits no
@@ -371,7 +465,9 @@ class SectionCatalogService:
                 f"cannot add '{built['name']}': {built['preview']['reason']}")
         if built["kind"] == "library":
             return {**await self.add_library_module(built["section_id"]), "kind": "library",
-                    "placement": built["placement"]}
+                    "placement": built["placement"], "confidence": built["confidence"],
+                    "related_modules": built["related_modules"],
+                    "guidance_references": built["guidance_references"]}
 
         created_category = False
         if built["placement"] is not None:
@@ -388,7 +484,9 @@ class SectionCatalogService:
             if (doc.get("name") or "").strip().lower() == built["name"].lower():
                 if not doc.get("is_active"):
                     doc = await self.sections.update(doc["_id"], {"is_active": True})
-                return {**_section_out(doc, category), "kind": "existing"}
+                return {**_section_out(doc, category), "kind": "existing",
+                        "confidence": built["confidence"], "related_modules": built["related_modules"],
+                        "guidance_references": built["guidance_references"]}
 
         definition = built["definition"]
         slug = re.sub(r"[^a-z0-9]+", "_", built["name"].lower()).strip("_")[:48] or "module"
@@ -416,7 +514,9 @@ class SectionCatalogService:
                   section_id, cat_id, len(definition["keywords"]), definition["group_by"],
                   definition.get("source"))
         return {**_section_out(await self.sections.get(section_id), category), "kind": "custom",
-                "placement": _placement_out(category), "new_section": created_category}
+                "placement": _placement_out(category), "new_section": created_category,
+                "confidence": built["confidence"], "related_modules": built["related_modules"],
+                "guidance_references": built["guidance_references"]}
 
     # ── validation ────────────────────────────────────────────────────────
 
@@ -469,6 +569,20 @@ class SectionCatalogService:
             raise ReportNotFoundError(f"report '{report_id}' not found")
         summary_type = (doc.get("request") or {}).get("summary_type") or doc.get("report_type") or ""
         return doc, domain_of_summary_type(summary_type)
+
+    async def _ensure_removable(self, report: dict, section_id: str) -> None:
+        """A section backing a required guidance handler can never be removed
+        from a report its approved spec applies to. No-op when the feature is
+        disabled or no approved spec applies to this report's scope."""
+        section = await self.sections.get(section_id)
+        if section is None or not section.get("handler"):
+            return
+        spec = await self.guidance.resolve_spec(
+            report.get("report_type"), report.get("tenant_id"), report.get("project_id"))
+        if section["handler"] in self.guidance.mandatory_handler_ids(spec):
+            raise ReportCatalogValidationError(
+                f"section '{section_id}' is required by the approved report template "
+                "and cannot be removed")
 
     async def _sync_report(self, report_id: str, *, changed: bool) -> list[str]:
         """Mirror the configured section ids onto the report document's
@@ -548,12 +662,13 @@ class SectionCatalogService:
         return result
 
     async def remove_from_report(self, report_id: str, section_id: str) -> dict:
-        await self._report(report_id)
+        report, _domain = await self._report(report_id)
         ids = await self.report_sections.section_ids(report_id)
         if section_id not in ids:
             raise ReportCatalogNotFoundError(f"section '{section_id}' is not in report '{report_id}'")
         if len(ids) == 1:
             raise ReportCatalogValidationError("a report needs at least one section; add another first")
+        await self._ensure_removable(report, section_id)
         await self.report_sections.remove(report_id, section_id)
         await self._sync_report(report_id, changed=True)
         _log.info("event=report_section_removed report_id=%s section=%s", report_id, section_id)

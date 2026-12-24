@@ -29,6 +29,7 @@ export default function Platforms() {
   const groups = {
     "E-commerce": platforms.filter((p) => categoryOf(p) === "E-commerce"),
     "Social Media": platforms.filter((p) => categoryOf(p) === "Social Media"),
+    "News & Media": platforms.filter((p) => categoryOf(p) === "News & Media"),
   };
 
   return (

@@ -14,6 +14,7 @@ celery_app = Celery(
     include=[
         "app.workers.tasks",
         "app.reporting.workers.report_tasks",
+        "app.reporting.workers.guidance_tasks",
         "app.ops.tasks",
         "app.captcha.tasks",
     ],
@@ -32,17 +33,30 @@ celery_app.conf.update(
     # is not a normal job duration bound (job_auto_retry_* handles those).
     task_time_limit=settings.job_hard_time_limit_seconds,
     task_soft_time_limit=settings.job_soft_time_limit_seconds,
+    # App-specific queue names, not Celery's generic "celery" default: a
+    # shared Redis instance can easily have another app's (or another
+    # checkout's) worker also listening on the generic name, which silently
+    # swallows a task it has no handler for -- observed in practice as a task
+    # vanishing from the queue with no error and nothing ever finishing it.
+    task_default_queue="wde_default",
     # Maintenance tasks (recovery, backups, disk/captcha housekeeping) go on
     # their own queue so a stuck/long-running scrape can never delay them --
     # in particular, jobs.recover_stuck_jobs must keep running even while a
     # scraping.run_job task is wedged. A single worker can still consume both
-    # queues (`-Q celery,maintenance`, the default), or a second low-
-    # concurrency worker can be pointed at just `-Q maintenance` later.
+    # queues (`-Q wde_default,wde_maintenance`, the default), or a second
+    # low-concurrency worker can be pointed at just `-Q wde_maintenance`
+    # later.
     task_routes={
-        "jobs.recover_stuck_jobs": {"queue": "maintenance"},
-        "ops.*": {"queue": "maintenance"},
-        "captcha.*": {"queue": "maintenance"},
-        "news.*": {"queue": "maintenance"},
+        "jobs.recover_stuck_jobs": {"queue": "wde_maintenance"},
+        "ops.*": {"queue": "wde_maintenance"},
+        "captcha.*": {"queue": "wde_maintenance"},
+        "news.*": {"queue": "wde_maintenance"},
+        # Background document ingestion, not user-facing like report
+        # generation itself -- never delayed by a long-running scrape.
+        "reporting.ingest_guidance_document": {"queue": "wde_maintenance"},
+        # Admin-triggered backfill, same reasoning: a maintenance operation,
+        # not part of the user-facing ingestion/report pipeline.
+        "reporting.reembed_guidance_chunks": {"queue": "wde_maintenance"},
     },
 )
 
@@ -68,7 +82,7 @@ celery_app.conf.beat_schedule = {
     "recover-stuck-scraping-jobs": {
         "task": "jobs.recover_stuck_jobs",
         "schedule": 60.0,
-        "options": {"queue": "maintenance"},
+        "options": {"queue": "wde_maintenance"},
     },
     # No-op (dispatches zero jobs) when settings.google_news_tracked_brands
     # is empty, so this is harmless to leave scheduled even before any brand
@@ -76,13 +90,13 @@ celery_app.conf.beat_schedule = {
     "refresh-tracked-news": {
         "task": "news.refresh_tracked_brands",
         "schedule": crontab(hour=5, minute=0),
-        "options": {"queue": "maintenance"},
+        "options": {"queue": "wde_maintenance"},
     },
     # DB-driven News Intelligence scheduling (news_search_configurations) --
     # the user-driven path; no-op when no config is due.
     "run-scheduled-news-configs": {
         "task": "news.run_scheduled_configs",
         "schedule": float(settings.news_scheduler_poll_seconds),
-        "options": {"queue": "maintenance"},
+        "options": {"queue": "wde_maintenance"},
     },
 }

@@ -316,6 +316,63 @@ class Settings(BaseSettings):
     outlook_monitor_drop_pct: float = -10.0
     outlook_escalate_drop_pct: float = -20.0
 
+    # ── Report Guidance Knowledge Base ──────────────────────────────────────
+    # Off by default: report generation is unaffected until an approved spec
+    # actually exists for a report's (report_type, tenant, project) scope.
+    guidance_kb_enabled: bool = False
+    guidance_upload_dir: str = str(PROJECT_ROOT / "local_data" / "guidance" / "raw")
+    guidance_max_file_mb: int = 20
+    guidance_allowed_extensions: tuple[str, ...] = (".pdf", ".docx", ".txt", ".md")
+    guidance_chunk_words: int = 320
+    guidance_chunk_overlap_words: int = 40
+    # Embedding provider: "ollama" (local/self-hosted, no per-call cost, the
+    # default) or "gemini" (reuses the configured Gemini key, only works if
+    # that key's account has a model supporting embedContent). Chunks persist
+    # the model/dimensions they were embedded with (see guidance_repository.py)
+    # so a later provider/model change can never mix incompatible vectors into
+    # one similarity ranking -- retrieval only ever compares vectors stamped
+    # with the *current* guidance_embedding_model.
+    guidance_embedding_provider: str = "ollama"
+    # Qwen3-Embedding-0.6B via Ollama: verified on this project's reference
+    # hardware (Intel i5-1335U, no discrete GPU, 16GB RAM) at ~150-300ms/text
+    # CPU-only, 1024-dim vectors. Qwen3-Embedding-4B is also supported (set
+    # this to "qwen3-embedding:4b") but is markedly slower on CPU-only
+    # hardware -- see docs/REPORT_GUIDANCE_SYSTEM.md's Model Lifecycle section
+    # for measured numbers before switching.
+    guidance_embedding_model: str = "qwen3-embedding:0.6b"
+    # Must match the configured model's actual output width; retrieval drops
+    # any chunk embedding stamped with a different dimensions value.
+    guidance_embedding_dimensions: int = 1024
+    guidance_embedding_base_url: str = "http://localhost:11434"
+    guidance_embedding_timeout: int = 60
+    guidance_embedding_batch_size: int = 16
+    # Qwen3-Embedding's documented instruction-tuned query format would
+    # prepend an "Instruct: ...\nQuery: " line to the query text only (never
+    # to document chunks). Left empty by default: measured directly against
+    # this model through Ollama's generic /api/embed endpoint (4 paraphrased
+    # queries against a real guidance chunk), the prefix *lowered* cosine
+    # similarity by 0.13-0.23 in every case (e.g. 0.73 -> 0.50), most likely
+    # because Ollama's bundled modelfile template doesn't special-case an
+    # appended instruction segment the way the official Qwen3-Embedding
+    # SentenceTransformers/vLLM integration does. Configurable (not removed)
+    # in case a future Ollama template version changes this -- re-measure
+    # before re-enabling, don't just flip it back on. See
+    # docs/REPORT_GUIDANCE_SYSTEM.md's Model Lifecycle section.
+    guidance_embedding_query_instruction: str = ""
+    guidance_retrieval_top_k: int = 8
+    guidance_retrieval_min_score: float = 0.55
+    # Off switch for the embedding call itself (ingestion + retrieval), for a
+    # provider/model known to be unavailable -- skips the doomed network call
+    # instead of failing it every time. Semantic retrieval resumes
+    # automatically once a working provider/model is configured; the keyword
+    # fallback below covers retrieval either way.
+    guidance_semantic_retrieval_enabled: bool = True
+    # A document still pending/parsing past this age has no worker left to
+    # ever finish it (e.g. none was running when it was uploaded): surfaced
+    # as a clear failure instead of staying silently stuck. Checked lazily on
+    # read (list/get), no Celery beat dependency.
+    guidance_stuck_after_minutes: int = 15
+
     llm_provider: str = "fallback"
     llm_timeout: int = 120
     llm_max_retries: int = 3
@@ -331,6 +388,17 @@ class Settings(BaseSettings):
     openrouter_api_key: str | None = None
     openrouter_model: str = "nvidia/nemotron-3.5-lightning:free"
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
+
+    # Optional reasoning/generation adapter (OpenAI-compatible). Never chained
+    # automatically (app/reporting/llm/factory.py only auto-chains OpenRouter
+    # as a secondary) -- only used if llm_provider is explicitly set to
+    # "groq". Verified against a live account (model catalog, structured
+    # output, free-tier limits) -- see docs/REPORT_GUIDANCE_SYSTEM.md's Groq
+    # section; free tier is rate-limited (100 req / 8k tokens per window at
+    # evaluation time), a real constraint for production volume.
+    groq_api_key: str | None = None
+    groq_model: str = "openai/gpt-oss-120b"
+    groq_base_url: str = "https://api.groq.com/openai/v1"
 
     # ── YouTube Data API v3 (social media videos & comments) ──────────────
     youtube_api_key: str | None = None

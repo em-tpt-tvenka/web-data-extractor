@@ -31,3 +31,13 @@ export const pptxDownloadUrl = (id) => downloadUrl(`/reports/${id}/download/pptx
 // "+ Add module": build a module from a typed name + goal (preview), then save it.
 export const buildCustomModule = (body) => post("/reports/library/build", body);
 export const createCustomModule = (body) => post("/reports/library/create", body);
+// New module ideas, grounded in the scraped data, for a report type or domain.
+export const suggestModules = ({ reportType, domain, limit = 5 } = {}) => {
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (reportType) params.set("report_type", reportType);
+  else if (domain) params.set("domain", domain);
+  return get(`/reports/library/suggestions?${params.toString()}`);
+};
+// Improvised variants of a module the user is already typing (same topic,
+// sharper name/goal), grounded in the scraped data.
+export const refineModuleName = (body) => post("/reports/library/suggestions/refine", body);

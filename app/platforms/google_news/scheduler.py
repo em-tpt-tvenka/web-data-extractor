@@ -1,17 +1,3 @@
-"""Celery beat task support for Google News / News Intelligence scheduling.
-
-Two mechanisms coexist:
-- ``refresh_tracked_news`` (legacy): one job per entry in
-  ``settings.google_news_tracked_brands``, kept only for backward
-  compatibility with any existing deployment that already set that env var.
-- ``run_scheduled_news_configs`` (current, user-driven): polls the
-  ``news_search_configurations`` collection (see
-  ``app.storage.repositories.news_search_config_repository``) for due
-  configs created via ``POST /api/v1/news/configs`` and dispatches each one
-  through the same ``JobManager.create_job()`` the manual
-  ``POST /api/v1/scraping/jobs`` endpoint uses -- not a second scheduling
-  system, just a second source of due work for the one job pipeline."""
-
 from __future__ import annotations
 
 from app.core.config import settings
