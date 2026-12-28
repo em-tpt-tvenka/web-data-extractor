@@ -17,6 +17,7 @@ celery_app = Celery(
         "app.reporting.workers.guidance_tasks",
         "app.ops.tasks",
         "app.captcha.tasks",
+        "app.sentiment.tasks",
     ],
 )
 
@@ -57,6 +58,15 @@ celery_app.conf.update(
         # Admin-triggered backfill, same reasoning: a maintenance operation,
         # not part of the user-facing ingestion/report pipeline.
         "reporting.reembed_guidance_chunks": {"queue": "wde_maintenance"},
+        "jobs.recover_stuck_jobs": {"queue": "maintenance"},
+        "ops.*": {"queue": "maintenance"},
+        "captcha.*": {"queue": "maintenance"},
+        "news.*": {"queue": "maintenance"},
+        # LLM review sentiment: its own queue, consumed only by the
+        # sentiment-worker service (docker-compose.yml), so slow LLM calls
+        # never occupy a scraping worker. The scraping workers' `-Q
+        # celery,maintenance` does not include it.
+        "sentiment.*": {"queue": "sentiment"},
     },
 )
 
@@ -98,5 +108,12 @@ celery_app.conf.beat_schedule = {
         "task": "news.run_scheduled_configs",
         "schedule": float(settings.news_scheduler_poll_seconds),
         "options": {"queue": "wde_maintenance"},
+    },
+    # LLM sentiment safety net (missed hand-offs, retries, stuck runs). No-op
+    # while sentiment_llm_enabled is false.
+    "sentiment-sweep": {
+        "task": "sentiment.sweep",
+        "schedule": float(settings.sentiment_sweep_interval_seconds),
+        "options": {"queue": "sentiment"},
     },
 }

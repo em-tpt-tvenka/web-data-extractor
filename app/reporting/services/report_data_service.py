@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from datetime import date
 from typing import Any
 
+from app.core.config import settings
 from app.core.logging import get_logger
 from app.reporting import AGGREGATION_VERSION
 from app.reporting.nlp.aspect_extractor import extract_aspects, extract_complaints
@@ -83,6 +84,22 @@ class ReportDataService:
                     return b
         return None
 
+    @staticmethod
+    async def _llm_labels(filters: SummaryFiltersIn) -> tuple[dict[str, str], str]:
+        """LLM sentiment labels for the scope, keyed by ``reviews._id``.
+        Empty (lexicon only, as before) when the feature is off or the read
+        fails -- a report must never fail because of it."""
+        if not (settings.sentiment_llm_enabled and settings.sentiment_reports_prefer_llm):
+            return {}, ""
+        try:
+            from app.sentiment.repository import SentimentRepository  # noqa: PLC0415
+
+            return await SentimentRepository().labels_for_scope(
+                tenant_id=filters.tenant_id, project_id=filters.project_id, platforms=filters.platforms)
+        except Exception as exc:
+            _log.warning("event=llm_sentiment_labels_unavailable error=%s", exc)
+            return {}, ""
+
     async def fetch(self, filters: SummaryFiltersIn) -> DataBundle:
         products = await self._product_map(filters)
         # Reuse sentiment/aspects/complaints already computed for this review
@@ -96,6 +113,7 @@ class ReportDataService:
         precomputed = await self.sentiments.for_scope(
             tenant_id=filters.tenant_id, project_id=filters.project_id,
             platforms=filters.platforms)
+        llm_labels, llm_marker = await self._llm_labels(filters)
         wanted_brands = {b for b in (filters.brands or [])}
         wanted_brands_lc = {b.lower() for b in wanted_brands}
         wanted_cats_lc = {c.lower() for c in (filters.categories or [])}
@@ -145,12 +163,16 @@ class ReportDataService:
             platform = rv.get("platform")
 
             prior = precomputed.get(f"{platform}:{rv.get('product_id')}:{review_id}")
-            if prior and prior.get("aggregation_version") == AGGREGATION_VERSION and prior.get("sentiment"):
+            # LLM label (app/sentiment) when this review has one; otherwise
+            # the lexicon classifier exactly as before.
+            llm_label = llm_labels.get(rv.get("_id"))
+            if (prior and prior.get("aggregation_version") == AGGREGATION_VERSION and prior.get("sentiment")
+                    and (llm_label is None or llm_label == prior["sentiment"])):
                 sentiment = prior["sentiment"]
                 aspects = prior.get("aspects") or []
                 complaints = prior.get("complaints") or []
             else:
-                sentiment = classify(rating, text)
+                sentiment = llm_label or classify(rating, text)
                 aspects = extract_aspects(text, sentiment)
                 complaints = extract_complaints(text, sentiment)
 
@@ -207,6 +229,8 @@ class ReportDataService:
         sig_src = (
             f"{filters.model_dump_json()}|{AGGREGATION_VERSION}|"
             f"n={len(enriched)}|scan={count}|ls={last_seen_max}"
+            # New LLM labels must invalidate a reused summary too.
+            + (f"|llm={llm_marker}" if llm_marker else "")
         )
         signature = "snap:" + hashlib.sha256(sig_src.encode()).hexdigest()[:24]
         _log.info(

@@ -400,6 +400,28 @@ class Settings(BaseSettings):
     groq_model: str = "openai/gpt-oss-120b"
     groq_base_url: str = "https://api.groq.com/openai/v1"
 
+    # ── LLM review sentiment (app/sentiment/) ──────────────────────────────
+    # An independent background job, enqueued after a scrape job finishes, that
+    # classifies the job's saved reviews/comments with the LLM providers above.
+    # Off by default: with it off nothing is enqueued and nothing changes.
+    sentiment_llm_enabled: bool = False
+    # None = use llm_provider. Set separately so reports and sentiment can use
+    # different providers (and not share one free-tier daily quota).
+    sentiment_llm_provider: str | None = None
+    sentiment_batch_size: int = 25            # reviews per LLM call
+    sentiment_llm_concurrency: int = 3        # LLM calls in flight per worker
+    sentiment_llm_rpm: int = 12               # requests/minute per provider, shared by all workers
+    sentiment_max_text_chars: int = 1200      # longer reviews keep their start and end
+    sentiment_page_size: int = 500            # source docs read per page
+    sentiment_task_budget_seconds: int = 480  # a task re-enqueues itself after this
+    sentiment_max_attempts: int = 5           # per job run and per review
+    sentiment_retry_base_seconds: int = 300   # backoff before the sweeper retries a job
+    sentiment_product_summary_enabled: bool = True
+    sentiment_sweep_interval_seconds: int = 300
+    sentiment_sweep_lookback_hours: float = 24.0
+    # Reports use the LLM label for a review when one exists (lexicon otherwise).
+    sentiment_reports_prefer_llm: bool = True
+
     # ── YouTube Data API v3 (social media videos & comments) ──────────────
     youtube_api_key: str | None = None
     youtube_api_base_url: str = "https://www.googleapis.com/youtube/v3"
