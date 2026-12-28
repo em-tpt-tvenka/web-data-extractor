@@ -19,6 +19,21 @@ async def list_jobs(limit: int = Query(default=100, ge=1, le=500)) -> list[dict]
 async def get_job(job_id: str) -> JobStatusResponse:
     return await _manager.get_job(job_id)
 
+@router.get("/{job_id}/sentiment")
+async def get_job_sentiment(job_id: str) -> dict:
+    """Progress of the LLM sentiment job for this scrape job (app/sentiment):
+    status (pending | processing | completed | partially_completed | failed |
+    skipped), counters and LLM usage. 404 until a sentiment job exists."""
+    from app.core.exceptions import JobNotFoundError  # noqa: PLC0415
+    from app.sentiment.repository import SentimentRepository  # noqa: PLC0415
+
+    doc = await SentimentRepository().get_job(job_id)
+    if doc is None:
+        raise JobNotFoundError(f"no sentiment job for '{job_id}' (not enqueued yet, or the feature is off)")
+    doc["job_id"] = doc.pop("_id")
+    doc.pop("force", None)
+    return doc  # FastAPI's encoder serialises the datetimes
+
 @router.post("/{job_id}/cancel", response_model=JobStatusResponse)
 async def cancel_job(job_id: str) -> JobStatusResponse:
     """Cooperative cancellation: a pending/queued job is marked cancelled

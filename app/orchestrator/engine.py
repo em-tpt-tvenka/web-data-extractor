@@ -22,6 +22,7 @@ from app.platforms.net_routing import NetworkRouteError
 from app.platforms.registry import get_adapter
 from app.processing import normalizer, quality_checker
 from app.reporting.services.review_sentiment_sync import sync_records as _sync_review_sentiments
+from app.sentiment import dispatch as sentiment_dispatch
 from app.schemas.record import SocialMentionRecord
 from app.schemas.scraping import JobStatus, Platform, ScrapeJobRequest, TERMINAL_JOB_STATUSES
 from app.storage.database import get_db
@@ -474,6 +475,12 @@ class Orchestrator:
                     job_id, expected_version)
         _log.info("event=job_completed job_id=%s status=%s products=%d records=%d",
                   job_id, final_status.value, len(result.raw_products), written)
+        if use_mongo and final_status is not JobStatus.access_restricted:
+            # LLM review sentiment runs as an independent background job
+            # (app/sentiment) over the reviews this job saved. Fire-and-forget:
+            # enqueue never raises, never waits, and is a no-op unless
+            # settings.sentiment_llm_enabled.
+            sentiment_dispatch.enqueue(job_id)
 
     async def _incremental_store(self, adapter, request: ScrapeJobRequest, job_id: str,
                                  use_mongo: bool | None = None):
