@@ -50,6 +50,11 @@ class JobRepository:
             # creation gets a fresh grace period instead of looking
             # immediately "stuck" again on the very next recovery pass.
             "last_queued_at": None,
+            # Holds the current execution attempt's run_token while
+            # try_claim_run()/release_run() guard against a duplicate
+            # dispatch of this same job_id running concurrently (see
+            # app.orchestrator.engine.Orchestrator.run_job).
+            "running_token": None,
         }
         if not settings.use_mongodb:
             local_state.job_put(doc)
@@ -112,6 +117,50 @@ class JobRepository:
             {"job_id": job_id, "execution_version": expected_version}, {"$set": fields}
         )
         return result.matched_count > 0
+
+    async def try_claim_run(self, job_id: str, run_token: str, stale_cutoff: datetime) -> bool:
+        """Atomically claims this job for one execution attempt, keyed by a
+        per-attempt ``run_token``, so a duplicate/redelivered task for the
+        same job_id -- a Celery task redelivered after its worker died
+        mid-run (task_acks_late + task_reject_on_worker_lost), or a
+        recovery.py redispatch racing a still-alive original attempt -- is
+        rejected instead of silently re-running the whole scrape+export
+        pipeline a second time (see
+        app.orchestrator.engine.Orchestrator.run_job). Succeeds immediately
+        if nothing currently holds the claim; also succeeds (steals it) if
+        the current claim's own liveness signal (last_heartbeat_at, falling
+        back to started_at) is older than ``stale_cutoff`` -- the exact
+        staleness definition app.orchestrator.recovery already uses to call a
+        job abandoned, so a genuinely stuck job's claim can still be
+        recovered. Returns whether this call's run_token now holds the
+        claim."""
+        if not settings.use_mongodb:
+            return local_state.job_try_claim(job_id, run_token, stale_cutoff)
+        result = await self._col.update_one(
+            {
+                "job_id": job_id,
+                "$or": [
+                    {"running_token": None},
+                    {"running_token": {"$exists": False}},
+                    {"last_heartbeat_at": {"$lt": stale_cutoff}},
+                    {"last_heartbeat_at": None, "started_at": {"$lt": stale_cutoff}},
+                    {"last_heartbeat_at": None, "started_at": None},
+                ],
+            },
+            {"$set": {"running_token": run_token}},
+        )
+        return result.matched_count > 0
+
+    async def release_run(self, job_id: str, run_token: str) -> None:
+        """Releases this attempt's claim from try_claim_run() -- only if it
+        still holds it, so an attempt whose claim was already stolen can't
+        clear the attempt that stole it."""
+        if not settings.use_mongodb:
+            local_state.job_release_claim(job_id, run_token)
+            return
+        await self._col.update_one(
+            {"job_id": job_id, "running_token": run_token}, {"$set": {"running_token": None}}
+        )
 
     async def list_by_status(self, statuses: set[str]) -> list[dict]:
         if not settings.use_mongodb:

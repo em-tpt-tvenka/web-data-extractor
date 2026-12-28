@@ -11,7 +11,7 @@ import os
 import re
 import tempfile
 import threading
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -92,6 +92,49 @@ def job_update_if_version(job_id: str, expected_version: int, fields: dict) -> b
         doc.update(fields)
         write_json(path, doc)
         return True
+
+
+def _parse_timestamp(value: Any) -> datetime | None:
+    if not value:
+        return None
+    try:
+        ts = datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    return ts
+
+
+def job_try_claim(job_id: str, run_token: str, stale_cutoff: datetime) -> bool:
+    """Local-file counterpart of JobRepository.try_claim_run -- same
+    staleness rule (a claim whose own liveness signal is older than
+    stale_cutoff can be stolen by a fresh attempt)."""
+    with _lock:
+        path = _job_path(job_id)
+        doc = read_json(path)
+        if doc is None:
+            return False
+        current = doc.get("running_token")
+        if current:
+            alive_ts = _parse_timestamp(doc.get("last_heartbeat_at") or doc.get("started_at"))
+            if alive_ts is not None and alive_ts >= stale_cutoff:
+                return False
+        doc["running_token"] = run_token
+        write_json(path, doc)
+        return True
+
+
+def job_release_claim(job_id: str, run_token: str) -> None:
+    """Local-file counterpart of JobRepository.release_run -- only clears the
+    claim if it still belongs to run_token."""
+    with _lock:
+        path = _job_path(job_id)
+        doc = read_json(path)
+        if doc is None or doc.get("running_token") != run_token:
+            return
+        doc["running_token"] = None
+        write_json(path, doc)
 
 
 def job_list(*, statuses: set[str] | None = None) -> list[dict]:

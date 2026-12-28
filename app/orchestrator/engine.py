@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import time
-from datetime import datetime, timezone
+import uuid
+from datetime import datetime, timedelta, timezone
 
 from app.captcha.anomaly_monitor import anomaly_monitor
 from app.captcha.failure_category import classify_anomaly, classify_challenge, classify_exception
@@ -236,6 +237,34 @@ class Orchestrator:
         else:
             execution_version = job.get("execution_version", 1)
 
+        # Claim this job_id for one execution attempt before doing any work.
+        # Without this, a duplicate dispatch for the same job_id -- a Celery
+        # task redelivered after its worker died mid-run (task_acks_late +
+        # task_reject_on_worker_lost in app.workers.celery_app, with no
+        # idempotency check at the task level), or a recovery.py redispatch
+        # racing a still-alive original attempt -- runs adapter.scrape() and
+        # export_records() a second time independently, duplicating every
+        # local export file (export_records always stamps a fresh timestamp,
+        # never dedupes) and hitting the target site twice. The claim is
+        # stealable once its own liveness signal (last_heartbeat_at, falling
+        # back to started_at) is as stale as app.orchestrator.recovery would
+        # already consider "abandoned" -- so a genuinely stuck job's claim
+        # still gets picked up by a fresh/recovered attempt.
+        run_token = uuid.uuid4().hex
+        stale_cutoff = _now() - timedelta(minutes=settings.job_heartbeat_timeout_minutes)
+        claimed = await self.jobs.try_claim_run(job_id, run_token, stale_cutoff)
+        if not claimed:
+            _log.warning(
+                "event=job_already_running_elsewhere job_id=%s -- a liveness-current claim on "
+                "this job_id already exists, skipping this duplicate execution attempt instead "
+                "of re-running the whole scrape+export pipeline", job_id)
+            return
+        try:
+            await self._run_job_attempts(job_id, execution_version)
+        finally:
+            await self.jobs.release_run(job_id, run_token)
+
+    async def _run_job_attempts(self, job_id: str, execution_version: int | None) -> None:
         await self._safe_mark_status(job_id, JobStatus.running, started_at=_now())
 
         max_attempts = 1 + max(0, settings.job_auto_retry_max)
