@@ -229,6 +229,22 @@ class Settings(BaseSettings):
     # Grace period for in-flight inline jobs to finish before shutdown kills them.
     shutdown_drain_seconds: float = 60.0
 
+    # app.tools.autoscale_workers: local min/max Celery worker pool, scaled
+    # by live job backlog (queued + currently running tasks) instead of a
+    # fixed hand-started worker count. Only meaningful with job_executor=celery.
+    worker_autoscale_min: int = 1
+    worker_autoscale_max: int = 10
+    worker_autoscale_poll_seconds: float = 15.0
+    worker_autoscale_queues: str = "wde_default,wde_maintenance"
+    # Windows can't reliably use Celery's prefork pool -- solo matches the
+    # manually-started workers documented in README.md.
+    worker_autoscale_pool: str = "solo"
+    worker_autoscale_loglevel: str = "info"
+    # A managed worker must be idle for at least this long before it's a
+    # scale-down candidate -- avoids flapping (start/stop/start) when the
+    # backlog is hovering right around a threshold.
+    worker_autoscale_idle_grace_seconds: float = 45.0
+
     alibaba_max_retries: int = 3
     alibaba_min_delay_seconds: float = 1.2
     alibaba_max_delay_seconds: float = 2.5

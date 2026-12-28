@@ -58,14 +58,11 @@ celery_app.conf.update(
         # Admin-triggered backfill, same reasoning: a maintenance operation,
         # not part of the user-facing ingestion/report pipeline.
         "reporting.reembed_guidance_chunks": {"queue": "wde_maintenance"},
-        "jobs.recover_stuck_jobs": {"queue": "maintenance"},
-        "ops.*": {"queue": "maintenance"},
-        "captcha.*": {"queue": "maintenance"},
-        "news.*": {"queue": "maintenance"},
-        # LLM review sentiment: its own queue, consumed only by the
-        # sentiment-worker service (docker-compose.yml), so slow LLM calls
-        # never occupy a scraping worker. The scraping workers' `-Q
-        # celery,maintenance` does not include it.
+        # LLM review sentiment: its own queue, consumed only by a worker
+        # started with `-Q sentiment` (e.g. a dedicated sentiment-worker
+        # process/service), so slow LLM calls never occupy a scraping
+        # worker. The scraping workers' `-Q wde_default,wde_maintenance`
+        # does not include it.
         "sentiment.*": {"queue": "sentiment"},
     },
 )
