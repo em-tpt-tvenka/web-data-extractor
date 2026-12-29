@@ -33,8 +33,8 @@ UA = (
     "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 )
 _STEALTH = """
-Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-window.chrome = { runtime: {} };
+Object.defineProperty(Navigator.prototype, 'webdriver', { get: () => undefined, configurable: true, enumerable: true });
+window.chrome = window.chrome || { runtime: {} };
 """
 # Access-challenge detection is centralized in app.platforms.access_challenge.
 

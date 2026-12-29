@@ -54,6 +54,32 @@ def status() -> dict:
     return dict(_state)
 
 
+async def _log_console(msg) -> None:
+    """Surfaces the real page's own JS console output (errors in particular)
+    into our logs -- the only way to see e.g. a thrown exception from X's own
+    anti-automation checks or a client-side validation failure that never
+    reaches the backend at all."""
+    if msg.type in ("error", "warning"):
+        _log.info("event=twitter_login_console type=%s text=%s", msg.type, (msg.text or "")[:300])
+
+
+async def _log_login_response(response) -> None:
+    """X's whole stepped login flow (password / "confirm your account" /
+    2FA / ...) runs through one XHR endpoint
+    (``.../i/api/1.1/onboarding/task.json``) that returns the next subtask or
+    an error -- logging its status/body is the only way to tell a silent
+    server-side rejection (bad value, rate limit, risk block) apart from a
+    client-side click that never even sent a request."""
+    url = response.url
+    if "onboarding/task.json" not in url and "api/1.1/account" not in url and response.status < 400:
+        return
+    try:
+        body = (await response.text())[:1500]
+    except Exception:
+        body = "<unavailable>"
+    _log.info("event=twitter_login_api_response status=%d url=%s body=%s", response.status, url, body)
+
+
 async def start_interactive_login(*, timeout_seconds: float = 900.0) -> dict:
     if _state["active"]:
         return {"started": False, "reason": "a login window is already open", **_state}
@@ -78,6 +104,8 @@ async def _run(timeout_seconds: float) -> None:
             )
             try:
                 page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+                page.on("console", _log_console)
+                page.on("response", _log_login_response)
                 await page.goto(f"{base_url}/i/flow/login", wait_until="domcontentloaded")
                 if await twitter_auth.has_auth_cookies(ctx, base_url):
                     # Profile already carries a session (e.g. a previous
@@ -98,7 +126,8 @@ async def _run(timeout_seconds: float) -> None:
                     except Exception:
                         pass
         _state.update(active=False,
-                       message="logged in" if authenticated else "timed out waiting for login")
+                       message="logged in" if authenticated
+                       else "no session detected (window closed or timed out) -- click \"Log in now\" to try again")
         if authenticated:
             await _resolve_and_retry()
     except Exception as exc:
@@ -107,13 +136,25 @@ async def _run(timeout_seconds: float) -> None:
 
 
 async def _wait_for_auth(ctx, base_url: str, timeout_seconds: float) -> bool:
+    # Reads ctx.cookies() directly instead of going through
+    # twitter_auth.has_auth_cookies(), which swallows its own exception and
+    # returns a plain False -- indistinguishable from "still waiting for the
+    # human to log in". That made closing the browser window look identical
+    # to a normal in-progress login for up to the full timeout_seconds (15
+    # minutes by default): _state["active"] stayed True that whole time, so
+    # every "Log in now" click in between silently no-op'd (see
+    # start_interactive_login's "already open" guard). Catching the
+    # exception here instead lets a closed window be detected within one
+    # poll interval, same pattern as instagram/amazon's own login_flow.
     deadline = asyncio.get_running_loop().time() + timeout_seconds
     while asyncio.get_running_loop().time() < deadline:
         try:
-            if await twitter_auth.has_auth_cookies(ctx, base_url):
-                return True
+            cookies = await ctx.cookies([base_url, "https://twitter.com"])
         except Exception:
+            _log.info("event=twitter_login_window_closed")
             return False  # the human closed the window
+        if "auth_token" in {c.get("name") for c in cookies if c.get("value")}:
+            return True
         await asyncio.sleep(_POLL_SECONDS)
     return False
 

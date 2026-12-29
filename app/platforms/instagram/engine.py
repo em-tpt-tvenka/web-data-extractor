@@ -52,8 +52,8 @@ _NO_RETRY_STATUSES = {400, 404, 410}
 # fingerprint masking can break whenever Instagram tightens detection; there is
 # no official-API fallback.
 _STEALTH = """
-Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-window.chrome = { runtime: {} };
+Object.defineProperty(Navigator.prototype, 'webdriver', { get: () => undefined, configurable: true, enumerable: true });
+window.chrome = window.chrome || { runtime: {} };
 """
 _RATE_LIMIT_RE = re.compile(r"please wait a few minutes|try again later|we restrict certain activity", re.I)
 _SHORTCODE_RE = re.compile(r"/(?:p|reel|reels|tv)/([A-Za-z0-9_-]{5,})")

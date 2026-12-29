@@ -1674,10 +1674,10 @@ class AlibabaEngine:
             ctx.on("close", lambda *_: setattr(self, "_closed", True))
 
             await ctx.add_init_script("""
-                Object.defineProperty(navigator, 'webdriver',  { get: () => undefined });
-                Object.defineProperty(navigator, 'plugins',    { get: () => [1,2,3,4,5] });
-                Object.defineProperty(navigator, 'languages',  { get: () => ['en-US','en'] });
-                window.chrome = { runtime: {} };
+                Object.defineProperty(Navigator.prototype, 'webdriver',  { get: () => undefined, configurable: true, enumerable: true });
+                Object.defineProperty(Navigator.prototype, 'plugins',    { get: () => [1,2,3,4,5], configurable: true, enumerable: true });
+                Object.defineProperty(Navigator.prototype, 'languages',  { get: () => ['en-US','en'], configurable: true, enumerable: true });
+                window.chrome = window.chrome || { runtime: {} };
             """)
 
             seen: set[str] = set()

@@ -42,8 +42,8 @@ from app.platforms.twitter.analysis import (
 _log = get_logger("twitter.engine")
 
 _STEALTH = """
-Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-window.chrome = { runtime: {} };
+Object.defineProperty(Navigator.prototype, 'webdriver', { get: () => undefined, configurable: true, enumerable: true });
+window.chrome = window.chrome || { runtime: {} };
 """
 
 _GRAPHQL_BODY_TIMEOUT_S = 20.0

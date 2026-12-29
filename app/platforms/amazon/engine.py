@@ -377,7 +377,8 @@ class AmazonEngine:
             viewport={"width": 1440, "height": 900}, extra_args=launch_args,
         )
         await ctx.add_init_script(
-            "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
+            "Object.defineProperty(Navigator.prototype, 'webdriver', "
+            "{get: () => undefined, configurable: true, enumerable: true});")
         ctx.on("close", lambda *_: setattr(self, "_closed", True))
         if cfg.block_heavy_resources:
             # Extraction only ever reads DOM attributes or embedded JSON state,

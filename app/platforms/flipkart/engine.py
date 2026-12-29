@@ -45,9 +45,9 @@ _REVIEW_SORT_PARAM = {
 _REVIEW_SORT_CHIP = {"recent": "Latest", "positive": "Positive", "negative": "Negative"}
 
 _STEALTH = """
-Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-Object.defineProperty(navigator, 'languages', { get: () => ['en-IN','en'] });
-window.chrome = { runtime: {} };
+Object.defineProperty(Navigator.prototype, 'webdriver', { get: () => undefined, configurable: true, enumerable: true });
+Object.defineProperty(Navigator.prototype, 'languages', { get: () => ['en-IN','en'], configurable: true, enumerable: true });
+window.chrome = window.chrome || { runtime: {} };
 """
 
 # Access-challenge detection is centralized in app.platforms.access_challenge.

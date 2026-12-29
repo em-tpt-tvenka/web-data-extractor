@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -266,7 +267,39 @@ class Orchestrator:
 
     async def _run_job_attempts(self, job_id: str, execution_version: int | None) -> None:
         await self._safe_mark_status(job_id, JobStatus.running, started_at=_now())
+        ticker = asyncio.create_task(self._heartbeat_ticker(job_id))
+        try:
+            await self._run_job_attempts_body(job_id, execution_version)
+        finally:
+            ticker.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await ticker
 
+    async def _heartbeat_ticker(self, job_id: str) -> None:
+        """Keeps this job's liveness signal fresh for the whole duration of an
+        attempt, independent of any platform's own record-flow heartbeat.
+        ``IncrementalStore`` only ticks once records start flowing, and it
+        only runs at all for incremental-capable platforms (Alibaba/Amazon/
+        BestBuy/Samsung/Walmart) -- Flipkart/Instagram/YouTube/Twitter/
+        GoogleNews never opt in, so they never wrote a heartbeat at all
+        before this. Without this ticker, any run that legitimately takes
+        longer than settings.job_heartbeat_timeout_minutes before its first
+        record (slow page load, proxy negotiation, a large catalog) -- or any
+        run at all on one of those five platforms -- looked identical to a
+        truly abandoned job to app.orchestrator.recovery, which redispatched
+        it, over and over, before it ever got a chance to finish. A genuinely
+        hung attempt (the event loop itself blocked, not just slow) still
+        stops this ticker too, since it is cooperatively scheduled on that
+        same loop -- so a real deadlock is still caught."""
+        interval = max(5.0, settings.job_heartbeat_min_interval_seconds)
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                await self.jobs.heartbeat(job_id)
+            except Exception:
+                _log.warning("event=job_heartbeat_tick_failed job_id=%s", job_id)
+
+    async def _run_job_attempts_body(self, job_id: str, execution_version: int | None) -> None:
         max_attempts = 1 + max(0, settings.job_auto_retry_max)
         retry_history: list[dict] = []
         for attempt in range(1, max_attempts + 1):
