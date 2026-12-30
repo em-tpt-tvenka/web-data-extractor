@@ -66,8 +66,12 @@ async def ensure_indexes() -> None:
     # Nothing queries jobs by status/platform yet, but a future job-listing
     # or recovery query will, and the index costs nothing at today's scale.
     await db.jobs.create_index([("status", 1), ("platform", 1)])
+    await db.jobs.create_index([("created_at", -1)])  # Jobs Monitor: newest first
     await db.records.create_index("tenant.tenant_id")
     await db.records.create_index("source.platform")
+    # Data Explorer sorts by last_seen_at; Overview's chart ranges over first_seen_at.
+    await db.records.create_index([("lifecycle.last_seen_at", -1)])
+    await db.records.create_index("lifecycle.first_seen_at")
     await db.records.create_index("deduplication.content_hash")
     await db.records.create_index("provenance.collection_run_id")
     await db.records.create_index(

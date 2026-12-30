@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import Badge from "./Badge.jsx";
+import { SearchInput } from "./inputs.jsx";
 import {
   SearchIcon, TrendUpIcon, UsersIcon, TargetIcon, TrophyIcon,
   ListCheckIcon, TagIcon, ChatBubblesIcon, LayersIcon, ChevronDownIcon,
@@ -11,7 +12,7 @@ import {
  * mapping: an unrecognised module_id (a future catalog addition) still
  * renders correctly via DEFAULT_STYLE, just without a bespoke icon/colour. */
 const MODULE_STYLE = {
-  core_review_insights: { icon: TrendUpIcon, decoration: SearchIcon, chip: "bg-violet/15 text-violet", glow: "text-violet" },
+  core_review_insights: { icon: TrendUpIcon, decoration: SearchIcon, chip: "bg-violet/15 text-violet-600", glow: "text-violet-600" },
   social_engagement: { icon: UsersIcon, decoration: ChatBubblesIcon, chip: "bg-teal-50 text-teal-600", glow: "text-teal-500" },
   market_strategy: { icon: TargetIcon, decoration: TrophyIcon, chip: "bg-amber-50 text-amber-600", glow: "text-amber-500" },
   actions: { icon: ListCheckIcon, decoration: ListCheckIcon, chip: "bg-emerald-50 text-emerald-600", glow: "text-emerald-500" },
@@ -30,7 +31,7 @@ function TriStateCheckbox({ checked, indeterminate, onChange, ariaLabel }) {
     <input
       ref={ref}
       type="checkbox"
-      className="accent-violet mt-0.5 shrink-0"
+      className="accent-violet-600 mt-0.5 shrink-0"
       checked={checked}
       onChange={onChange}
       onClick={(e) => e.stopPropagation()}
@@ -113,21 +114,18 @@ export default function ModuleSectionGroups({ modules, selected, onChange, revea
   return (
     <div>
       <div className="flex items-center gap-3 mb-3">
-        <div className="relative flex-1">
-          <SearchIcon className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-plum/40" />
-          <input
-            type="text"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search sections or categories…"
-            className="w-full rounded-lg border border-violet/25 bg-white pl-9 pr-3 py-1.5 text-sm text-plum focus:outline-none focus:ring-2 focus:ring-violet/40"
-          />
-        </div>
+        <SearchInput
+          value={query}
+          onChange={setQuery}
+          label="Search sections"
+          placeholder="Search by section name, description or category name"
+          className="flex-1"
+        />
         {!q && groups.length > 0 && (
           <button
             type="button"
             onClick={() => setOpen(allOpen ? new Set() : new Set(groups.map(keyOf)))}
-            className="text-xs font-semibold text-violet hover:underline shrink-0"
+            className="text-xs font-semibold text-violet-600 hover:underline shrink-0"
           >
             {allOpen ? "Collapse all" : "Expand all"}
           </button>
@@ -135,7 +133,7 @@ export default function ModuleSectionGroups({ modules, selected, onChange, revea
       </div>
 
       {groups.length === 0 && (
-        <p className="text-xs text-plum/40 px-1 py-2">No sections match your search.</p>
+        <p className="text-xs text-muted px-1 py-2">No sections match your search.</p>
       )}
 
       <div className="flex flex-col gap-3">
@@ -174,7 +172,7 @@ export default function ModuleSectionGroups({ modules, selected, onChange, revea
                 }`}
               >
                 <ChevronDownIcon
-                  className={`text-plum/40 shrink-0 transition-transform ${expanded ? "" : "-rotate-90"}`}
+                  className={`text-muted shrink-0 transition-transform ${expanded ? "" : "-rotate-90"}`}
                   aria-hidden="true"
                 />
                 <TriStateCheckbox
@@ -188,10 +186,10 @@ export default function ModuleSectionGroups({ modules, selected, onChange, revea
                 </span>
                 <span className="flex-1 min-w-0">
                   <span className="flex items-center gap-2 flex-wrap">
-                    <span className="text-sm font-semibold uppercase tracking-wide text-plum">{m.name}</span>
+                    <span className="text-sm font-semibold text-plum">{m.name}</span>
                     <Badge>{count} / {ids.length} selected</Badge>
                   </span>
-                  {m.description && <span className="block text-xs text-plum/50 mt-0.5">{m.description}</span>}
+                  {m.description && <span className="block text-xs text-muted mt-0.5">{m.description}</span>}
                 </span>
               </div>
 
@@ -206,13 +204,13 @@ export default function ModuleSectionGroups({ modules, selected, onChange, revea
                     >
                       <input
                         type="checkbox"
-                        className="accent-violet mt-0.5 shrink-0"
+                        className="accent-violet-600 mt-0.5 shrink-0"
                         checked={selectedSet.has(s.section_id)}
                         onChange={() => toggleSection(s.section_id)}
                       />
                       <span>
                         <span className="block text-sm text-plum">{s.name}</span>
-                        {s.description && <span className="block text-xs text-plum/50">{s.description}</span>}
+                        {s.description && <span className="block text-xs text-muted">{s.description}</span>}
                       </span>
                     </label>
                   ))}

@@ -1,4 +1,8 @@
 import { useMemo, useState } from "react";
+import { SearchInput } from "./inputs.jsx";
+
+// "Categories" -> "category", for the search box text.
+const NAMES = { Products: "product", Brands: "brand", Platforms: "platform", Sellers: "seller", Categories: "category" };
 
 /** A generic multi-select: a search box over `options` and a checkbox list,
  * click to toggle. `options` is [{ value, label }, ...]; `value` is the
@@ -48,8 +52,11 @@ export default function MultiSelectPicker({
 
   return (
     <div className="mb-3">
-      <label className="block text-sm font-medium text-plum mb-1">{label}</label>
-      {description && <p className="text-xs text-plum/50 mb-2">{description}</p>}
+      <p className="flex items-baseline justify-between text-sm font-medium text-plum mb-1.5">
+        {label}
+        <span className="text-xs font-normal text-muted">{value.length ? `${value.length} selected` : "All"}</span>
+      </p>
+      {description && <p className="text-xs text-muted mb-2">{description}</p>}
 
       {!selectedFirst && value.length > 0 && (
         <div className="flex flex-wrap gap-1.5 mb-2">
@@ -62,7 +69,7 @@ export default function MultiSelectPicker({
               <button
                 type="button"
                 onClick={() => toggle(v)}
-                className="text-plum/50 hover:text-plum leading-none"
+                className="text-muted hover:text-plum leading-none"
                 aria-label={`Remove ${labelOf(v)}`}
               >
                 ×
@@ -72,12 +79,12 @@ export default function MultiSelectPicker({
         </div>
       )}
 
-      <input
-        type="text"
+      <SearchInput
         value={query}
-        onChange={(e) => setQuery(e.target.value)}
-        placeholder={placeholder || `Search ${label.toLowerCase()}…`}
-        className="w-full rounded-lg border border-violet/25 bg-white px-3 py-1.5 text-sm text-plum mb-1.5 focus:outline-none focus:ring-2 focus:ring-violet/40"
+        onChange={setQuery}
+        label={`Search ${label.toLowerCase()}`}
+        placeholder={placeholder || `Search by ${NAMES[label] || label.toLowerCase()} name`}
+        className="mb-1.5"
       />
       <div
         className={`${
@@ -85,18 +92,19 @@ export default function MultiSelectPicker({
         } overflow-y-auto rounded-lg border border-violet/15 bg-white divide-y divide-violet/10`}
       >
         {filtered.length === 0 && (
-          <p className="text-xs text-plum/40 px-3 py-2">No options found.</p>
+          <p className="text-xs text-muted px-3 py-2">No options found.</p>
         )}
         {visible.map((o) => (
           <button
             type="button"
             key={o.value}
+            aria-pressed={value.includes(o.value)}
             onClick={() => toggle(o.value)}
             className={`w-full text-left px-3 py-1.5 text-sm flex items-center gap-2 hover:bg-lavender/30 ${
               value.includes(o.value) ? "bg-violet/10 text-plum font-medium" : "text-plum/80"
             }`}
           >
-            <input type="checkbox" readOnly checked={value.includes(o.value)} className="accent-violet" />
+            <input type="checkbox" readOnly tabIndex={-1} aria-hidden="true" checked={value.includes(o.value)} className="accent-violet-600" />
             {o.label}
           </button>
         ))}
@@ -106,7 +114,7 @@ export default function MultiSelectPicker({
               <button
                 type="button"
                 onClick={() => setPages((p) => p + 1)}
-                className="flex-1 px-3 py-2 text-sm font-semibold text-violet hover:bg-lavender/30 text-center"
+                className="flex-1 px-3 py-2 text-sm font-semibold text-violet-600 hover:bg-lavender/30 text-center"
               >
                 View more
               </button>
@@ -115,7 +123,7 @@ export default function MultiSelectPicker({
               <button
                 type="button"
                 onClick={() => setPages(0)}
-                className="flex-1 px-3 py-2 text-sm font-semibold text-plum/60 hover:bg-lavender/30 text-center"
+                className="flex-1 px-3 py-2 text-sm font-semibold text-muted hover:bg-lavender/30 text-center"
               >
                 Show less
               </button>

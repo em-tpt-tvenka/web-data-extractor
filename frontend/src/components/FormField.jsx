@@ -1,101 +1,98 @@
+import { useEffect, useState } from "react";
+import { Field, Select, TextInput } from "./inputs.jsx";
+
+const toList = (text) => text.split(",").map((s) => s.trim()).filter(Boolean);
+const toText = (value) => (Array.isArray(value) ? value.join(", ") : value ?? "");
+
+/** Comma-separated text <-> array. Keeps the text exactly as typed: rebuilding
+ * it from the parsed array on each keystroke would drop a just-typed comma or
+ * space, so a second value could never be entered. */
+function ListInput({ id, value, onChange }) {
+  const [text, setText] = useState(() => toText(value));
+
+  // Follow a value set from outside (e.g. another platform's defaults).
+  useEffect(() => {
+    setText((prev) => (toList(prev).join() === toList(toText(value)).join() ? prev : toText(value)));
+  }, [value]);
+
+  return (
+    <TextInput
+      id={id}
+      value={text}
+      placeholder="Comma-separated values"
+      onChange={(e) => {
+        setText(e.target.value);
+        onChange(toList(e.target.value));
+      }}
+    />
+  );
+}
+
 /** Renders one ConfigField (from a platform's GET /config-schema response)
  * as the right input control -- the New Extraction form has no per-platform
  * hardcoded fields, it's driven entirely by this schema. */
 export default function FormField({ field, value, onChange }) {
   const { name, label, type, description, options, validation } = field;
-  const inputId = `field-${name}`;
-
-  const wrapper = (control) => (
-    <div className="mb-3">
-      <label htmlFor={inputId} className="block text-sm font-medium text-plum mb-1">
-        {label}
-        {validation?.required && <span className="text-coral"> *</span>}
-      </label>
-      {control}
-      {description && <p className="text-xs text-plum/50 mt-1">{description}</p>}
-    </div>
-  );
+  const id = `field-${name}`;
 
   if (type === "boolean") {
     return (
-      <label className="flex items-center gap-2 mb-3 cursor-pointer">
+      <label
+        className={`flex items-start gap-3 mb-4 p-3 rounded-xl border cursor-pointer transition-colors ${
+          value ? "border-violet-500/60 bg-violet-50" : "border-violet/25 hover:border-violet-500"
+        }`}
+      >
         <input
-          id={inputId}
+          id={id}
           type="checkbox"
           checked={!!value}
           onChange={(e) => onChange(e.target.checked)}
-          className="w-4 h-4 accent-violet"
+          className="w-4 h-4 mt-0.5 accent-violet-600 shrink-0"
         />
-        <span className="text-sm font-medium text-plum">{label}</span>
-        {description && <span className="text-xs text-plum/50">— {description}</span>}
+        <span>
+          <span className="block text-sm font-medium text-plum">{label}</span>
+          {description && <span className="block text-xs text-muted mt-0.5">{description}</span>}
+        </span>
       </label>
     );
   }
 
+  let control;
   if (type === "enum") {
-    return wrapper(
-      <select
-        id={inputId}
-        value={value ?? ""}
-        onChange={(e) => onChange(e.target.value)}
-        className="w-full rounded-lg border border-violet/25 bg-white px-3 py-1.5 text-sm text-plum focus:outline-none focus:ring-2 focus:ring-violet/40"
-      >
-        <option value="" disabled>
-          Select…
-        </option>
-        {options?.map((opt) => (
-          <option key={opt.value} value={opt.value}>
-            {opt.label}
-          </option>
-        ))}
-      </select>
+    control = (
+      <Select id={id} value={value ?? ""} onChange={(e) => onChange(e.target.value)}>
+        <option value="" disabled>Select…</option>
+        {options?.map((opt) => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+      </Select>
     );
-  }
-
-  if (type === "integer" || type === "decimal") {
-    return wrapper(
-      <input
-        id={inputId}
+  } else if (type === "integer" || type === "decimal") {
+    control = (
+      <TextInput
+        id={id}
         type="number"
         value={value ?? ""}
         min={validation?.minimum ?? undefined}
         max={validation?.maximum ?? undefined}
         step={type === "decimal" ? "any" : 1}
         onChange={(e) => onChange(e.target.value === "" ? null : Number(e.target.value))}
-        className="w-full rounded-lg border border-violet/25 bg-white px-3 py-1.5 text-sm text-plum focus:outline-none focus:ring-2 focus:ring-violet/40"
+      />
+    );
+  } else if (type === "array") {
+    control = <ListInput id={id} value={value} onChange={onChange} />;
+  } else {
+    control = (
+      <TextInput
+        id={id}
+        value={value ?? ""}
+        maxLength={validation?.max_length ?? undefined}
+        onChange={(e) => onChange(e.target.value)}
       />
     );
   }
 
-  if (type === "array") {
-    return wrapper(
-      <input
-        id={inputId}
-        type="text"
-        value={Array.isArray(value) ? value.join(", ") : value ?? ""}
-        placeholder="Comma-separated values"
-        onChange={(e) =>
-          onChange(
-            e.target.value
-              .split(",")
-              .map((s) => s.trim())
-              .filter(Boolean)
-          )
-        }
-        className="w-full rounded-lg border border-violet/25 bg-white px-3 py-1.5 text-sm text-plum focus:outline-none focus:ring-2 focus:ring-violet/40"
-      />
-    );
-  }
-
-  // string (default)
-  return wrapper(
-    <input
-      id={inputId}
-      type="text"
-      value={value ?? ""}
-      maxLength={validation?.max_length ?? undefined}
-      onChange={(e) => onChange(e.target.value)}
-      className="w-full rounded-lg border border-violet/25 bg-white px-3 py-1.5 text-sm text-plum focus:outline-none focus:ring-2 focus:ring-violet/40"
-    />
+  return (
+    <Field label={label} htmlFor={id} required={validation?.required} hint={description}>
+      {control}
+    </Field>
   );
 }

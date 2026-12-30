@@ -1,49 +1,78 @@
+import { useEffect, useState } from "react";
 import EmptyState from "./EmptyState.jsx";
-import Tooltip from "./Tooltip.jsx";
+import Pagination from "./Pagination.jsx";
+import { CutTextCell } from "./Tooltip.jsx";
 
-export default function DataTable({ columns, rows, keyField = "id", emptyMessage = "No data yet." }) {
-  if (!rows || rows.length === 0) {
-    return <EmptyState message={emptyMessage} />;
-  }
+const SKELETON_ROWS = 5;
+
+/** The app's table.
+ *
+ * `columns`: [{ key, label, render?(row), align?: "right", className? }]. Text
+ * longer than its cell is cut off; hovering it shows the full text.
+ * `loading`: placeholder rows before the first data arrives.
+ * `stale`: the rows are being replaced; they stay visible, dimmed.
+ * `paginate`: rows per page, for a list that is already fully loaded. */
+export default function DataTable({
+  columns, rows, keyField = "id", emptyMessage = "No data yet.", loading = false, stale = false, paginate,
+}) {
+  const [page, setPage] = useState(1);
+  const total = rows?.length || 0;
+  const pageCount = paginate ? Math.max(1, Math.ceil(total / paginate)) : 1;
+  useEffect(() => {
+    if (page > pageCount) setPage(pageCount);
+  }, [page, pageCount]);
+
+  if (!loading && total === 0) return <EmptyState message={emptyMessage} />;
+
+  const shown = paginate && rows ? rows.slice((page - 1) * paginate, page * paginate) : rows;
+  const alignOf = (col) => (col.align === "right" ? "text-right tabular-nums" : "text-left");
+
   return (
-    <div className="overflow-x-auto -mx-5">
-      <table className="w-full text-sm">
-        <thead>
-          <tr className="text-left text-plum/50 text-xs uppercase tracking-wide border-b border-violet/15">
-            {columns.map((col) => (
-              <th key={col.key} className="px-5 py-2 font-semibold whitespace-nowrap">
-                {col.label}
-              </th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map((row) => (
-            <tr
-              key={row[keyField]}
-              className="border-b border-violet/10 last:border-0 hover:bg-lilac/40"
-            >
-              {columns.map((col) => {
-                const value = row[col.key];
-                const cell = col.render ? col.render(row) : value ?? "—";
-                const content = !col.render && typeof value === "string" && value.length > 24 ? cell : null;
-                // Action cells hold buttons, not text -- the usual
-                // max-width/truncate (sized for long text values) would
-                // squeeze a row of buttons into a sliver and force them
-                // onto wrapped stacked lines instead of a tidy row.
-                const cellClassName = col.key === "actions"
-                  ? "px-5 py-2 align-middle"
-                  : "px-5 py-2 align-middle max-w-[220px] truncate";
-                return (
-                  <td key={col.key} className={cellClassName}>
-                    {content ? <Tooltip content={content}>{cell}</Tooltip> : cell}
-                  </td>
-                );
-              })}
+    <>
+      <div className={`overflow-x-auto -mx-5 transition-opacity ${stale ? "opacity-50" : ""}`} aria-busy={loading || stale}>
+        <table className="w-full text-sm text-plum">
+          <thead>
+            <tr className="text-muted text-xs bg-lilac/70 border-y border-violet/15">
+              {columns.map((col) => (
+                <th key={col.key} className={`px-3 first:pl-5 last:pr-5 py-2.5 font-semibold whitespace-nowrap ${alignOf(col)}`}>
+                  {col.label}
+                </th>
+              ))}
             </tr>
-          ))}
-        </tbody>
-      </table>
-    </div>
+          </thead>
+          <tbody>
+            {loading
+              ? Array.from({ length: SKELETON_ROWS }, (_, i) => (
+                <tr key={i} className="border-b border-violet/10 last:border-0">
+                  {columns.map((col) => (
+                    <td key={col.key} className="px-3 first:pl-5 last:pr-5 py-3.5">
+                      <span className="block h-3 w-3/4 min-w-[2.5rem] rounded bg-lavender/70 animate-pulse" />
+                    </td>
+                  ))}
+                </tr>
+              ))
+              : shown.map((row) => (
+                <tr key={row[keyField]} className="border-b border-violet/10 last:border-0 hover:bg-violet-50/60 transition-colors">
+                  {columns.map((col) => {
+                    const value = row[col.key];
+                    const cell = col.render ? col.render(row) : value ?? "—";
+                    // Action cells hold buttons: cutting them off would hide some.
+                    const Cell = col.key === "actions" ? "td" : CutTextCell;
+                    const fit = col.key === "actions" ? "" : `truncate ${col.className || "max-w-[220px]"}`;
+                    return (
+                      <Cell key={col.key} className={`px-3 first:pl-5 last:pr-5 py-2.5 align-middle ${alignOf(col)} ${fit}`}>
+                        {cell}
+                      </Cell>
+                    );
+                  })}
+                </tr>
+              ))}
+          </tbody>
+        </table>
+      </div>
+      {paginate && total > paginate && (
+        <Pagination page={page} pageSize={paginate} total={total} onPageChange={setPage} />
+      )}
+    </>
   );
 }

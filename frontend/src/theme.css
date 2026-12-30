@@ -2,8 +2,22 @@
 @tailwind components;
 @tailwind utilities;
 
+/* Side panels (e.g. Jobs Monitor's job details) slide in from the right. */
+@keyframes slideIn {
+  from { transform: translateX(24px); opacity: 0; }
+  to { transform: translateX(0); opacity: 1; }
+}
+@keyframes fadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  [class*="animate-"] { animation: none !important; }
+}
+
 body {
   font-family: "Inter", system-ui, -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased;
 }
 
 /* Thin, unobtrusive scrollbars so tables don't look clunky. */

@@ -13,8 +13,18 @@ export function listPlatforms() {
   return get("/platforms").then((r) => r.platforms);
 }
 
+// Config schemas only change when the backend is redeployed, so each one is
+// requested once per page load and shared by the pages that need it. A failed
+// request is not kept, so the next call tries again.
+const schemaCache = new Map();
+
 export function getConfigSchema(platform) {
-  return get(`/platforms/${platform}/config-schema`);
+  if (!schemaCache.has(platform)) {
+    const request = get(`/platforms/${encodeURIComponent(platform)}/config-schema`);
+    request.catch(() => schemaCache.delete(platform));
+    schemaCache.set(platform, request);
+  }
+  return schemaCache.get(platform);
 }
 
 // Accepted search.marketplace values per platform (Amazon's list is enforced

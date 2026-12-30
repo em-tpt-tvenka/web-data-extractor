@@ -1,27 +1,29 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useState } from "react";
 import { listJobs } from "../api/jobs";
+import { usePolledState, usePolling } from "./usePolling.js";
 
 /** Polls the server's own job history (GET /jobs) every few seconds --
  * backed by MongoDB/local_data/jobs (whichever settings.use_mongodb picks),
  * not a client-only list. Shows every job regardless of which browser
- * started it. */
+ * started it. `loading` is true until the first response (or failure);
+ * `error` is set while the latest request failed. */
 export function useTrackedJobs(intervalMs = 4000, limit = 100) {
-  const [jobs, setJobs] = useState([]);
-  const timer = useRef(null);
+  const [jobs, setJobs] = usePolledState([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(null);
 
   const refresh = useCallback(async () => {
     try {
       setJobs(await listJobs(limit));
-    } catch {
-      // leave last-known state (e.g. a brief server restart)
+      setError(null);
+    } catch (err) {
+      setError(err.message); // keep the last known jobs (e.g. a brief server restart)
+    } finally {
+      setLoading(false);
     }
-  }, [limit]);
+  }, [limit, setJobs]);
 
-  useEffect(() => {
-    refresh();
-    timer.current = setInterval(refresh, intervalMs);
-    return () => clearInterval(timer.current);
-  }, [intervalMs, refresh]);
+  usePolling(refresh, intervalMs);
 
-  return { jobs, refresh };
+  return { jobs, loading, error, refresh };
 }

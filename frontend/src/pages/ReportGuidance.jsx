@@ -1,9 +1,15 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import PageHeader from "../components/PageHeader.jsx";
-import Card from "../components/Card.jsx";
-import Button from "../components/Button.jsx";
+import Alert from "../components/Alert.jsx";
 import Badge from "../components/Badge.jsx";
+import Button from "../components/Button.jsx";
+import Card from "../components/Card.jsx";
+import DataTable from "../components/DataTable.jsx";
+import DateTime from "../components/DateTime.jsx";
+import EmptyState from "../components/EmptyState.jsx";
 import LoadingSpinner from "../components/LoadingSpinner.jsx";
+import { ChevronDownIcon } from "../components/icons.jsx";
+import { Field, Select, TextInput } from "../components/inputs.jsx";
 import { getReportConfigSchema } from "../api/reports.js";
 import {
   uploadGuidanceDocument,
@@ -13,12 +19,71 @@ import {
   approveGuidanceSpec,
   reembedGuidance,
 } from "../api/guidance.js";
+import { humanize } from "../lib/labels.js";
 
-const inputCls =
-  "w-full rounded-lg border border-violet/20 bg-white px-3 py-1.5 text-sm text-plum placeholder:text-plum/35 focus:outline-none focus:ring-2 focus:ring-violet/30";
+const DOCUMENT_COLUMNS = [
+  { key: "filename", label: "Filename", className: "max-w-[320px] font-medium" },
+  { key: "report_type", label: "Report type", render: (d) => humanize(d.report_type) },
+  { key: "status", label: "Status", render: (d) => <Badge status={d.status} title={d.status === "failed" ? d.error : undefined} /> },
+  { key: "created_at", label: "Uploaded", render: (d) => <DateTime value={d.created_at} /> },
+];
+const SECTION_COLUMNS = [
+  { key: "name", label: "Section" },
+  { key: "render_mode", label: "Render" },
+  { key: "required", label: "Required", render: (s) => (s.required ? "Yes" : "No") },
+  { key: "handler_id", label: "Handler" },
+  { key: "repeat_over", label: "Repeat over" },
+];
+const KPI_COLUMNS = [
+  { key: "name", label: "KPI" },
+  { key: "formula", label: "Formula", className: "max-w-[360px]" },
+  { key: "eligibility_rule", label: "Eligibility", className: "max-w-[280px]" },
+];
+const withIndex = (rows) => rows.map((r, i) => ({ ...r, _key: i }));
 
-function humanize(value) {
-  return (value || "").replaceAll("_", " ").replace(/\b\w/g, (c) => c.toUpperCase());
+function reembedMessage(r) {
+  if (r.dispatched) return "Re-embed backfill dispatched to a worker.";
+  return `Re-embed: checked ${r.checked}, updated ${r.updated}` +
+    (r.failed ? `, failed ${r.failed}` : "") +
+    (r.error ? ` (${r.error})` : "");
+}
+
+function SpecRow({ spec, detail, open, onToggle, onApprove, approving }) {
+  return (
+    <div className="rounded-xl border border-violet/25 overflow-hidden">
+      <div className="flex items-center justify-between gap-2 px-3 py-2.5 hover:bg-violet-50/60">
+        <button
+          type="button"
+          aria-expanded={open}
+          className="flex flex-wrap items-center gap-2 text-left flex-1 min-w-0 rounded focus:outline-none focus-visible:ring-2 focus-visible:ring-violet-500"
+          onClick={onToggle}
+        >
+          <ChevronDownIcon className={`text-muted shrink-0 transition-transform ${open ? "" : "-rotate-90"}`} aria-hidden="true" />
+          <span className="font-semibold text-sm text-plum truncate">{humanize(spec.report_type)} · v{spec.version}</span>
+          <Badge status={spec.status} />
+          <span className="text-xs text-muted">{spec.sections.length} sections · {spec.kpi_definitions.length} KPIs</span>
+        </button>
+        {spec.status === "draft" && (
+          <Button size="sm" disabled={approving} onClick={onApprove}>{approving ? "Approving…" : "Approve"}</Button>
+        )}
+      </div>
+      {open && (
+        <div className="px-5 py-4 space-y-4 border-t border-violet/15">
+          {!detail ? <LoadingSpinner label="Loading spec…" /> : (
+            <>
+              {detail.methodology_notes && <p className="text-sm text-muted">{detail.methodology_notes}</p>}
+              {detail.sections.length > 0 && (
+                <DataTable keyField="_key" columns={SECTION_COLUMNS} rows={withIndex(detail.sections)} />
+              )}
+              {detail.kpi_definitions.length > 0 && (
+                <DataTable keyField="_key" columns={KPI_COLUMNS} rows={withIndex(detail.kpi_definitions)} />
+              )}
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  );
 }
 
 /**
@@ -33,46 +98,63 @@ export default function ReportGuidance() {
   const [tenantId, setTenantId] = useState("");
   const [projectId, setProjectId] = useState("");
   const [file, setFile] = useState(null);
-  const [uploading, setUploading] = useState(false);
+  const [fileInputKey, setFileInputKey] = useState(0); // a new key empties the file input
+  const [busy, setBusy] = useState(null); // "upload" | "reembed" | "refresh" | spec id being approved
   const [error, setError] = useState(null);
+  const [notice, setNotice] = useState(null);
 
   const [documents, setDocuments] = useState(null);
   const [specs, setSpecs] = useState(null);
   const [openSpecId, setOpenSpecId] = useState(null);
   const [openSpec, setOpenSpec] = useState(null);
-  const [approving, setApproving] = useState(null);
-  const [reembedding, setReembedding] = useState(false);
-  const [reembedResult, setReembedResult] = useState(null);
 
-  async function refresh() {
+  const refresh = useCallback(async () => {
     const [docs, specList] = await Promise.all([listGuidanceDocuments(), listGuidanceSpecs()]);
     setDocuments(docs);
     setSpecs(specList);
-  }
-
-  useEffect(() => {
-    getReportConfigSchema().then((schema) => {
-      const types = schema.report_types || [];
-      setReportTypes(types);
-      setReportType((prev) => prev || types[0] || "");
-    });
-    refresh();
   }, []);
 
-  async function onUpload() {
-    if (!file || !reportType) return;
-    setUploading(true);
+  /** Runs one action, showing it as busy and any failure at the top. */
+  const run = useCallback(async (key, action) => {
+    setBusy(key);
     setError(null);
     try {
-      await uploadGuidanceDocument(file, { reportType, tenantId: tenantId.trim(), projectId: projectId.trim() });
-      setFile(null);
-      await refresh();
+      await action();
     } catch (err) {
       setError(err.message);
     } finally {
-      setUploading(false);
+      setBusy(null);
     }
-  }
+  }, []);
+
+  useEffect(() => {
+    getReportConfigSchema()
+      .then((schema) => {
+        const types = schema.report_types || [];
+        setReportTypes(types);
+        setReportType((prev) => prev || types[0] || "");
+      })
+      .catch((err) => setError(err.message));
+    run("refresh", refresh);
+  }, [refresh, run]);
+
+  const onUpload = () => run("upload", async () => {
+    await uploadGuidanceDocument(file, { reportType, tenantId: tenantId.trim(), projectId: projectId.trim() });
+    setFile(null);
+    setFileInputKey((k) => k + 1);
+    await refresh();
+  });
+
+  const onReembed = () => run("reembed", async () => {
+    setNotice(null);
+    setNotice(reembedMessage(await reembedGuidance()));
+  });
+
+  const onApprove = (specId) => run(specId, async () => {
+    await approveGuidanceSpec(specId);
+    await refresh();
+    if (openSpecId === specId) setOpenSpec(await getGuidanceSpec(specId));
+  });
 
   async function toggleSpec(specId) {
     if (openSpecId === specId) {
@@ -80,211 +162,108 @@ export default function ReportGuidance() {
       return;
     }
     setOpenSpecId(specId);
-    setOpenSpec(await getGuidanceSpec(specId));
-  }
-
-  async function onApprove(specId) {
-    setApproving(specId);
     try {
-      await approveGuidanceSpec(specId);
-      await refresh();
-      if (openSpecId === specId) setOpenSpec(await getGuidanceSpec(specId));
+      setOpenSpec(await getGuidanceSpec(specId));
     } catch (err) {
+      setOpenSpecId(null);
       setError(err.message);
-    } finally {
-      setApproving(null);
     }
   }
 
-  async function onReembed() {
-    setReembedding(true);
-    setReembedResult(null);
-    try {
-      setReembedResult(await reembedGuidance());
-    } catch (err) {
-      setError(err.message);
-    } finally {
-      setReembedding(false);
-    }
-  }
+  const loadFailed = error && documents === null;
 
   return (
     <div>
-      <PageHeader title="Report Guidance" breadcrumb="Workspace / Report Guidance" />
+      <PageHeader title="Report Guidance" description="Teach reports your preferred structure from a past report or template." />
+
+      {error && <Alert tone="error" className="mb-4">{error}</Alert>}
 
       <Card
         title="Upload a reference report"
-        subtitle="A past report, template or style guide. Its structure (sections, KPI definitions, methodology) is drafted into a spec you review and approve below -- it is never a source of numbers, which always come from scraped data."
+        subtitle="Its structure (sections, KPI definitions, methodology) is drafted into a spec you review and approve below. Numbers are never taken from it; those always come from scraped data."
         className="mb-4"
       >
-        <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 items-end">
-          <div className="sm:col-span-1">
-            <label className="block text-xs font-medium text-plum mb-1">Report type *</label>
-            <select className={inputCls} value={reportType} onChange={(e) => setReportType(e.target.value)}>
-              {reportTypes.map((t) => (
-                <option key={t} value={t}>{humanize(t)}</option>
-              ))}
-            </select>
-          </div>
-          <div>
-            <label className="block text-xs font-medium text-plum mb-1">Tenant (optional)</label>
-            <input className={inputCls} value={tenantId} onChange={(e) => setTenantId(e.target.value)} placeholder="scope only" />
-          </div>
-          <div>
-            <label className="block text-xs font-medium text-plum mb-1">Project (optional)</label>
-            <input className={inputCls} value={projectId} onChange={(e) => setProjectId(e.target.value)} placeholder="scope only" />
-          </div>
-          <div>
-            <label className="block text-xs font-medium text-plum mb-1">File (.pdf, .docx, .txt, .md) *</label>
-            <input
+        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-x-4">
+          <Field label="Report type" htmlFor="guidance-type" required>
+            <Select id="guidance-type" value={reportType} onChange={(e) => setReportType(e.target.value)}>
+              {reportTypes.map((t) => <option key={t} value={t}>{humanize(t)}</option>)}
+            </Select>
+          </Field>
+          <Field label="Tenant (optional)" htmlFor="guidance-tenant" hint="Limits the spec to this tenant">
+            <TextInput id="guidance-tenant" value={tenantId} onChange={(e) => setTenantId(e.target.value)} />
+          </Field>
+          <Field label="Project (optional)" htmlFor="guidance-project" hint="Limits the spec to this project">
+            <TextInput id="guidance-project" value={projectId} onChange={(e) => setProjectId(e.target.value)} />
+          </Field>
+          <Field label="File" htmlFor="guidance-file" required hint=".pdf, .docx, .txt or .md">
+            <TextInput
+              key={fileInputKey}
+              id="guidance-file"
               type="file"
               accept=".pdf,.docx,.txt,.md"
-              className={`${inputCls} py-1`}
+              className="!px-1.5 py-1 file:mr-2 file:h-[30px] file:px-3 file:rounded-md file:border-0 file:bg-violet-50 file:text-violet-700 file:text-xs file:font-semibold"
               onChange={(e) => setFile(e.target.files?.[0] || null)}
             />
-          </div>
+          </Field>
         </div>
-        <div className="flex items-center justify-between mt-3">
-          {error && <p className="text-xs text-coral">{error}</p>}
-          <Button className="ml-auto" disabled={!file || !reportType || uploading} onClick={onUpload}>
-            {uploading ? "Uploading…" : "Upload & draft spec"}
+        <div className="flex justify-end">
+          <Button disabled={!file || !reportType || busy === "upload"} onClick={onUpload}>
+            {busy === "upload" ? "Uploading…" : "Upload & draft spec"}
           </Button>
         </div>
       </Card>
 
       <Card
         title="Uploaded documents"
-        subtitle={
-          reembedResult
-            ? reembedResult.dispatched
-              ? "Re-embed backfill dispatched to a worker."
-              : `Re-embed: checked ${reembedResult.checked}, updated ${reembedResult.updated}` +
-                (reembedResult.failed ? `, failed ${reembedResult.failed}` : "") +
-                (reembedResult.error ? ` (${reembedResult.error})` : "")
-            : "Embeds any chunk with no vector yet, or one from a model/dimensions you've since changed away from -- never touches documents or specs."
-        }
+        subtitle="Re-embed updates search vectors that are missing or were made with an older model. It never changes documents or specs."
         actions={
           <div className="flex gap-2">
-            <Button variant="secondary" size="sm" disabled={reembedding} onClick={onReembed}>
-              {reembedding ? "Re-embedding…" : "Re-embed guidance"}
+            <Button variant="secondary" size="sm" disabled={busy === "reembed"} onClick={onReembed}>
+              {busy === "reembed" ? "Re-embedding…" : "Re-embed guidance"}
             </Button>
-            <Button variant="secondary" size="sm" onClick={refresh}>Refresh</Button>
+            <Button variant="secondary" size="sm" disabled={busy === "refresh"} onClick={() => run("refresh", refresh)}>
+              {busy === "refresh" ? "Refreshing…" : "Refresh"}
+            </Button>
           </div>
         }
         className="mb-4"
       >
-        {documents === null ? (
-          <LoadingSpinner label="Loading documents…" />
-        ) : documents.length === 0 ? (
-          <p className="text-sm text-plum/55">No reference reports uploaded yet.</p>
-        ) : (
-          <table className="w-full text-sm text-plum">
-            <thead>
-              <tr className="text-left text-xs text-plum/50">
-                <th className="py-1.5 pr-3 font-medium">Filename</th>
-                <th className="py-1.5 pr-3 font-medium">Report type</th>
-                <th className="py-1.5 pr-3 font-medium">Status</th>
-                <th className="py-1.5 pr-3 font-medium">Uploaded</th>
-              </tr>
-            </thead>
-            <tbody>
-              {documents.map((d) => (
-                <tr key={d.document_id} className="border-t border-violet/10">
-                  <td className="py-1.5 pr-3">{d.filename}</td>
-                  <td className="py-1.5 pr-3">{humanize(d.report_type)}</td>
-                  <td className="py-1.5 pr-3">
-                    <Badge status={d.status} title={d.status === "failed" ? d.error : undefined} />
-                  </td>
-                  <td className="py-1.5 pr-3 text-xs text-plum/55">{new Date(d.created_at).toLocaleString()}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+        {notice && <Alert className="mb-3">{notice}</Alert>}
+        {!loadFailed && (
+          <DataTable
+            keyField="document_id"
+            loading={documents === null}
+            paginate={10}
+            emptyMessage="No reference reports uploaded yet."
+            columns={DOCUMENT_COLUMNS}
+            rows={documents}
+          />
         )}
       </Card>
 
       <Card
         title="Drafted & approved specs"
-        subtitle="Exactly one approved spec applies per report type (+ tenant/project): approving a new version deprecates the previous one. Required sections it names are never dropped from a matching report, and are enforced only once your deployment's guidance_kb_enabled setting is on."
+        subtitle="One approved spec applies per report type (and tenant/project): approving a new version replaces the previous one. Its required sections are never dropped from a matching report. Specs take effect only when the guidance_kb_enabled setting is on."
       >
-        {specs === null ? (
+        {!loadFailed && (specs === null ? (
           <LoadingSpinner label="Loading specs…" />
         ) : specs.length === 0 ? (
-          <p className="text-sm text-plum/55">No specs drafted yet -- upload a document above.</p>
+          <EmptyState message="No specs drafted yet. Upload a document above to create one." />
         ) : (
           <div className="space-y-2">
             {specs.map((s) => (
-              <div key={s.spec_id} className="rounded-xl border border-violet/15 bg-white">
-                <div className="flex items-center justify-between gap-2 px-3 py-2">
-                  <button
-                    className="flex items-center gap-2 text-left flex-1 min-w-0"
-                    onClick={() => toggleSpec(s.spec_id)}
-                  >
-                    <span className="font-semibold text-sm truncate">{humanize(s.report_type)} · v{s.version}</span>
-                    <Badge status={s.status} />
-                    <span className="text-xs text-plum/50">{s.sections.length} sections · {s.kpi_definitions.length} KPIs</span>
-                  </button>
-                  {s.status === "draft" && (
-                    <Button size="sm" disabled={approving === s.spec_id} onClick={() => onApprove(s.spec_id)}>
-                      {approving === s.spec_id ? "Approving…" : "Approve"}
-                    </Button>
-                  )}
-                </div>
-                {openSpecId === s.spec_id && openSpec && openSpec.spec_id === s.spec_id && (
-                  <div className="px-3 pb-3 space-y-3 border-t border-violet/10 pt-2">
-                    {openSpec.methodology_notes && (
-                      <p className="text-xs text-plum/65">{openSpec.methodology_notes}</p>
-                    )}
-                    {openSpec.sections.length > 0 && (
-                      <table className="w-full text-xs text-plum">
-                        <thead>
-                          <tr className="text-left text-plum/50">
-                            <th className="py-1 pr-2 font-medium">Section</th>
-                            <th className="py-1 pr-2 font-medium">Render</th>
-                            <th className="py-1 pr-2 font-medium">Required</th>
-                            <th className="py-1 pr-2 font-medium">Handler</th>
-                            <th className="py-1 pr-2 font-medium">Repeat over</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {openSpec.sections.map((sec, i) => (
-                            <tr key={i} className="border-t border-violet/10">
-                              <td className="py-1 pr-2">{sec.name}</td>
-                              <td className="py-1 pr-2">{sec.render_mode}</td>
-                              <td className="py-1 pr-2">{sec.required ? "Yes" : "No"}</td>
-                              <td className="py-1 pr-2">{sec.handler_id || "—"}</td>
-                              <td className="py-1 pr-2">{sec.repeat_over || "—"}</td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    )}
-                    {openSpec.kpi_definitions.length > 0 && (
-                      <table className="w-full text-xs text-plum">
-                        <thead>
-                          <tr className="text-left text-plum/50">
-                            <th className="py-1 pr-2 font-medium">KPI</th>
-                            <th className="py-1 pr-2 font-medium">Formula</th>
-                            <th className="py-1 pr-2 font-medium">Eligibility</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {openSpec.kpi_definitions.map((k, i) => (
-                            <tr key={i} className="border-t border-violet/10">
-                              <td className="py-1 pr-2">{k.name}</td>
-                              <td className="py-1 pr-2">{k.formula}</td>
-                              <td className="py-1 pr-2">{k.eligibility_rule || "—"}</td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    )}
-                  </div>
-                )}
-              </div>
+              <SpecRow
+                key={s.spec_id}
+                spec={s}
+                open={openSpecId === s.spec_id}
+                detail={openSpec?.spec_id === s.spec_id ? openSpec : null}
+                onToggle={() => toggleSpec(s.spec_id)}
+                onApprove={() => onApprove(s.spec_id)}
+                approving={busy === s.spec_id}
+              />
             ))}
           </div>
-        )}
+        ))}
       </Card>
     </div>
   );

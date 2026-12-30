@@ -1,15 +1,18 @@
 import { useEffect, useState } from "react";
 import PageHeader from "../components/PageHeader.jsx";
+import Alert from "../components/Alert.jsx";
 import Card from "../components/Card.jsx";
 import DataTable from "../components/DataTable.jsx";
-import Button from "../components/Button.jsx";
-import LoadingSpinner from "../components/LoadingSpinner.jsx";
+import DateTime from "../components/DateTime.jsx";
+import Pagination from "../components/Pagination.jsx";
+import PlatformTag from "../components/PlatformTag.jsx";
+import { SearchInput, Select } from "../components/inputs.jsx";
 import { listRecords } from "../api/records.js";
-import { ECOMMERCE_PLATFORMS, SOCIAL_PLATFORMS } from "../api/platforms.js";
+import { ECOMMERCE_PLATFORMS, NEWS_PLATFORMS, SOCIAL_PLATFORMS } from "../api/platforms.js";
+import { platformLabel } from "../lib/labels.js";
+import { useDebouncedValue } from "../lib/useDebouncedValue.js";
 
-const PLATFORMS = ["all", ...ECOMMERCE_PLATFORMS, ...SOCIAL_PLATFORMS];
-const PAGE_SIZE = 20;
-
+const PLATFORMS = [...ECOMMERCE_PLATFORMS, ...SOCIAL_PLATFORMS, ...NEWS_PLATFORMS];
 const CURRENCY_SYMBOLS = { USD: "$", INR: "₹", EUR: "€", GBP: "£", JPY: "¥" };
 
 function money(n, currency) {
@@ -18,104 +21,100 @@ function money(n, currency) {
   return `${symbol}${Number(n).toLocaleString()}`;
 }
 
+const COLUMNS = [
+  { key: "product", label: "Product", className: "max-w-[280px] font-medium" },
+  { key: "platform", label: "Platform", render: (r) => <PlatformTag platform={r.platform} /> },
+  { key: "seller", label: "Seller", className: "max-w-[200px]" },
+  { key: "price", label: "Price", align: "right", render: (r) => money(r.price, r.currency) },
+  { key: "mrp", label: "MRP", align: "right", render: (r) => money(r.mrp, r.currency) },
+  {
+    key: "discount_percentage", label: "Discount", align: "right",
+    render: (r) => (r.discount_percentage != null ? `${r.discount_percentage}%` : "—"),
+  },
+  { key: "variants", label: "Variants", align: "right" },
+  { key: "reviews", label: "Reviews", align: "right", render: (r) => r.reviews?.toLocaleString() ?? "—" },
+  { key: "date", label: "Collected", render: (r) => <DateTime value={r.date} /> },
+];
+
 export default function DataExplorer() {
   const [query, setQuery] = useState("");
   const [platform, setPlatform] = useState("all");
-  const [skip, setSkip] = useState(0);
-  const [data, setData] = useState({ records: [], total: 0 });
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(25);
+  const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  // One request when typing pauses, not one per key press.
+  const q = useDebouncedValue(query.trim());
+
+  useEffect(() => { setPage(1); }, [q]);
 
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
     setError(null);
-    listRecords({ platform, q: query || undefined, limit: PAGE_SIZE, skip })
-      .then((res) => {
-        if (!cancelled) setData(res);
-      })
-      .catch((err) => {
-        if (!cancelled) setError(err.message);
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [platform, query, skip]);
+    listRecords({ platform, q: q || undefined, limit: pageSize, skip: (page - 1) * pageSize })
+      .then((res) => !cancelled && setData(res))
+      .catch((err) => !cancelled && setError(err.message))
+      .finally(() => !cancelled && setLoading(false));
+    return () => { cancelled = true; };
+  }, [platform, q, page, pageSize]);
 
-  const rows = data.records || [];
-  const total = data.total || 0;
+  const total = data?.total || 0;
+  const filtered = q !== "" || platform !== "all";
 
   return (
     <div>
-      <PageHeader title="Data Explorer" breadcrumb="Workspace / Data Explorer" />
+      <PageHeader title="Data Explorer" description="Browse, search and filter the records you have collected." />
 
-      <Card title="Collected records" subtitle="Browse, search and filter extracted product data">
-        <div className="flex gap-2.5 mb-3">
-          <input
-            type="text"
-            placeholder="Search product name…"
+      <Card>
+        <div className="flex flex-wrap gap-2 mb-4">
+          <SearchInput
             value={query}
-            onChange={(e) => {
-              setSkip(0);
-              setQuery(e.target.value);
-            }}
-            className="flex-1 rounded-lg border border-violet/25 bg-white px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-violet/40"
+            onChange={setQuery}
+            label="Search records"
+            placeholder="Search by product name or post title, e.g. LG air conditioner"
+            className="flex-1 min-w-[220px]"
           />
-          <select
+          <Select
             value={platform}
             onChange={(e) => {
-              setSkip(0);
+              setPage(1);
               setPlatform(e.target.value);
             }}
-            className="rounded-lg border border-violet/25 bg-white px-3 py-1.5 text-sm capitalize focus:outline-none focus:ring-2 focus:ring-violet/40"
+            aria-label="Filter by platform"
+            className="w-auto"
           >
-            {PLATFORMS.map((p) => (
-              <option key={p} value={p} className="capitalize">
-                {p === "all" ? "All platforms" : p}
-              </option>
-            ))}
-          </select>
+            <option value="all">All platforms</option>
+            {PLATFORMS.map((p) => <option key={p} value={p}>{platformLabel(p)}</option>)}
+          </Select>
         </div>
 
-        {error && <p className="text-sm text-coral mb-3">Could not load records: {error}</p>}
-        {loading ? (
-          <LoadingSpinner label="Loading records…" />
-        ) : (
+        {error && <Alert tone="error" className="mb-4">Could not load records: {error}</Alert>}
+        {(data || !error) && (
           <DataTable
-            keyField="id"
-            emptyMessage="No records yet. Records appear here once a job that writes to MongoDB (the default for jobs started from New Extraction) finishes."
-            columns={[
-              { key: "product", label: "Product" },
-              { key: "platform", label: "Platform", render: (r) => <span className="capitalize">{r.platform || "—"}</span> },
-              { key: "seller", label: "Seller" },
-              { key: "price", label: "Price", render: (r) => money(r.price, r.currency) },
-              { key: "mrp", label: "MRP", render: (r) => money(r.mrp, r.currency) },
-              { key: "discount_percentage", label: "Discount", render: (r) => (r.discount_percentage != null ? `${r.discount_percentage}%` : "—") },
-              { key: "variants", label: "Variants" },
-              { key: "reviews", label: "Reviews" },
-              { key: "date", label: "Collected" },
-            ]}
-            rows={rows}
+            loading={!data}
+            stale={loading && Boolean(data)}
+            emptyMessage={
+              filtered
+                ? "No records match this search."
+                : "No records yet. Records appear here once a job started from New Extraction finishes."
+            }
+            columns={COLUMNS}
+            rows={data?.records}
           />
         )}
-
-        {!loading && total > PAGE_SIZE && (
-          <div className="flex items-center justify-between mt-3">
-            <p className="text-xs text-plum/50">
-              {skip + 1}–{Math.min(skip + PAGE_SIZE, total)} of {total}
-            </p>
-            <div className="flex gap-2">
-              <Button variant="secondary" disabled={skip === 0} onClick={() => setSkip(Math.max(0, skip - PAGE_SIZE))}>
-                Previous
-              </Button>
-              <Button variant="secondary" disabled={skip + PAGE_SIZE >= total} onClick={() => setSkip(skip + PAGE_SIZE)}>
-                Next
-              </Button>
-            </div>
-          </div>
+        {total > 0 && (
+          <Pagination
+            page={page}
+            pageSize={pageSize}
+            total={total}
+            onPageChange={setPage}
+            onPageSizeChange={(n) => {
+              setPage(1);
+              setPageSize(n);
+            }}
+          />
         )}
       </Card>
     </div>

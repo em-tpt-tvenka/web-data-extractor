@@ -10,12 +10,13 @@ caller; files are streamed through the download endpoints only.
 
 from __future__ import annotations
 
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Annotated
 
 from fastapi import APIRouter, Body, Query, status
 from fastapi.responses import FileResponse
 
+from app.core.config import settings
 from app.core.exceptions import (
     ArtifactNotFoundError,
     ReportNotFoundError,
@@ -451,12 +452,27 @@ async def regenerate_report(report_id: str) -> ReportResponse:
     return _to_response(await _report_service.regenerate(report_id))
 
 
+def _local_artifact(report_id: str, stored: str | None) -> Path | None:
+    """This machine's file for a stored artifact path. A Docker worker records
+    its own path (``/app/local_data/reports/<id>/report.pdf``) for a file that
+    a natively running API sees under its own report_export_dir, and vice
+    versa (same idea as app/orchestrator/export_files.resolve_export)."""
+    if not stored:
+        return None
+    path = Path(stored)
+    if path.is_file():
+        return path
+    path = Path(settings.report_export_dir) / report_id / PurePosixPath(stored.replace("\\", "/")).name
+    return path if path.is_file() else None
+
+
 async def _download(report_id: str, file_type: str, media_type: str, filename: str):
     await _load_report(report_id)
     art = await _artifacts.get_by_type(report_id, file_type)
-    if art is None or not art.get("path") or not Path(art["path"]).exists():
+    path = _local_artifact(report_id, art.get("path")) if art else None
+    if path is None:
         raise ArtifactNotFoundError(f"{file_type} artifact not available for '{report_id}'")
-    return FileResponse(art["path"], media_type=media_type, filename=filename)
+    return FileResponse(path, media_type=media_type, filename=filename)
 
 
 @router.get("/{report_id}/download/pdf")

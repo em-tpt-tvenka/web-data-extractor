@@ -1,27 +1,53 @@
 import Button from "./Button.jsx";
 
-/** A numbered step indicator ("Step N of total") plus Back/Next controls.
- * Holds no state of its own -- the parent page owns the current step and
- * passes callbacks. `nextLabel`/`nextDisabled` let the last step read
- * "Generate report" instead of "Next". */
-export default function WizardSteps({ step, total, title, onBack, onNext, nextLabel, nextDisabled, nextBusy }) {
+/** Step indicator, the current step's content (`children`) and Back/Next.
+ * Holds no state: the parent page owns `step` (1-based). A finished step can
+ * be clicked to go back to it. */
+export default function WizardSteps({ steps, step, onStepChange, onFinish, finishLabel, busy, nextDisabled, children }) {
+  const last = step === steps.length;
   return (
-    <div className="flex items-center justify-between mb-3">
-      <div>
-        <p className="text-xs font-semibold uppercase tracking-wide text-plum/50">
-          Step {step} of {total}
-        </p>
-        <h4 className="text-base font-semibold text-plum mt-0.5">{title}</h4>
-      </div>
-      <div className="flex gap-2">
-        {step > 1 && (
-          <Button variant="secondary" onClick={onBack}>
-            Back
+    <div>
+      <ol className="flex items-center gap-1.5 mb-5 overflow-x-auto pb-1">
+        {steps.map((title, i) => {
+          const n = i + 1;
+          const done = n < step;
+          const current = n === step;
+          return (
+            <li key={title} className="flex items-center gap-1.5 flex-1 last:flex-none">
+              <button
+                type="button"
+                disabled={!done}
+                onClick={() => onStepChange(n)}
+                aria-current={current ? "step" : undefined}
+                className="flex items-center gap-2 rounded-lg px-1 py-1 enabled:hover:bg-violet-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-violet-500"
+              >
+                <span
+                  className={`flex items-center justify-center w-6 h-6 rounded-full text-xs font-bold shrink-0 ${
+                    current ? "bg-violet-600 text-white" : done ? "bg-violet/30 text-violet-700" : "bg-lavender text-muted"
+                  }`}
+                >
+                  {done ? "✓" : n}
+                </span>
+                <span className={`text-xs whitespace-nowrap ${current ? "font-semibold text-plum" : "text-muted hidden xl:inline"}`}>
+                  {title}
+                </span>
+              </button>
+              {n < steps.length && <span className="h-px flex-1 min-w-[0.75rem] bg-violet/30" aria-hidden="true" />}
+            </li>
+          );
+        })}
+      </ol>
+
+      {children}
+
+      <div className="flex items-center justify-between gap-2 mt-5 pt-4 border-t border-violet/15">
+        <p className="text-xs text-muted">Step {step} of {steps.length}</p>
+        <div className="flex gap-2">
+          {step > 1 && <Button variant="secondary" disabled={busy} onClick={() => onStepChange(step - 1)}>Back</Button>}
+          <Button disabled={nextDisabled || busy} onClick={last ? onFinish : () => onStepChange(step + 1)}>
+            {busy ? "Working…" : last ? finishLabel : "Next"}
           </Button>
-        )}
-        <Button onClick={onNext} disabled={nextDisabled || nextBusy}>
-          {nextBusy ? "Working…" : nextLabel || (step < total ? "Next" : "Finish")}
-        </Button>
+        </div>
       </div>
     </div>
   );

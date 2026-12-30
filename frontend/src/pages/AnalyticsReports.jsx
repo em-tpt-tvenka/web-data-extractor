@@ -1,35 +1,58 @@
-import { useEffect, useMemo, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
 import PageHeader from "../components/PageHeader.jsx";
+import Alert from "../components/Alert.jsx";
 import Card from "../components/Card.jsx";
 import Button from "../components/Button.jsx";
 import Badge from "../components/Badge.jsx";
 import DataTable from "../components/DataTable.jsx";
+import DateTime from "../components/DateTime.jsx";
+import DownloadButton from "../components/DownloadButton.jsx";
 import LoadingSpinner from "../components/LoadingSpinner.jsx";
 import WizardSteps from "../components/WizardSteps.jsx";
 import MultiSelectPicker from "../components/MultiSelectPicker.jsx";
 import ModuleSectionGroups from "../components/ModuleSectionGroups.jsx";
+import ReportMetricsModal from "../components/ReportMetricsModal.jsx";
 import ReportSectionsModal from "../components/ReportSectionsModal.jsx";
 import AddModuleModal from "../components/AddModuleModal.jsx";
 import { PlusCircleIcon } from "../components/icons.jsx";
-import { formatIST } from "../lib/formatTime.js";
+import { CheckboxChips, Field, Select } from "../components/inputs.jsx";
+import { humanize, platformLabel } from "../lib/labels.js";
+import { usePolledState, usePolling } from "../lib/usePolling.js";
 import {
   getReportConfigSchema,
   getReportScopeOptions,
   createReport,
   listReports,
-  getReportMetrics,
   pdfDownloadUrl,
   excelDownloadUrl,
   pptxDownloadUrl,
 } from "../api/reports.js";
 import { ECOMMERCE_PLATFORMS, SOCIAL_PLATFORMS } from "../api/platforms.js";
 
-const AVAILABLE_FORMATS = ["pdf", "pptx", "xlsx"];
-const DEFAULT_FORMATS = ["pdf", "pptx"];
-const TOTAL_STEPS = 6;
+const FORMATS = [
+  { value: "pdf", label: "PDF" },
+  { value: "pptx", label: "PowerPoint" },
+  { value: "xlsx", label: "Excel" },
+];
+const STEPS = ["Report type", "Scope", "Modules", "Data source", "Formats", "Review"];
 
-function humanize(value) {
-  return (value || "").replaceAll("_", " ").replace(/\b\w/g, (c) => c.toUpperCase());
+// The API returns statuses in upper case ("COMPLETED").
+const FINISHED = new Set(["completed", "partially_completed", "failed", "cancelled"]);
+const isFinished = (report) => FINISHED.has((report.status || "").toLowerCase());
+
+const DOWNLOADS = [
+  { key: "pdf", label: "PDF", url: pdfDownloadUrl },
+  { key: "excel", label: "Excel", url: excelDownloadUrl },
+  { key: "pptx", label: "PPT", url: pptxDownloadUrl },
+];
+
+function statusDetail(r) {
+  const items = [];
+  if (r.error) items.push({ label: "error", text: r.error });
+  for (const [section, reason] of Object.entries(r.unsupported_sections || {})) {
+    items.push({ label: section.replaceAll("_", " "), text: reason });
+  }
+  return items.length ? items : undefined;
 }
 
 // Modules (each with its sections) usable by a report type. Everything --
@@ -57,14 +80,15 @@ export default function AnalyticsReports() {
   const [products, setProducts] = useState([]);
   const [sellers, setSellers] = useState([]);
   const [sections, setSections] = useState([]);
-  const [collectionStrategy, setCollectionStrategy] = useState("existing");
-  const [outputFormats, setOutputFormats] = useState(DEFAULT_FORMATS);
+  const [outputFormats, setOutputFormats] = useState(["pdf", "pptx"]);
 
   const [generating, setGenerating] = useState(false);
   const [error, setError] = useState(null);
   const [submitted, setSubmitted] = useState(false);
-  const [reports, setReports] = useState([]);
-  const [metricsByReport, setMetricsByReport] = useState({});
+  const [reports, setReports] = usePolledState(null);
+  const [reportsError, setReportsError] = useState(null);
+  const [downloadError, setDownloadError] = useState(null);
+  const [metricsReport, setMetricsReport] = useState(null);
   const [sectionsReportId, setSectionsReportId] = useState(null);
   const [catalogOpen, setCatalogOpen] = useState(false);
   // After "Add module": the new module (its section is opened) and a note
@@ -72,11 +96,14 @@ export default function AnalyticsReports() {
   const [revealSectionId, setRevealSectionId] = useState(null);
   const [addedNote, setAddedNote] = useState(null);
 
-  function refreshReports() {
-    listReports()
-      .then((r) => setReports(r.reports || []))
-      .catch(() => setReports([]));
-  }
+  const refreshReports = useCallback(async () => {
+    try {
+      setReports((await listReports()).reports || []);
+      setReportsError(null);
+    } catch (err) {
+      setReportsError(err.message);
+    }
+  }, [setReports]);
 
   useEffect(() => {
     getReportConfigSchema()
@@ -87,14 +114,10 @@ export default function AnalyticsReports() {
       .catch((err) => setSchemaError(err.message));
     getReportScopeOptions().then(setScopeOptions).catch(() => setScopeOptions(null));
     refreshReports();
-  }, []);
+  }, [refreshReports]);
 
-  useEffect(() => {
-    const unfinished = reports.filter((r) => r.status !== "completed" && r.status !== "failed");
-    if (!unfinished.length) return;
-    const t = setInterval(refreshReports, 4000);
-    return () => clearInterval(t);
-  }, [reports]);
+  // Only while a report is still being generated.
+  usePolling(refreshReports, 4000, { enabled: (reports || []).some((r) => !isFinished(r)), immediate: false });
 
   function handleReportTypeChange(value) {
     setReportType(value);
@@ -107,7 +130,7 @@ export default function AnalyticsReports() {
     const fromData = scopeOptions?.platforms || [];
     const fallback = [...ECOMMERCE_PLATFORMS, ...SOCIAL_PLATFORMS];
     const all = fromData.length ? fromData : fallback;
-    return all.map((p) => ({ value: p, label: humanize(p) }));
+    return all.map((p) => ({ value: p, label: platformLabel(p) }));
   }, [scopeOptions]);
 
   const brandOptions = useMemo(
@@ -141,15 +164,6 @@ export default function AnalyticsReports() {
     [allTypeSections]
   );
 
-  async function loadMetrics(reportId) {
-    try {
-      const m = await getReportMetrics(reportId);
-      setMetricsByReport((prev) => ({ ...prev, [reportId]: m }));
-    } catch {
-      // no summary metrics available yet for this report
-    }
-  }
-
   async function handleGenerate() {
     setGenerating(true);
     setError(null);
@@ -179,61 +193,51 @@ export default function AnalyticsReports() {
     setStep(1);
   }
 
-  function toggleFormat(fmt) {
-    setOutputFormats((prev) => (prev.includes(fmt) ? prev.filter((f) => f !== fmt) : [...prev, fmt]));
-  }
-
   const isPricing = schema?.report_type_domains?.[reportType] === "pricing";
 
   return (
     <div>
-      <PageHeader title="Analytics & Reports" breadcrumb="Workspace / Analytics & Reports" />
+      <PageHeader title="Analytics & Reports" description="Turn collected data into PDF, PowerPoint and Excel reports." />
 
       <Card title="Create a new report" className="mb-4">
         {schemaError && !schema ? (
-          <p className="text-sm text-coral py-3">Could not load report options: {schemaError}</p>
+          <Alert tone="error">Could not load report options: {schemaError}</Alert>
         ) : !schema ? (
           <LoadingSpinner label="Loading report options…" />
         ) : submitted ? (
-          <div className="py-3">
-            <p className="text-sm text-plum mb-2.5">
-              Report queued. It will appear in "Generated reports" below once processing finishes.
-            </p>
-            <Button onClick={startAnother}>Create another report</Button>
-          </div>
+          <Alert tone="success" action={<Button size="sm" onClick={startAnother}>Create another report</Button>}>
+            Report queued. It appears under "Generated reports" below, and is ready to download once it is completed.
+          </Alert>
         ) : (
-          <>
+          <WizardSteps
+            steps={STEPS}
+            step={step}
+            onStepChange={setStep}
+            onFinish={handleGenerate}
+            finishLabel="Generate report"
+            busy={generating}
+            nextDisabled={step >= 5 && outputFormats.length === 0}
+          >
             {step === 1 && (
               <>
-                <WizardSteps
-                  step={1} total={TOTAL_STEPS} title="Report category"
-                  onNext={() => setStep(2)}
-                />
-                <label className="block text-sm font-medium text-plum mb-1">Report type</label>
-                <select
-                  value={reportType}
-                  onChange={(e) => handleReportTypeChange(e.target.value)}
-                  className="w-full rounded-lg border border-violet/25 bg-white px-3 py-1.5 text-sm"
+                <Field
+                  label="Report type"
+                  htmlFor="report-type"
+                  className="max-w-xl"
+                  hint={isPricing
+                    ? "Compares price, discount, availability and seller data across platforms. It does not include review or sentiment analytics."
+                    : "Review and sentiment analytics across marketplace reviews."}
                 >
-                  {schema.report_types.map((t) => (
-                    <option key={t} value={t}>{humanize(t)}</option>
-                  ))}
-                </select>
-                <p className="text-xs text-plum/50 mt-2">
-                  {isPricing
-                    ? "Compares price, discount, availability and seller data across platforms -- not review/sentiment analytics."
-                    : "Review/sentiment analytics across marketplace reviews."}
-                </p>
+                  <Select id="report-type" value={reportType} onChange={(e) => handleReportTypeChange(e.target.value)}>
+                    {schema.report_types.map((t) => <option key={t} value={t}>{humanize(t)}</option>)}
+                  </Select>
+                </Field>
               </>
             )}
 
             {step === 2 && (
               <>
-                <WizardSteps
-                  step={2} total={TOTAL_STEPS} title="Analysis scope"
-                  onBack={() => setStep(1)} onNext={() => setStep(3)}
-                />
-                <p className="text-xs text-plum/50 mb-4">
+                <p className="text-xs text-muted mb-4">
                   Leave a field empty to include everything currently stored for that dimension.
                 </p>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-x-5">
@@ -242,11 +246,6 @@ export default function AnalyticsReports() {
                   <MultiSelectPicker label="Platforms" options={platformOptions} value={platforms} onChange={setPlatforms} selectedFirst />
                   <MultiSelectPicker label="Sellers" options={sellerOptions} value={sellers} onChange={setSellers} previewLimit={10} selectedFirst />
                 </div>
-                {!scopeOptions?.products?.length && (
-                  <p className="text-xs text-plum/40 mt-1">
-                    Categories: {categoryOptions.length ? null : "none scraped yet."}
-                  </p>
-                )}
                 {categoryOptions.length > 0 && (
                   <MultiSelectPicker label="Categories" options={categoryOptions} value={categories} onChange={setCategories} previewLimit={10} selectedFirst />
                 )}
@@ -255,17 +254,13 @@ export default function AnalyticsReports() {
 
             {step === 3 && (
               <>
-                <WizardSteps
-                  step={3} total={TOTAL_STEPS} title="Analysis modules"
-                  onBack={() => setStep(2)} onNext={() => setStep(4)}
-                />
                 <div className="mb-3">
                   <div className="flex items-end justify-between gap-3 mb-1">
                     <div>
-                      <label className="block text-sm font-medium text-plum">
+                      <p className="text-sm font-medium text-plum">
                         {isPricing ? "Pricing / availability / seller sections" : "Report sections"}
-                      </label>
-                      <p className="text-xs text-plum/50">
+                      </p>
+                      <p className="text-xs text-muted">
                         Open a category to see its sections. Tick a category to include all of its sections,
                         then untick any you don't want, or Add module to create the analysis you need.
                       </p>
@@ -278,7 +273,7 @@ export default function AnalyticsReports() {
                   </div>
 
                   {allTypeSections.length === 0 ? (
-                    <p className="text-xs text-plum/40 px-1 py-2">
+                    <p className="text-xs text-muted px-1 py-2">
                       No sections are configured for this report type.
                     </p>
                   ) : (
@@ -291,7 +286,7 @@ export default function AnalyticsReports() {
                   )}
                   {addedNote && <p className="text-xs text-emerald-700 mt-1.5">{addedNote}</p>}
 
-                  <p className="text-xs text-plum/50 mt-1.5">
+                  <p className="text-xs text-muted mt-1.5">
                     {sections.length
                       ? `${sections.length} selected`
                       : "None selected: the core sections will be used."}
@@ -324,100 +319,70 @@ export default function AnalyticsReports() {
 
             {step === 4 && (
               <>
-                <WizardSteps
-                  step={4} total={TOTAL_STEPS} title="Data collection strategy"
-                  onBack={() => setStep(3)} onNext={() => setStep(5)}
-                />
-                <div className="space-y-2">
-                  <label className="flex items-center gap-2 text-sm font-medium text-plum">
-                    <input type="radio" checked={collectionStrategy === "existing"}
-                           onChange={() => setCollectionStrategy("existing")} className="accent-violet" />
+                <div className="space-y-2 max-w-xl">
+                  <label className="flex items-center gap-3 p-3 rounded-xl border border-violet-500 bg-violet-50 text-sm font-medium text-plum">
+                    <input type="radio" checked readOnly className="accent-violet-600" />
                     Use existing data
                   </label>
-                  <label className="flex items-center gap-2 text-sm font-medium text-plum/40 cursor-not-allowed">
-                    <input type="radio" disabled className="accent-violet" />
-                    Refresh scraped data before generating <Badge>Coming soon</Badge>
-                  </label>
-                  <label className="flex items-center gap-2 text-sm font-medium text-plum/40 cursor-not-allowed">
-                    <input type="radio" disabled className="accent-violet" />
-                    Fill missing data only <Badge>Coming soon</Badge>
-                  </label>
-                </div>
-              </>
-            )}
-
-            {step === 5 && (
-              <>
-                <WizardSteps
-                  step={5} total={TOTAL_STEPS} title="Output formats"
-                  onBack={() => setStep(4)} onNext={() => setStep(6)}
-                />
-                <div className="flex gap-4">
-                  {AVAILABLE_FORMATS.map((fmt) => (
-                    <label key={fmt} className="flex items-center gap-2 text-sm font-medium uppercase">
-                      <input
-                        type="checkbox"
-                        className="accent-violet"
-                        checked={outputFormats.includes(fmt)}
-                        onChange={() => toggleFormat(fmt)}
-                      />
-                      {fmt}
+                  {["Refresh scraped data before generating", "Fill missing data only"].map((label) => (
+                    <label key={label} className="flex items-center gap-3 p-3 rounded-xl border border-violet/20 text-sm text-muted cursor-not-allowed">
+                      <input type="radio" disabled />
+                      <span className="flex-1">{label}</span>
+                      <Badge>Coming soon</Badge>
                     </label>
                   ))}
                 </div>
               </>
             )}
 
-            {step === 6 && (
+            {step === 5 && (
               <>
-                <WizardSteps
-                  step={6} total={TOTAL_STEPS} title="Review & generate"
-                  onBack={() => setStep(5)} onNext={handleGenerate}
-                  nextLabel="Generate report" nextBusy={generating}
-                />
-                <ul className="text-sm text-plum/80 space-y-1 mb-3">
-                  <li><b>Report type:</b> {humanize(reportType)}</li>
-                  <li><b>Products:</b> {products.length || "all"}</li>
-                  <li><b>Brands:</b> {brands.length ? brands.join(", ") : "all"}</li>
-                  <li><b>Platforms:</b> {platforms.length ? platforms.join(", ") : "all"}</li>
-                  <li><b>Sellers:</b> {sellers.length || "all"}</li>
-                  <li>
-                    <b>Sections:</b>{" "}
-                    {sections.map((id) => sectionById[id]?.name || id).join(", ") ||
-                      "core sections (none selected)"}
-                  </li>
-                  <li><b>Data collection:</b> Use existing data</li>
-                  <li><b>Output formats:</b> {outputFormats.join(", ").toUpperCase()}</li>
-                </ul>
-                {error && <p className="text-sm text-coral mb-3">{error}</p>}
+                <CheckboxChips label="Output formats" options={FORMATS} value={outputFormats} onChange={setOutputFormats} />
+                {outputFormats.length === 0 && <p className="text-xs text-coral-600 mt-2">Choose at least one format.</p>}
               </>
             )}
-          </>
+
+            {step === 6 && (
+              <>
+                <dl className="grid grid-cols-1 sm:grid-cols-[150px_1fr] gap-x-4 gap-y-2 text-sm">
+                  {[
+                    ["Report type", humanize(reportType)],
+                    ["Products", products.length || "All"],
+                    ["Brands", brands.join(", ") || "All"],
+                    ["Platforms", platforms.map(platformLabel).join(", ") || "All"],
+                    ["Sellers", sellers.length || "All"],
+                    ["Categories", categories.join(", ") || "All"],
+                    ["Sections", sections.map((id) => sectionById[id]?.name || id).join(", ") || "Core sections (none selected)"],
+                    ["Data source", "Existing data"],
+                    ["Output formats", FORMATS.filter((f) => outputFormats.includes(f.value)).map((f) => f.label).join(", ")],
+                  ].map(([label, value]) => (
+                    <Fragment key={label}>
+                      <dt className="text-muted">{label}</dt>
+                      <dd className="text-plum font-medium mb-1 sm:mb-0">{value}</dd>
+                    </Fragment>
+                  ))}
+                </dl>
+                {error && <Alert tone="error" className="mt-4">Could not start the report: {error}</Alert>}
+              </>
+            )}
+          </WizardSteps>
         )}
       </Card>
 
       <Card title="Generated reports">
-        <DataTable
+        {reportsError && <Alert tone="error" className="mb-3">Could not load reports: {reportsError}</Alert>}
+        {downloadError && <Alert tone="error" className="mb-3">Could not download the file: {downloadError}</Alert>}
+        {(reports || !reportsError) && <DataTable
           keyField="report_id"
+          loading={!reports}
+          paginate={10}
           emptyMessage="No reports generated yet."
           columns={[
             { key: "report_type", label: "Type", render: (r) => <span>{humanize(r.report_type)}</span> },
             {
               key: "status",
               label: "Status",
-              render: (r) => {
-                const items = [];
-                if (r.error) items.push({ label: "error", text: r.error });
-                if (r.unsupported_sections && Object.keys(r.unsupported_sections).length) {
-                  items.push(
-                    ...Object.entries(r.unsupported_sections).map(([section, reason]) => ({
-                      label: section.replaceAll("_", " "),
-                      text: reason,
-                    }))
-                  );
-                }
-                return <Badge status={r.status} title={items.length ? items : undefined} />;
-              },
+              render: (r) => <Badge status={r.status} title={statusDetail(r)} />,
             },
             {
               key: "include_sections",
@@ -426,7 +391,7 @@ export default function AnalyticsReports() {
                 <span className="text-xs">
                   {(r.include_sections || []).length}
                   {r.sections_updated_at && r.completed_at && r.sections_updated_at > r.completed_at && (
-                    <span className="block text-coral">changed — regenerate</span>
+                    <span className="block text-coral-600">changed — regenerate</span>
                   )}
                 </span>
               ),
@@ -435,40 +400,24 @@ export default function AnalyticsReports() {
             {
               key: "created_at",
               label: "Created",
-              render: (r) => formatIST(r.created_at),
+              render: (r) => <DateTime value={r.created_at} />,
             },
             {
               key: "actions",
               label: "",
               render: (r) => (
-                <div className="flex gap-2 flex-wrap">
-                  {r.artifacts?.pdf && (
-                    <a href={pdfDownloadUrl(r.report_id)} target="_blank" rel="noreferrer">
-                      <Button variant="secondary">PDF</Button>
-                    </a>
-                  )}
-                  {r.artifacts?.excel && (
-                    <a href={excelDownloadUrl(r.report_id)} target="_blank" rel="noreferrer">
-                      <Button variant="secondary">Excel</Button>
-                    </a>
-                  )}
-                  {r.artifacts?.pptx && (
-                    <a href={pptxDownloadUrl(r.report_id)} target="_blank" rel="noreferrer">
-                      <Button variant="secondary">PPT</Button>
-                    </a>
-                  )}
-                  <Button variant="ghost" onClick={() => setSectionsReportId(r.report_id)}>
-                    Sections
-                  </Button>
-                  <Button variant="ghost" onClick={() => loadMetrics(r.report_id)}>
-                    Metrics
-                  </Button>
+                <div className="flex gap-1.5 justify-end">
+                  {DOWNLOADS.filter((f) => r.artifacts?.[f.key]).map((f) => (
+                    <DownloadButton key={f.key} url={f.url(r.report_id)} onError={setDownloadError}>{f.label}</DownloadButton>
+                  ))}
+                  <Button size="sm" variant="ghost" onClick={() => setSectionsReportId(r.report_id)}>Sections</Button>
+                  <Button size="sm" variant="ghost" onClick={() => setMetricsReport(r)}>Metrics</Button>
                 </div>
               ),
             },
           ]}
           rows={reports}
-        />
+        />}
       </Card>
 
       {sectionsReportId && (
@@ -479,13 +428,7 @@ export default function AnalyticsReports() {
         />
       )}
 
-      {Object.entries(metricsByReport).map(([reportId, metrics]) => (
-        <Card key={reportId} title={`Metrics — ${reportId}`} className="mt-4">
-          <pre className="text-xs bg-lilac/50 rounded-xl p-3 overflow-x-auto">
-            {JSON.stringify(metrics, null, 2)}
-          </pre>
-        </Card>
-      ))}
+      {metricsReport && <ReportMetricsModal report={metricsReport} onClose={() => setMetricsReport(null)} />}
     </div>
   );
 }

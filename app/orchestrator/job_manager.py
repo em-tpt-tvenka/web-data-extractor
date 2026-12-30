@@ -191,10 +191,31 @@ class JobManager:
                 error="cancelled before it started running",
             )
             _log.info("event=job_cancelled_before_start job_id=%s", job_id)
+        elif status is JobStatus.running and self._is_orphaned(doc):
+            # No heartbeat within the timeout: no worker is driving this job
+            # (worker killed, Redis/Mongo restarted under it), so nobody would
+            # ever observe the cooperative flag -- finish it here instead.
+            await request_cancel(job_id)  # in case a slow worker is still alive
+            await self.jobs.mark_status(
+                job_id, JobStatus.cancelled, finished_at=datetime.now(timezone.utc),
+                error="cancelled: no worker was running this job (no heartbeat)",
+            )
+            _log.info("event=job_cancelled_orphaned job_id=%s", job_id)
         else:
             await request_cancel(job_id)
             _log.info("event=job_cancel_requested job_id=%s", job_id)
         return await self.get_job(job_id)
+
+    @staticmethod
+    def _is_orphaned(doc: dict) -> bool:
+        """Same staleness rule recovery.recover_stuck_jobs uses: last
+        heartbeat (or started_at if none was ever written) older than
+        settings.job_heartbeat_timeout_minutes."""
+        from app.orchestrator.recovery import age_minutes  # noqa: PLC0415  (avoids import cycle)
+
+        heartbeat_age = age_minutes(doc.get("last_heartbeat_at"))
+        age = heartbeat_age if heartbeat_age is not None else age_minutes(doc.get("started_at"))
+        return age is not None and age >= settings.job_heartbeat_timeout_minutes
 
     @staticmethod
     def _dispatch(job_id: str) -> None:
