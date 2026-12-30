@@ -1,3 +1,5 @@
+import { toUTCDate } from "./formatTime.js";
+
 // Human-readable labels for app.captcha.models.InterventionType values,
 // written into CaptchaChallenge.challenge_type. Same pattern as Badge.jsx's
 // STATUS_LABELS. Falls back to the raw value (title-cased) for anything
@@ -20,7 +22,7 @@ export function interventionTypeLabel(value) {
 
 export function remainingTime(deadlineAt) {
   if (!deadlineAt) return null;
-  const ms = new Date(deadlineAt).getTime() - Date.now();
+  const ms = toUTCDate(deadlineAt).getTime() - Date.now();
   if (ms <= 0) return "expired";
   const minutes = Math.floor(ms / 60000);
   const seconds = Math.floor((ms % 60000) / 1000);

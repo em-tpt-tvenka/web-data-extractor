@@ -1,9 +1,13 @@
 import { useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import PageHeader from "../components/PageHeader.jsx";
+import Alert from "../components/Alert.jsx";
+import Badge from "../components/Badge.jsx";
 import Card from "../components/Card.jsx";
+import EmptyState from "../components/EmptyState.jsx";
 import LoadingSpinner from "../components/LoadingSpinner.jsx";
 import { getConfigSchema } from "../api/platforms.js";
+import { platformLabel } from "../lib/labels.js";
 
 const TYPE_LABELS = {
   boolean: "Yes / No",
@@ -26,33 +30,51 @@ function fieldConstraints(field) {
   return parts.join(" · ");
 }
 
+function OptionCard({ field }) {
+  const constraints = fieldConstraints(field);
+  return (
+    <div className="rounded-xl border border-violet/20 p-4">
+      <div className="flex items-start justify-between gap-2">
+        <span className="text-sm font-semibold text-plum">{field.label}</span>
+        <Badge>{TYPE_LABELS[field.type] || field.type}</Badge>
+      </div>
+      <code className="text-xs text-muted">{field.name}</code>
+      {field.description && <p className="text-sm text-plum/80 mt-1.5">{field.description}</p>}
+      {field.type === "enum" && field.options?.length > 0 && (
+        <div className="flex flex-wrap gap-1.5 mt-2">
+          {field.options.map((opt) => (
+            <span key={opt.value} className="text-xs px-2 py-0.5 rounded-md bg-lilac text-muted">{opt.label}</span>
+          ))}
+        </div>
+      )}
+      {constraints && <p className="text-xs text-muted mt-2">{constraints}</p>}
+    </div>
+  );
+}
+
 export default function PlatformDetail() {
   const { platform } = useParams();
   const [schema, setSchema] = useState(null);
   const [error, setError] = useState(null);
 
   useEffect(() => {
+    let cancelled = false;
     setSchema(null);
     setError(null);
     getConfigSchema(platform)
-      .then(setSchema)
-      .catch((err) => setError(err.message));
+      .then((s) => !cancelled && setSchema(s))
+      .catch((err) => !cancelled && setError(err.message));
+    return () => { cancelled = true; };
   }, [platform]);
 
   return (
     <div>
       <PageHeader
-        title={<span className="capitalize">{platform}</span>}
-        breadcrumb={
-          <>
-            <Link
-              to="/platforms"
-              className="inline-flex items-center gap-1 text-violet font-medium hover:text-plum hover:underline underline-offset-2"
-            >
-              <span aria-hidden="true">←</span> Workspace / Platforms
-            </Link>{" "}
-            / <span className="capitalize">{platform}</span>
-          </>
+        title={platformLabel(platform)}
+        back={
+          <Link to="/platforms" className="inline-block mb-1 text-sm text-violet-600 font-medium hover:underline underline-offset-2">
+            ← All platforms
+          </Link>
         }
       />
 
@@ -60,39 +82,12 @@ export default function PlatformDetail() {
         title="Configurable options"
         subtitle="These are the per-platform settings available when you start a New Extraction for this platform."
       >
-        {error && <p className="text-sm text-coral">Could not load this platform's options: {error}</p>}
+        {error && <Alert tone="error">Could not load this platform's options: {error}</Alert>}
         {!schema && !error && <LoadingSpinner label="Loading configuration…" />}
-        {schema && schema.fields.length === 0 && (
-          <p className="text-sm text-plum/50">This platform has no extra configurable options.</p>
-        )}
-        {schema && schema.fields.length > 0 && (
-          <div className="divide-y divide-violet/10">
-            {schema.fields.map((field) => (
-              <div key={field.name} className="py-4 first:pt-0 last:pb-0">
-                <div className="flex items-center gap-2 flex-wrap">
-                  <span className="font-semibold text-plum">{field.label}</span>
-                  <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-violet/15 text-plum">
-                    {TYPE_LABELS[field.type] || field.type}
-                  </span>
-                  <code className="text-xs text-plum/40">{field.name}</code>
-                </div>
-                {field.description && (
-                  <p className="text-sm text-plum/70 mt-1">{field.description}</p>
-                )}
-                {field.type === "enum" && field.options?.length > 0 && (
-                  <div className="flex flex-wrap gap-1.5 mt-2">
-                    {field.options.map((opt) => (
-                      <span key={opt.value} className="text-xs px-2 py-0.5 rounded-full bg-lilac/60 text-plum/70">
-                        {opt.label}
-                      </span>
-                    ))}
-                  </div>
-                )}
-                {fieldConstraints(field) && (
-                  <p className="text-xs text-plum/40 mt-1.5">{fieldConstraints(field)}</p>
-                )}
-              </div>
-            ))}
+        {schema?.fields.length === 0 && <EmptyState message="This platform has no extra configurable options." />}
+        {schema?.fields.length > 0 && (
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+            {schema.fields.map((field) => <OptionCard key={field.name} field={field} />)}
           </div>
         )}
       </Card>

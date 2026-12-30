@@ -13,6 +13,21 @@ from app.storage.database import get_db
 def _now() -> datetime:
     return datetime.now(timezone.utc)
 
+# Only what JobManager._to_list_item reads: a job document also holds its full
+# request, exports and progress state, which the list never shows.
+_LIST_FIELDS = {
+    "_id": 0,
+    **dict.fromkeys(
+        (
+            "job_id", "platform", "status", "created_at", "started_at", "finished_at",
+            "products_scraped", "records_written", "error", "execution_meta", "recovery_count",
+            "request.search.product",
+        ),
+        1,
+    ),
+}
+
+
 class JobRepository:
     @property
     def _col(self):
@@ -174,6 +189,7 @@ class JobRepository:
         if not settings.use_mongodb:
             docs = local_state.job_list()
         else:
-            docs = [doc async for doc in self._col.find({}, {"_id": 0})]
+            cursor = self._col.find({}, _LIST_FIELDS).sort("created_at", -1).limit(limit)
+            return [doc async for doc in cursor]
         docs.sort(key=lambda d: d.get("created_at") or "", reverse=True)
         return docs[:limit]

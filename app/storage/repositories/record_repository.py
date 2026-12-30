@@ -19,6 +19,19 @@ _log = get_logger("record_repository")
 # Chunked the same way ReviewSentimentRepository.upsert_many already batches.
 _BULK_CHUNK_SIZE = 500
 
+# Only what app/api/v1/records.py's _summarize reads. A full record embeds
+# every review/comment (thousands per YouTube video), so loading whole
+# documents just to show a table row made the Data Explorer slow.
+_SUMMARY_FIELDS = dict.fromkeys(
+    (
+        "source.platform", "source.collected_at", "source.published_at",
+        "content.title", "entities.products.product_name", "entities.retailer.retailer_name",
+        "author.display_name", "commercial.price", "metrics.total_reviews", "metrics.review_count",
+        "review_summary.total_reviews", "product_attributes.variant_details", "product_attributes.variants",
+    ),
+    1,
+)
+
 
 def _cap_youtube_comments(doc: dict[str, Any]) -> dict[str, Any]:
     """Keep a YouTube video document under MongoDB's 16 MB limit: embed at
@@ -105,7 +118,7 @@ class RecordRepository:
             ]
         total = await self._col.count_documents(query)
         cursor = (
-            self._col.find(query)
+            self._col.find(query, _SUMMARY_FIELDS)
             .sort("lifecycle.last_seen_at", -1)
             .skip(skip)
             .limit(limit)

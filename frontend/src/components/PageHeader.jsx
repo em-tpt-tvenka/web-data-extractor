@@ -1,9 +1,10 @@
-export default function PageHeader({ title, breadcrumb, actions }) {
+export default function PageHeader({ title, description, actions, back }) {
   return (
-    <div className="sticky top-0 z-10 bg-lilac flex items-start justify-between mb-4 pb-2">
+    <div className="flex flex-wrap items-end justify-between gap-3 mb-5">
       <div>
-        <h2 className="text-2xl font-bold text-plum">{title}</h2>
-        {breadcrumb && <p className="text-xs text-plum/50 mt-0.5">{breadcrumb}</p>}
+        {back}
+        <h2 className="text-2xl font-bold text-plum tracking-tight">{title}</h2>
+        {description && <p className="text-sm text-muted mt-1">{description}</p>}
       </div>
       {actions}
     </div>

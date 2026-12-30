@@ -17,7 +17,7 @@ const IST_TIME_ZONE = "Asia/Kolkata";
 // throughout), so a string with no zone designator is always UTC here;
 // appending "Z" (once) before parsing fixes the interpretation regardless
 // of the viewing machine's own OS timezone.
-function toUTCDate(iso) {
+export function toUTCDate(iso) {
   const withZone = /[Zz]$|[+-]\d{2}:?\d{2}$/.test(iso) ? iso : `${iso}Z`;
   return new Date(withZone);
 }
@@ -28,6 +28,22 @@ export function formatIST(iso) {
   const d = toUTCDate(iso);
   if (Number.isNaN(d.getTime())) return "—";
   return `${d.toLocaleString("en-IN", { timeZone: IST_TIME_ZONE })} IST`;
+}
+
+/** Elapsed time between two backend timestamps (``end`` missing = now),
+ * e.g. "45s", "3m 12s", "1h 04m", "2d 3h". "—" when ``start`` is missing. */
+export function formatDuration(startIso, endIso) {
+  if (!startIso) return "—";
+  const start = toUTCDate(startIso).getTime();
+  const end = endIso ? toUTCDate(endIso).getTime() : Date.now();
+  if (Number.isNaN(start) || Number.isNaN(end) || end < start) return "—";
+  const s = Math.floor((end - start) / 1000);
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ${String(s % 60).padStart(2, "0")}s`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h ${String(m % 60).padStart(2, "0")}m`;
+  return `${Math.floor(h / 24)}d ${h % 24}h`;
 }
 
 /** e.g. "Thu" -- for short weekday/day labels (charts, small table cells). */

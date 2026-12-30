@@ -31,8 +31,17 @@ function normalize(content) {
  * overflow/scroll clipping (scrollable tables, truncated cells, etc.)
  * instead of being cut off inside them.
  */
-export default function Tooltip({ content, children, className = "" }) {
-  const items = normalize(content);
+/** A table cell that shows its full text on hover while it is cut off ("…").
+ * The whole cell reacts, not only the letters. */
+export function CutTextCell({ className, children }) {
+  return <Tooltip as="td" className={className}>{children}</Tooltip>;
+}
+
+export default function Tooltip({ content, children, className = "", as: Trigger = "span" }) {
+  // Without `content` (CutTextCell): the trigger's own text, only if cut off.
+  const cutOnly = content === undefined;
+  const [cutText, setCutText] = useState("");
+  const items = normalize(cutOnly ? cutText : content);
 
   const triggerRef = useRef(null);
   const [placement, setPlacement] = useState(null);
@@ -40,6 +49,11 @@ export default function Tooltip({ content, children, className = "" }) {
   function show() {
     const rect = triggerRef.current?.getBoundingClientRect();
     if (!rect) return;
+    if (cutOnly) {
+      const cell = triggerRef.current;
+      if (cell.scrollWidth <= cell.clientWidth) return;
+      setCutText(cell.innerText);
+    }
     const flip = rect.top < 120; // not enough room above -> show below instead
     let left = rect.left + rect.width / 2;
     left = Math.min(
@@ -67,12 +81,12 @@ export default function Tooltip({ content, children, className = "" }) {
     };
   }, [placement]);
 
-  if (!items.length) return children;
+  if (!cutOnly && !items.length) return children;
 
   return (
-    <span
+    <Trigger
       ref={triggerRef}
-      className={`relative inline ${className}`}
+      className={cutOnly ? className : `relative inline ${className}`}
       onMouseEnter={show}
       onMouseLeave={hide}
       onFocus={show}
@@ -115,6 +129,6 @@ export default function Tooltip({ content, children, className = "" }) {
           </span>,
           document.body
         )}
-    </span>
+    </Trigger>
   );
 }
