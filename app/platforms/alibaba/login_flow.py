@@ -19,14 +19,27 @@ anything itself. A generic alibaba.com homepage visit almost never
 reproduces an anti-bot block (it's tied to the specific URL/request pattern
 that triggered it, not the whole profile), so without the real URL this
 window would just show a clean homepage and close itself a couple of
-seconds later with nothing for the human to do. Clearance is detected by
-polling the same URL/body-text classification ``AlibabaEngine._has_captcha``
-uses, via a plain context-level HTTP fetch (``AlibabaEngine.
-_has_captcha_via_request``) rather than a second tab -- an earlier version
-polled on a separate, invisible background tab instead, but repeatedly
-navigating it to this exact URL was observed to make Alibaba's own anti-bot
-JS reload the human's own visible tab too (same origin/session), wiping out
-whatever slider progress they had made.
+seconds later with nothing for the human to do.
+
+Clearance is detected by polling the human's own already-open tab in place
+(``AlibabaEngine._has_captcha(page)`` -- the same full URL/DOM/JS-state
+check the live scrape uses), never by navigating a second tab: an earlier
+version polled a separate, invisible background tab, but repeatedly
+navigating *that* tab to this exact URL was observed to make Alibaba's own
+anti-bot JS reload the human's own visible tab too (same origin/session),
+wiping out whatever slider progress they had made. Reading the primary
+tab's current DOM/JS state in place triggers no navigation at all, so it
+doesn't carry that risk -- unlike the HTTP-only fetch this module used to
+poll with instead (removed: a bare ``ctx.request.get()`` can't execute
+JavaScript, so it could never see the ``punish-component`` DOM element or
+``window._config_.action`` that this exact challenge sub-type is actually
+detected by -- see ``AlibabaEngine._has_captcha``'s own comment on that --
+making it blind to "still blocked" and prone to reporting false clearance
+within a poll or two of any "Verify now" click, which then re-dispatched
+the whole job from scratch on a session that was never actually unblocked).
+A clearance is only trusted after ``_CONSECUTIVE_CLEAR_REQUIRED`` consecutive
+clean reads, spaced ``_POLL_SECONDS`` apart, so one transient/inconclusive
+read can't resolve a challenge on its own.
 """
 
 from __future__ import annotations
@@ -41,6 +54,7 @@ from app.captcha.state_repository import state_repository
 from app.core import identifiers
 from app.core.config import settings
 from app.core.logging import get_logger
+from app.platforms import browser_profile_manager
 from app.platforms.alibaba.engine import AlibabaEngine, EngineConfig
 from app.platforms.browser_launch import (
     clear_gpu_shader_caches,
@@ -54,6 +68,10 @@ _log = get_logger("alibaba.login_flow")
 
 _POLL_SECONDS = 2.0
 _FALLBACK_URL = "https://www.alibaba.com"
+# A single clean read can be a transient DOM state mid-reload/mid-redirect --
+# require this many IN A ROW before trusting "cleared" enough to resolve the
+# challenge and retry the job.
+_CONSECUTIVE_CLEAR_REQUIRED = 3
 
 _state: dict = {"active": False, "message": None, "started_at": None}
 
@@ -115,13 +133,34 @@ async def _run(timeout_seconds: float) -> None:
     engine = AlibabaEngine(cfg)
     cleared = False
     target_url = await _blocked_url() or _FALLBACK_URL
+    profile_dir = cfg.chrome_profile_dir
+    # Non-blocking: a running scrape job's own launch (through
+    # app.platforms.browser_launch.with_chrome_fallback) could win the
+    # profile in the gap between start_interactive_verification()'s cheap
+    # pids_holding_profile() pre-check and this launch -- the window the
+    # original bug lived in. Acquiring the SAME lock here, atomically,
+    # immediately before the only thing that actually touches the profile,
+    # closes that race: either this wins and holds the profile until the
+    # window closes, or it fails fast with a clear message instead of a
+    # raw Playwright launch failure.
+    token = await browser_profile_manager.try_acquire(profile_dir, owner="alibaba-verify-window")
+    if token is None:
+        busy_job = await _active_alibaba_job()
+        _state.update(active=False, message=(
+            f"a running scrape job ({busy_job}) currently has the Alibaba browser profile open "
+            "in the background -- stop that job or wait for it to finish, then try Verify now again"
+            if busy_job else
+            "another process is already using the Alibaba browser profile -- stop it, then try "
+            "Verify now again"
+        ))
+        return
     try:
-        recover_quarantined_profile(cfg.chrome_profile_dir)
-        clear_stale_singleton_lock(cfg.chrome_profile_dir)
-        clear_gpu_shader_caches(cfg.chrome_profile_dir)
+        recover_quarantined_profile(profile_dir)
+        clear_stale_singleton_lock(profile_dir)
+        clear_gpu_shader_caches(profile_dir)
         async with async_playwright() as pw:
             ctx = await pw.chromium.launch_persistent_context(
-                cfg.chrome_profile_dir, channel=cfg.browser_channel, headless=False,
+                profile_dir, channel=cfg.browser_channel, headless=False,
                 args=["--disable-blink-features=AutomationControlled", "--start-maximized"],
             )
             try:
@@ -136,7 +175,7 @@ async def _run(timeout_seconds: float) -> None:
                     pass
                 _state["message"] = "waiting for you to solve the verification in the opened window..."
                 await page.bring_to_front()
-                cleared = await _wait_for_clear(engine, ctx, target_url, timeout_seconds)
+                cleared = await _wait_for_clear(engine, page, timeout_seconds)
             finally:
                 try:
                     await ctx.close()
@@ -149,6 +188,8 @@ async def _run(timeout_seconds: float) -> None:
     except Exception as exc:
         _log.exception("event=alibaba_login_flow_failed")
         _state.update(active=False, message=f"failed to open the verification window: {describe_launch_error(exc)}")
+    finally:
+        await browser_profile_manager.release(profile_dir, token)
 
 
 async def _blocked_url() -> str | None:
@@ -166,26 +207,32 @@ async def _blocked_url() -> str | None:
     return max(candidates, key=lambda c: c.detected_at).url
 
 
-async def _wait_for_clear(engine: AlibabaEngine, ctx, target_url: str, timeout_seconds: float) -> bool:
+async def _wait_for_clear(engine: AlibabaEngine, page, timeout_seconds: float) -> bool:
     deadline = asyncio.get_running_loop().time() + timeout_seconds
     # A short grace period before the very first check, so a human looking
     # at the visible tab has at least a moment to register what's on screen
     # even in the (legitimate) case the block already cleared on its own.
     await asyncio.sleep(3.0)
+    consecutive_clear = 0
     while asyncio.get_running_loop().time() < deadline:
         try:
-            # A plain context-level HTTP fetch, not a second tab/page: an
-            # earlier version polled by repeatedly navigating a separate,
-            # invisible tab to this exact URL, which -- sharing the same
-            # origin/session as the human's own visible tab -- was observed
-            # to make Alibaba's own anti-bot JS reload that visible tab too,
-            # wiping out whatever progress the human had made solving the
-            # slider. A bare HTTP fetch has no tab/page lifecycle at all, so
-            # it can't trigger that.
-            if not await engine._has_captcha_via_request(ctx, target_url):
-                return True
+            # Read the human's own already-open, already-visible tab's
+            # current DOM/JS state in place -- no navigation, so it can't
+            # reset an in-progress slider solve -- via the engine's full
+            # detection (URL/body-text markers plus the punish-component
+            # DOM element and window._config_.action JS variable the HTTP-
+            # only check this used to use could never see).
+            if page.is_closed() or await engine._has_captcha(page):
+                consecutive_clear = 0
+            else:
+                consecutive_clear += 1
+                if consecutive_clear >= _CONSECUTIVE_CLEAR_REQUIRED:
+                    return True
         except Exception:
-            pass
+            # Inconclusive (e.g. a navigation was in flight when read) --
+            # never counts as a clear read, and never as "still blocked"
+            # either; just retried on the next poll.
+            consecutive_clear = 0
         await asyncio.sleep(_POLL_SECONDS)
     return False
 

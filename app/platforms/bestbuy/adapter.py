@@ -32,10 +32,18 @@ class BestBuyAdapter(PlatformAdapter):
         engine.emit_filter = lambda m: self._passes_filters(m, request)
         models = await engine.run()
         kept = [m for m in models if self._passes_filters(m, request)]
-        _log.info("event=scrape_done extracted=%d kept_after_filters=%d pages=%d",
-                  len(models), len(kept), engine.pages_processed)
+        _log.info("event=scrape_done extracted=%d kept_after_filters=%d pages=%d blocked=%s",
+                  len(models), len(kept), engine.pages_processed, engine._captcha_block_confirmed)
+        warnings = []
+        if engine._captcha_block_confirmed:
+            warnings.append(
+                "a CAPTCHA/interstitial could not be resolved (headless, nothing to hand off to); "
+                "remaining products were skipped rather than repeatedly hitting the same wall - "
+                "partial results kept"
+            )
         return ScrapeResult(
             raw_products=kept,
+            warnings=warnings,
             run_meta=self._run_meta(request, models, kept, engine.pages_processed),
         )
 

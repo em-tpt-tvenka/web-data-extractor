@@ -39,7 +39,7 @@ from app.captcha.state_repository import state_repository
 from app.core import identifiers
 from app.core.config import settings
 from app.core.logging import get_logger
-from app.platforms import session_manager
+from app.platforms import browser_profile_manager, session_manager
 from app.platforms.amazon.engine import AmazonEngine, AmazonEngineConfig
 from app.platforms.amazon.options import resolve_marketplace
 from app.platforms.browser_tasks import describe_launch_error, start_browser_task
@@ -67,6 +67,24 @@ async def start_interactive_login(*, marketplace: str = "amazon.in", timeout_sec
     return {"started": True, **_state}
 
 
+async def _active_amazon_job() -> str | None:
+    """Best-effort: the amazon profile is only ever used by amazon jobs, so
+    any non-terminal one is almost certainly the process holding it (there
+    is no per-PID job_id to confirm against directly) -- mirrors
+    alibaba.login_flow._active_alibaba_job."""
+    from app.storage.repositories.job_repository import JobRepository
+
+    jobs = JobRepository()
+    try:
+        for status in ("running", "queued", "waiting_for_verification"):
+            for doc in await jobs.list_by_status({status}):
+                if doc.get("platform") == "amazon":
+                    return doc.get("job_id")
+    except Exception:
+        pass
+    return None
+
+
 async def _run(marketplace: str, timeout_seconds: float) -> None:
     mp = resolve_marketplace(marketplace)
     cfg = AmazonEngineConfig(
@@ -78,6 +96,25 @@ async def _run(marketplace: str, timeout_seconds: float) -> None:
     # than duplicating Amazon's launch options and signed-in detection here.
     engine = AmazonEngine(cfg)
     signed_in = False
+    profile_dir = cfg.profile_dir
+    # Advisory only (a peek, not an acquire): engine._launch() below already
+    # goes through app.platforms.browser_launch.with_chrome_fallback, which
+    # is the actual atomic mutex on this profile (blocking -- it simply
+    # waits its turn if a job currently holds it). This just gives the human
+    # a clear, immediate reason instead of a silent "opening browser..."
+    # that might sit blocked for a while if the profile happens to be busy
+    # right now.
+    holder = await browser_profile_manager.current_owner(profile_dir) if profile_dir else None
+    if holder:
+        busy_job = await _active_amazon_job()
+        _state.update(active=False, message=(
+            f"a running scrape job ({busy_job}) currently has the Amazon browser profile open in "
+            "the background -- stop that job or wait for it to finish, then try Log in now again"
+            if busy_job else
+            "another process is already using the Amazon browser profile -- stop it, then try "
+            "Log in now again"
+        ))
+        return
     try:
         async with async_playwright() as pw:
             ctx = await engine._launch(pw)

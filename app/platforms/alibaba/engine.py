@@ -479,23 +479,31 @@ class AlibabaEngine:
         self.skipped: dict[str, int] = {"sponsored": 0, "excluded_keyword": 0, "duplicate": 0}
         self.aborted: str | None = None  # why the run stopped early, if it did
         self._closed = False
-        # Set the first time a CAPTCHA/block is actually confirmed+handled
-        # this run (see _wait_for_captcha_clear). Once Alibaba's anti-bot
-        # flags this browser session, it blocks essentially every subsequent
-        # request from it, not just the one page/product that first tripped
-        # it -- without this flag, every other independent checkpoint (the
-        # product detail page, bulk feedback-API pagination, store-feedback
-        # DOM pagination, ...), and every concurrently-running sibling
-        # product (review_concurrency > 1), each separately rediscovers the
-        # same block and runs the full detect-notify-handle cycle again,
-        # which is how 2 products ended up surfacing 15+ separate CAPTCHA
-        # prompts for what is really one block. Once set, every later call
-        # fails fast with no extra DOM check, no extra notification, and no
-        # extra request against an already-hostile session.
-        self._captcha_block_confirmed = False
+        # Hostnames confirmed+handled as CAPTCHA-blocked this run (see
+        # _wait_for_captcha_clear), keyed by host rather than one process-wide
+        # flag: concurrent checkpoints hitting the SAME host (the product
+        # detail page, bulk feedback-API pagination, store-feedback DOM
+        # pagination, ...) would otherwise each separately rediscover the
+        # same block and run the full detect-notify-handle cycle again,
+        # which is how 2 products on one host once surfaced 15+ separate
+        # CAPTCHA prompts for what was really one block -- but Alibaba's
+        # per-seller feedback pages (each on its own subdomain, e.g.
+        # ``<seller>.en.alibaba.com``) were observed to be challenged and
+        # cleared independently of each other and of the main search host,
+        # not all-or-nothing for the whole session: latching a single
+        # process-wide flag the first time ANY host is blocked was starving
+        # every other, unrelated seller's page for the rest of the run even
+        # though only that one host was ever actually confirmed blocked --
+        # forcing a full job pause-and-retry per remaining seller instead of
+        # the run simply continuing on to the next, unaffected one.
+        self._blocked_hosts: set[str] = set()
+        # Hosts already looked up in the cross-run cooldown store
+        # (IncrementalStore.host_recently_blocked) this run -- avoids a DB
+        # round-trip on every single navigation to a host already cleared.
+        self._cooldown_checked: set[str] = set()
         # Serializes the detect-and-notify sequence in _wait_for_captcha_clear
         # so concurrent checkpoints (review_concurrency/product_concurrency >
-        # 1) can't all observe _captcha_block_confirmed as False and each run
+        # 1) can't all observe their host as not-yet-blocked and each run
         # their own full handle_challenge() call before the first one has had
         # a chance to set it -- several `await`s sit between that check and
         # the flag being set, which a plain bool can't close by itself. Two
@@ -520,16 +528,40 @@ class AlibabaEngine:
         self.hooks = None
         self.emit_filter = None  # adapter post-filter: products it would drop are not stored
 
+    def resume_signature(self) -> str:
+        """Short hash of every setting that changes WHAT is collected for a
+        product (mirrors FlipkartEngine.resume_signature). Resume only skips
+        a product an earlier run finished with the SAME settings: a product
+        scraped yesterday with a different price range, verified-only
+        switch or sponsored inclusion is scraped again instead of being
+        silently skipped."""
+        cfg = self.cfg
+        parts = {
+            "search_text": cfg.search_text.lower().strip(),
+            "sort_by": cfg.sort_by,
+            "min_price": cfg.min_price, "max_price": cfg.max_price,
+            "min_quantity": cfg.min_quantity,
+            "include_sponsored": cfg.include_sponsored,
+            "exclude_keywords": sorted(k.lower() for k in cfg.exclude_keywords if k),
+            "fetch_reviews": cfg.fetch_reviews,
+            "verified_reviews_only": cfg.verified_reviews_only,
+            "filter_verified": cfg.filter_verified,
+            "filter_trade_assurance": cfg.filter_trade_assurance,
+        }
+        raw = json.dumps(parts, sort_keys=True, default=str)
+        return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
     async def _already_completed(self, product_id: str) -> bool:
-        """Resume: a product an earlier run finished (recently) is not
-        scraped again. Alibaba's search cards already carry the real
-        product_id (same as Amazon/Flipkart), so this is checked before the
-        detail/review fetch even starts -- a true skip, not a best-effort
-        guess."""
+        """Resume: a product an earlier run finished (recently) WITH THE SAME
+        settings (see resume_signature) is not scraped again. Alibaba's
+        search cards already carry the real product_id (same as Amazon/
+        Flipkart), so this is checked before the detail/review fetch even
+        starts -- a true skip, not a best-effort guess."""
         if self.hooks is None or not product_id:
             return False
         try:
-            done = await self.hooks.product_completed("alibaba", product_id)
+            done = await self.hooks.product_completed(
+                "alibaba", product_id, signature=self.resume_signature())
         except Exception as exc:
             _log.warning("event=resume_check_failed product_id=%s error=%s", product_id, exc)
             return False
@@ -538,12 +570,20 @@ class AlibabaEngine:
         return bool(done)
 
     async def _emit(self, model: dict) -> None:
-        """Hand a finished product to incremental storage; never fails the run."""
+        """Hand a finished product to incremental storage; never fails the
+        run. Only a GENUINELY complete product (full detail page fetched,
+        store feedback not left blocked mid-run) is marked resume-complete
+        -- model["resume_signature"] is deliberately left unset for a
+        failed/skipped/partially-blocked one, so IncrementalStore._flush
+        never calls mark_completed for it and a later resume retries it
+        instead of silently treating missing data as done forever."""
         if self.hooks is None:
             return
         try:
             if self.emit_filter is not None and not self.emit_filter(model):
                 return
+            if model.get("detail_status") == "ok" and not model.get("store_feedback_blocked"):
+                model["resume_signature"] = self.resume_signature()
             await self.hooks.product_scraped("alibaba", model)
         except Exception as exc:
             pid = (model.get("product_details") or {}).get("product_id")
@@ -693,53 +733,32 @@ class AlibabaEngine:
             pass
         return False
 
-    async def _has_captcha_via_request(self, ctx, url: str) -> bool:
-        """Same classification ``_has_captcha`` does, but via a context-level
-        HTTP fetch (``ctx.request``, reusing the browser context's cookies)
-        instead of a ``Page`` -- no tab is opened or navigated. Used to poll
-        for clearance from ``alibaba.login_flow`` without opening a second
-        tab on the same origin/session as the human's own verification tab:
-        a background tab repeatedly navigating the exact URL the human is
-        mid-solve on was observed to make Alibaba's own anti-bot JS reload
-        that human-facing tab too (most likely a same-origin "another tab
-        just hit this challenge" signal), resetting their progress. A plain
-        HTTP fetch has no page/tab lifecycle at all, so it can't trigger
-        that. Weaker than ``_has_captcha`` (no DOM/JS-visible state, e.g. the
-        ``punish-component`` element or ``window._config_.action``), but
-        those are redundant with the URL/body-text markers for this
-        platform's challenges -- good enough for a polling check. A failed
-        fetch (timeout, network error) is left for the caller to handle --
-        same as a failed ``page.goto()`` in the previous navigation-based
-        poll, it means "inconclusive", never "cleared" or "still blocked"."""
-        resp = await ctx.request.get(url, timeout=20_000)
-        text = await resp.text()
-        return access_challenge.classify_response(
-            text, status=resp.status, url=resp.url,
-            extra_captcha_url=_EXTRA_CAPTCHA_URL, extra_captcha=_EXTRA_CAPTCHA_TEXT,
-        ).status is access_challenge.AccessStatus.CAPTCHA
-
     async def _wait_for_captcha_clear(self, page) -> None:
-        if self._captcha_block_confirmed:
-            # Already confirmed blocked once this run (any checkpoint, any
-            # product) -- Alibaba's anti-bot blocks essentially every
-            # subsequent request from this same browser session once
-            # triggered, so there is nothing to gain by re-checking this
-            # page's DOM or re-running the full detect-notify-handle cycle
-            # again: that only produced one more (duplicate-suppressed, but
-            # still logged/re-waited) CAPTCHA prompt per checkpoint, which is
-            # exactly how 2 products turned into 15+ prompts. Fail fast
-            # instead, with no extra request or notification.
-            raise BlockedError("alibaba: session already confirmed CAPTCHA-blocked this run")
+        host = urllib.parse.urlparse(page.url).hostname or page.url
+        if host in self._blocked_hosts:
+            # This exact host already confirmed blocked once this run (any
+            # checkpoint, any product on it) -- there's nothing to gain by
+            # re-checking this page's DOM or re-running the full
+            # detect-notify-handle cycle again for the SAME host: that only
+            # produced one more (duplicate-suppressed, but still logged/
+            # re-waited) CAPTCHA prompt per checkpoint, which is exactly how
+            # 2 products on one host once turned into 15+ prompts. Fail fast
+            # instead, with no extra request or notification -- but only for
+            # this host; a different seller's subdomain gets its own fair
+            # attempt, since Alibaba's per-seller feedback pages were
+            # observed to be blocked and clearable independently of each
+            # other and of the main search/product host.
+            raise BlockedError(f"alibaba: {host} already confirmed CAPTCHA-blocked this run")
         if not await self._has_captcha(page):
             return
         async with self._captcha_lock:
             # Re-check both conditions now that the lock is held: another
-            # checkpoint may have confirmed the block (nothing left to do but
-            # fail fast) or already resolved/cleared the session (this page's
-            # own apparent block may have been transient) while this task was
-            # waiting its turn.
-            if self._captcha_block_confirmed:
-                raise BlockedError("alibaba: session already confirmed CAPTCHA-blocked this run")
+            # checkpoint on this SAME host may have confirmed the block
+            # (nothing left to do but fail fast) or already resolved/cleared
+            # it (this page's own apparent block may have been transient)
+            # while this task was waiting its turn.
+            if host in self._blocked_hosts:
+                raise BlockedError(f"alibaba: {host} already confirmed CAPTCHA-blocked this run")
             if not await self._has_captcha(page):
                 return
             _log.warning("event=captcha_detected url=%s", page.url[:90])
@@ -773,11 +792,18 @@ class AlibabaEngine:
             except CaptchaUnresolvedError as exc:
                 # Confirmed unresolved (headless notify_only always lands here;
                 # headed mode lands here too once the human's wait times out or
-                # they give up) -- latch the breaker so every other checkpoint
-                # and every other concurrently-running product stops hitting
-                # Alibaba and re-reporting the same block for the rest of this
-                # run, instead of each rediscovering it independently.
-                self._captcha_block_confirmed = True
+                # they give up) -- latch the breaker for THIS HOST so every
+                # other checkpoint and every other concurrently-running
+                # product hitting the SAME host stops re-reporting the same
+                # block for the rest of this run, instead of each
+                # rediscovering it independently. A different host is
+                # unaffected and gets its own attempt.
+                self._blocked_hosts.add(host)
+                if self.hooks is not None:
+                    try:
+                        await self.hooks.mark_host_blocked("alibaba", host)
+                    except Exception as mark_exc:  # best-effort; never fails the scrape
+                        _log.warning("event=mark_host_blocked_failed host=%s error=%s", host, mark_exc)
                 # Thin wrapper so downstream `except BlockedError` clauses elsewhere
                 # in this engine don't need to change.
                 raise BlockedError(str(exc)) from exc
@@ -1322,6 +1348,22 @@ class AlibabaEngine:
         if cid is not None and cid in self._feedback_inflight:
             return await self._feedback_inflight[cid]
 
+        host = urllib.parse.urlparse(feedback_url).hostname or feedback_url
+        if host in self._blocked_hosts:
+            raise BlockedError(f"alibaba: {host} already confirmed CAPTCHA-blocked this run")
+        if self.hooks is not None and host not in self._cooldown_checked:
+            self._cooldown_checked.add(host)
+            try:
+                if await self.hooks.host_recently_blocked("alibaba", host):
+                    self._blocked_hosts.add(host)
+                    raise BlockedError(
+                        f"alibaba: {host} was blocked recently (cooling down) -- "
+                        "skipping without a new request this run")
+            except BlockedError:
+                raise
+            except Exception as exc:  # cooldown lookup is best-effort, never blocks scraping
+                _log.warning("event=cooldown_check_failed host=%s error=%s", host, exc)
+
         fut = None
         if cid is not None:
             fut = asyncio.get_event_loop().create_future()
@@ -1585,11 +1627,34 @@ class AlibabaEngine:
             if fb_url and (store_tab or store_bk):
                 try:
                     fb_res = await self._get_feedback(ctx, fb_url, store_tab, cid)
-                except _FATAL:
+                except BrowserClosedError:
+                    # Genuinely fatal to the whole run -- not a per-seller,
+                    # recoverable block.
                     raise
                 except Exception as e:
+                    # Includes BlockedError (the seller's own feedback
+                    # subdomain CAPTCHA-blocked, or its cross-run cooldown):
+                    # the challenge, if any, was already detected/notified
+                    # inside _get_feedback's own call chain before this
+                    # raised -- nothing to redo here. Everything already
+                    # extracted from the PRODUCT's own detail page above
+                    # (seller, store_review_summary, product_reviews, media,
+                    # description, coupon) is still accurate and worth
+                    # keeping; only the separate feedback-page augmentation
+                    # (the full paginated store review text) is missing --
+                    # losing that too, by re-raising and discarding this
+                    # whole `result`, used to throw away a fully-scraped
+                    # product over one blocked seller page.
                     _log.warning("event=feedback_augment_failed error=%s", e)
                     fb_res = None
+                    if isinstance(e, BlockedError):
+                        if store_bk is None:
+                            store_bk = {"overall_rating": "N/A", "tab_count": store_tab,
+                                        "tab_label": "Store reviews"}
+                            result["store_reviews"] = store_bk
+                        store_bk.setdefault("stop_reason", "store feedback page CAPTCHA-blocked this run")
+                        store_bk.setdefault("feedback_complete", False)
+                    result["store_feedback_blocked"] = isinstance(e, BlockedError)
                 if fb_res and fb_res["reviews"]:
                     if store_bk is None:
                         store_bk = {"overall_rating": "N/A", "tab_count": store_tab,
@@ -1814,6 +1879,7 @@ class AlibabaEngine:
                 if block and block.get("reviews"):
                     block["reviews"] = [r for r in block["reviews"] if r.get("verified_purchase")]
         m["reviews"]["detailed_reviews"] = rv
+        m["store_feedback_blocked"] = bool(rv.get("store_feedback_blocked"))
         m["seller_native"] = rv.get("seller")
         status = self._detail_verification(m["supplier_details"], rv.get("seller"))
         if status:
@@ -1926,11 +1992,19 @@ class AlibabaEngine:
                     m["detail_status"] = "skipped_run_stopped"
                     self._card_only_summary(m)
                     return
-                if self._captcha_block_confirmed:
-                    # Some other product (or this same page earlier) already
-                    # confirmed the session is CAPTCHA-blocked -- don't even
-                    # start a request for this one, it would just fail-fast
-                    # the same way (see _wait_for_captcha_clear).
+                detail_host = urllib.parse.urlparse(
+                    m["product_details"]["product_detail_url"]).hostname
+                if detail_host and detail_host in self._blocked_hosts:
+                    # The shared product/search host (not a per-seller
+                    # feedback subdomain -- that one isn't known until this
+                    # product's own fetch reaches it) is already confirmed
+                    # CAPTCHA-blocked this run -- don't even start a request
+                    # for this one, it would just fail-fast the same way
+                    # (see _wait_for_captcha_clear). A product whose own
+                    # seller-feedback host was blocked, but whose shared
+                    # detail host was not, still gets its own fair attempt
+                    # here; _wait_for_captcha_clear's own per-host check
+                    # catches that case once the fetch actually reaches it.
                     m["detail_status"] = "skipped_captcha_blocked"
                     self._card_only_summary(m)
                     return

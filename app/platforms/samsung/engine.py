@@ -116,6 +116,10 @@ class SamsungEngine:
         # independently. This flag makes every call after the first fail
         # fast instead.
         self._captcha_block_confirmed = False
+        # Set when a CAPTCHA/interstitial is confirmed unresolvable this run
+        # (see run()): products already scraped are still returned instead
+        # of being discarded -- see the matching fix on AmazonEngine.
+        self.blocked_reason: str | None = None
         # Serializes the detect-and-notify sequence in _check_blocked so
         # concurrently-scraped candidates can't all observe
         # _captcha_block_confirmed as False and each run their own full
@@ -250,9 +254,15 @@ class SamsungEngine:
                 results = await asyncio.gather(*(_scrape_one(u) for u in target_urls))
                 models.extend(m for m in results if m is not None)
                 if blocked:
-                    _log.error("event=engine_blocked products_done=%d targets=%d",
-                               len(models), len(target_urls))
-                    raise blocked[0]
+                    # Confirmed unresolvable (headless, nothing to hand off
+                    # to): stop attempting more candidates, but keep whatever
+                    # was already scraped rather than discarding it as a hard
+                    # run failure -- the adapter surfaces this as a warning,
+                    # and blocked/failed products are never marked
+                    # resume-complete (gated in _emit/_already_completed).
+                    self.blocked_reason = str(blocked[0])
+                    _log.error("event=engine_blocked reason=%s products_done=%d targets=%d",
+                               self.blocked_reason, len(models), len(target_urls))
             finally:
                 try:
                     await ctx.close()

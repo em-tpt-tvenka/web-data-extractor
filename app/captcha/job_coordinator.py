@@ -127,9 +127,11 @@ class CaptchaJobCoordinator:
                 # human was in fact dismissing each one, but a new, different one
                 # kept appearing seconds later.
                 challenge_id = existing.challenge_id
+                already_notified = existing.state != ChallengeState.CLASSIFIED.value
                 _log.info("event=captcha_duplicate_suppressed platform=%s job_id=%s challenge_id=%s type=%s",
                           platform, job_id, challenge_id, intervention_type)
             else:
+                already_notified = False
                 challenge_id = identifiers.challenge_id()
                 challenge = CaptchaChallenge(
                     challenge_id=challenge_id, job_id=job_id, platform=platform,
@@ -148,10 +150,12 @@ class CaptchaJobCoordinator:
         if strategy is RecoveryStrategy.RETRY_WITH_BACKOFF:
             return await self._auto_recovery(challenge_id, detection, platform, job_id, attempt, max_retries)
         if notify_only:
-            return await self._notify_only(challenge_id, platform, job_id, intervention_type, wait_seconds)
+            return await self._notify_only(challenge_id, platform, job_id, intervention_type, wait_seconds,
+                                            already_notified=already_notified)
         return await self._wait_for_human(
             challenge_id, platform, job_id, headless=headless, wait_for_clear=wait_for_clear,
             cancel_requested=cancel_requested, wait_seconds=wait_seconds, intervention_type=intervention_type,
+            already_notified=already_notified,
         )
 
     async def _existing_pending(
@@ -197,8 +201,23 @@ class CaptchaJobCoordinator:
 
     async def _notify_only(
         self, challenge_id: str, platform: str, job_id: str, intervention_type: str,
-        wait_seconds: float | None,
+        wait_seconds: float | None, *, already_notified: bool = False,
     ) -> bool:
+        if already_notified:
+            # A still-pending challenge for this exact (job_id, platform,
+            # intervention_type) was already created, notified and left
+            # WAITING_FOR_HUMAN by an earlier call -- every re-detection of
+            # the SAME still-blocked page/host (Alibaba re-checks a blocked
+            # seller's feedback page repeatedly while a human hasn't cleared
+            # it yet) must still fail this attempt, but must NOT mint another
+            # INTERVENTION_CREATED/JOB_PAUSED/notify/USER_NOTIFIED burst for a
+            # challenge the human was already told about -- that's what
+            # turned one real block into 15+ repeated prompts/events for the
+            # same challenge_id.
+            raise CaptchaUnresolvedError(
+                f"{platform}: still waiting on a previously-notified CAPTCHA challenge -- resolve from "
+                "CAPTCHA & Access (e.g. \"Log in now\"), then retry the job"
+            )
         if wait_seconds is None:
             wait_seconds = settings.captcha_ttl_overrides.get(intervention_type, settings.captcha_wait_seconds)
         deadline_at = utcnow() + timedelta(seconds=wait_seconds)
@@ -231,6 +250,7 @@ class CaptchaJobCoordinator:
         cancel_requested: Callable[[], Awaitable[bool]] | None,
         wait_seconds: float | None,
         intervention_type: str,
+        already_notified: bool = False,
     ) -> bool:
         if headless or wait_for_clear is None:
             reason = ("headless; no visible browser to hand off to" if headless
@@ -243,20 +263,29 @@ class CaptchaJobCoordinator:
 
         if wait_seconds is None:
             wait_seconds = settings.captcha_ttl_overrides.get(intervention_type, settings.captcha_wait_seconds)
-        deadline_at = utcnow() + timedelta(seconds=wait_seconds)
-        await self._repo.set_state(
-            challenge_id, ChallengeState.WAITING_FOR_HUMAN.value, wait_deadline_at=deadline_at,
-        )
-        await self._record_event(
-            challenge_id, job_id, platform, InterventionEventType.INTERVENTION_CREATED.value,
-            {"challenge_type": intervention_type, "wait_seconds": wait_seconds},
-        )
-        await self._record_event(challenge_id, job_id, platform, InterventionEventType.JOB_PAUSED.value, {})
-        challenge = await self._repo.get(challenge_id)
-        if challenge is not None:
-            await self._notifier.notify(challenge)
-            await self._record_event(challenge_id, job_id, platform,
-                                      InterventionEventType.USER_NOTIFIED.value, {})
+        if already_notified:
+            # Same challenge already created/notified/left WAITING_FOR_HUMAN
+            # by an earlier call for this exact (job_id, platform,
+            # intervention_type) -- a second concurrent/re-entrant caller
+            # just waits on its resolution too, without re-running the
+            # create-event/notify sequence again (see _notify_only's
+            # matching guard for the full rationale).
+            pass
+        else:
+            deadline_at = utcnow() + timedelta(seconds=wait_seconds)
+            await self._repo.set_state(
+                challenge_id, ChallengeState.WAITING_FOR_HUMAN.value, wait_deadline_at=deadline_at,
+            )
+            await self._record_event(
+                challenge_id, job_id, platform, InterventionEventType.INTERVENTION_CREATED.value,
+                {"challenge_type": intervention_type, "wait_seconds": wait_seconds},
+            )
+            await self._record_event(challenge_id, job_id, platform, InterventionEventType.JOB_PAUSED.value, {})
+            challenge = await self._repo.get(challenge_id)
+            if challenge is not None:
+                await self._notifier.notify(challenge)
+                await self._record_event(challenge_id, job_id, platform,
+                                          InterventionEventType.USER_NOTIFIED.value, {})
         await self._mark_job_status(job_id, JobStatus.waiting_for_verification)
 
         try:

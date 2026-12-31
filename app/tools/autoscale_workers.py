@@ -132,10 +132,18 @@ def _reconcile(managed: dict[int, ManagedWorker], desired: int, queues: str, nex
         now = time.monotonic()
         # Only idle (no active task) workers that have been up for at least
         # the grace period are scale-down candidates -- never one mid-task,
-        # never one that just started.
+        # never one that just started. A --pool=solo worker executing a task
+        # is single-threaded and can't answer this inspect() control-plane
+        # ping at all (see app.orchestrator.engine's heartbeat-ticker
+        # comment) -- its hostname is then simply absent from `active`,
+        # which must NOT be read the same as "replied with 0 active tasks".
+        # Treating "no reply" as idle was killing busy workers mid-scrape
+        # every poll cycle, which Celery's task_acks_late then redelivered
+        # to a fresh worker -- restarting the whole scrape (new browser, new
+        # CAPTCHA) and re-exporting, over and over, for the same job_id.
         candidates = [
             w for w in managed.values()
-            if active.get(w.hostname, 0) == 0
+            if active.get(w.hostname) == 0
             and (now - w.started_at) >= settings.worker_autoscale_idle_grace_seconds
         ]
         candidates.sort(key=lambda w: w.started_at)  # stop the oldest-idle first

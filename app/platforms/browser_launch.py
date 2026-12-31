@@ -34,6 +34,7 @@ import time
 from pathlib import Path
 
 from app.core.logging import get_logger
+from app.platforms import browser_profile_manager
 
 _log = get_logger("browser_launch")
 
@@ -413,19 +414,50 @@ async def with_chrome_fallback(
     ``launch_fn`` never raises), automatically fall back to starting the
     installed Google Chrome directly and attaching over CDP, so scraping can
     continue either way. ``launch_fn`` must be a zero-argument coroutine
-    function returning a ``BrowserContext``."""
-    recover_quarantined_profile(profile_dir)
-    clear_stale_singleton_lock(profile_dir)
-    clear_gpu_shader_caches(profile_dir)
+    function returning a ``BrowserContext``.
+
+    When ``profile_dir`` is a persistent profile, this is also the single
+    chokepoint every platform engine's own job launch passes through, so it
+    doubles as the one place that acquires exclusive ownership of it via
+    ``app.platforms.browser_profile_manager`` before touching anything on
+    disk -- waits its turn (blocking) if another launch (a job, or an
+    interactive login/verification window) currently holds it, instead of
+    racing it and surfacing a confusing raw Playwright launch failure. The
+    lock is held for the returned context's whole lifetime, released when it
+    is eventually closed (``ctx.close`` is wrapped to do so, same pattern
+    ``launch_direct_chrome`` already uses to also terminate its spawned
+    process) -- never just for the duration of this function call."""
+    token = None
+    if profile_dir:
+        token = await browser_profile_manager.acquire_blocking(profile_dir, owner=f"job:{platform}")
     try:
-        return await launch_fn()
-    except Exception as exc:
-        _log.warning(
-            "event=playwright_launch_failed platform=%s error=%s "
-            "message=falling back to a directly-launched Chrome over CDP",
-            platform, redact_credentials(exc),
-        )
-        return await launch_direct_chrome(
-            pw, profile_dir=profile_dir, headless=headless, user_agent=user_agent,
-            locale=locale, proxy=proxy, extra_args=extra_args, viewport=viewport,
-        )
+        recover_quarantined_profile(profile_dir)
+        clear_stale_singleton_lock(profile_dir)
+        clear_gpu_shader_caches(profile_dir)
+        try:
+            ctx = await launch_fn()
+        except Exception as exc:
+            _log.warning(
+                "event=playwright_launch_failed platform=%s error=%s "
+                "message=falling back to a directly-launched Chrome over CDP",
+                platform, redact_credentials(exc),
+            )
+            ctx = await launch_direct_chrome(
+                pw, profile_dir=profile_dir, headless=headless, user_agent=user_agent,
+                locale=locale, proxy=proxy, extra_args=extra_args, viewport=viewport,
+            )
+    except Exception:
+        if token is not None:
+            await browser_profile_manager.release(profile_dir, token)
+        raise
+    if token is not None:
+        original_close = ctx.close
+
+        async def _close_and_release(*a, **kw):
+            try:
+                await original_close(*a, **kw)
+            finally:
+                await browser_profile_manager.release(profile_dir, token)
+
+        ctx.close = _close_and_release  # type: ignore[method-assign]
+    return ctx

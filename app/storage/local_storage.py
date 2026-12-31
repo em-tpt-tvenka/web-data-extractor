@@ -202,6 +202,29 @@ class LocalStorage:
 
         target = self.platform_dir(platform)
         target.mkdir(parents=True, exist_ok=True)
+        # A job_id is re-exported more than once if this job attempt was
+        # redispatched after an earlier one already wrote files here -- a
+        # Celery task redelivered after its worker died mid-run
+        # (task_acks_late + task_reject_on_worker_lost) runs this whole
+        # export step again for the exact same run_id once it completes
+        # properly, even though app.orchestrator.engine's try_claim_run
+        # already stopped the two attempts from scraping concurrently. Each
+        # write stamps a fresh timestamp and never overwrote the previous
+        # one, so a stale (often empty/partial, from the interrupted first
+        # attempt) file sat right next to the real one under the same
+        # job_id forever, looking like two different scrapes. Only the
+        # latest attempt's export is ever meaningful, so earlier ones for
+        # this exact run_id are removed before writing the new ones.
+        run_suffix = f"_{_safe(run_id)}"
+        for stale in target.glob(f"{_safe(platform)}_*{run_suffix}.*"):
+            if stale.stem.endswith(run_suffix):
+                try:
+                    stale.unlink()
+                    _log.info("event=stale_export_removed platform=%s run_id=%s file=%s",
+                              platform, run_id, stale.name)
+                except OSError as exc:
+                    _log.warning("event=stale_export_remove_failed platform=%s run_id=%s file=%s error=%s",
+                                 platform, run_id, stale.name, exc)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
         # Timestamp first so sorting by name == sorting by time (newest last);
         # then the searched product for readability; job id keeps it unique.

@@ -110,6 +110,37 @@ class IncrementalStore:
                       "last_seen_at": _now().isoformat()}},
             upsert=True)
 
+    # ── engine hook: cross-run access-block cooldown ────────────────────
+    # Platform-agnostic: any incremental-capable engine may call these when
+    # it confirms a specific host (a seller's own subdomain, a regional
+    # endpoint, ...) is CAPTCHA/access-blocked, so a job resumed or retried
+    # minutes later doesn't immediately re-request a page that almost
+    # certainly hasn't had time to clear yet -- distinct from an in-run,
+    # in-memory "blocked this run" set (which resets every new engine
+    # instance): this persists across process/run boundaries.
+
+    async def host_recently_blocked(self, platform: str, host: str,
+                                    cooldown_minutes: float | None = None) -> bool:
+        from app.core.config import settings
+        cooldown = cooldown_minutes if cooldown_minutes is not None else settings.access_block_cooldown_minutes
+        doc = await self.db["access_blocks"].find_one(
+            {"_id": f"{platform}:{host}"}, {"blocked_at": 1})
+        if not doc or not doc.get("blocked_at"):
+            return False
+        try:
+            seen = datetime.fromisoformat(str(doc["blocked_at"]))
+        except ValueError:
+            return False
+        if seen.tzinfo is None:
+            seen = seen.replace(tzinfo=timezone.utc)
+        return _now() - seen <= timedelta(minutes=cooldown)
+
+    async def mark_host_blocked(self, platform: str, host: str) -> None:
+        await self.db["access_blocks"].update_one(
+            {"_id": f"{platform}:{host}"},
+            {"$set": {"platform": platform, "host": host, "blocked_at": _now().isoformat()}},
+            upsert=True)
+
     # ── engine hook: incremental storage ────────────────────────────────
 
     @staticmethod

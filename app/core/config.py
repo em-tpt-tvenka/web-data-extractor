@@ -249,6 +249,15 @@ class Settings(BaseSettings):
     alibaba_min_delay_seconds: float = 1.2
     alibaba_max_delay_seconds: float = 2.5
 
+    # Cross-run cooldown (IncrementalStore.host_recently_blocked/
+    # mark_host_blocked, app/storage/incremental.py): once a specific host
+    # (e.g. one seller's own subdomain) is confirmed CAPTCHA/access-blocked,
+    # a job resumed/retried within this window skips straight past it
+    # instead of immediately re-requesting a page that almost certainly
+    # hasn't had time to clear -- platform-agnostic, any incremental-capable
+    # engine may opt in.
+    access_block_cooldown_minutes: float = 20.0
+
     # Instagram (social media). Uses a persistent Chrome profile
     # (profile_base_dir/instagram): log in to the scraping account once in the
     # opened window (directly, never via stored credentials -- see

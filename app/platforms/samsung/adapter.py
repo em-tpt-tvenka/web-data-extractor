@@ -33,10 +33,18 @@ class SamsungAdapter(PlatformAdapter):
         engine.emit_filter = lambda m: self._passes_filters(m, request)
         models = await engine.run()
         kept = [m for m in models if self._passes_filters(m, request)]
-        _log.info("event=scrape_done extracted=%d kept_after_filters=%d pages=%d",
-                  len(models), len(kept), engine.pages_processed)
+        _log.info("event=scrape_done extracted=%d kept_after_filters=%d pages=%d blocked=%s",
+                  len(models), len(kept), engine.pages_processed, bool(engine.blocked_reason))
+        warnings = []
+        if engine.blocked_reason:
+            warnings.append(
+                f"a CAPTCHA/interstitial could not be resolved ({engine.blocked_reason}); remaining "
+                "candidates were skipped rather than repeatedly hitting the same wall - partial "
+                "results kept"
+            )
         return ScrapeResult(
             raw_products=kept,
+            warnings=warnings,
             run_meta=self._run_meta(request, options, models, kept, engine.pages_processed),
         )
 

@@ -1070,6 +1070,8 @@ def description_block(raw: dict | None) -> dict:
 _DETAIL_STOP_REASONS = {
     "failed": "detail page failed to load",
     "skipped_run_stopped": "detail page not visited (run stopped early)",
+    "skipped_captcha_blocked": "seller/store page CAPTCHA-blocked this run -- not collected "
+                               "(data is missing, not genuinely absent; will be retried on resume)",
 }
 _NATURAL_END = ("last review page", "no new reviews", "collected all reported", "next_disabled",
                 "no_new_reviews", "listing exhausted")

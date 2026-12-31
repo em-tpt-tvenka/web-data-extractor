@@ -257,6 +257,20 @@ class BestBuyEngine:
         self.stats = RunStats()
         self.hooks = None  # optional incremental-storage/resume hooks, see app.storage.incremental
         self.emit_filter = None  # adapter post-filter: products it would drop are not stored
+        # Set the first time a CAPTCHA/interstitial is confirmed unresolvable
+        # this run (see _wait_manual_solve). bestbuy.com is single-domain, so
+        # unlike Alibaba's per-seller subdomains a plain flag (not a per-host
+        # set) is enough: once confirmed, every concurrently-scraped product
+        # candidate fails fast instead of each independently running its own
+        # full detect-notify-handle_challenge() cycle (which would otherwise
+        # create and notify a separate CAPTCHA challenge per product).
+        self._captcha_block_confirmed = False
+        # Serializes the detect-and-notify sequence in _wait_manual_solve so
+        # concurrently-scraped candidates can't all observe
+        # _captcha_block_confirmed as False and each start their own full
+        # handle_challenge() call before the first one has set it -- see the
+        # identical fix/comment on SamsungEngine._captcha_lock.
+        self._captcha_lock = asyncio.Lock()
 
     async def _already_completed(self, product_id: str) -> bool:
         """Resume: a product an earlier run finished (recently) is not
@@ -763,19 +777,30 @@ class BestBuyEngine:
     async def _wait_manual_solve(self, page: Page) -> bool:
         """True once cleared; False if headless (nobody to hand off to) or not
         cleared in time -- never raises, so both call sites keep their
-        existing "if not cleared, treat this page as blocked" handling."""
+        existing "if not cleared, treat this page as blocked" handling.
+
+        Fails fast, without starting a new handle_challenge() cycle, once a
+        block is confirmed unresolvable this run -- see
+        self._captcha_block_confirmed."""
+        if self._captcha_block_confirmed:
+            return False
+
         async def _clear_check() -> bool:
             return not access_challenge.classify_text(
                 await self._text(page), extra_captcha=_EXTRA_CAPTCHA_TEXT).blocked
 
-        try:
-            await captcha_manager.handle_challenge(
-                platform="bestbuy", job_id=self.cfg.job_id, page_text=await self._text(page),
-                headless=self.cfg.headless, wait_for_clear=_clear_check,
-                wait_seconds=self.cfg.captcha_wait_seconds,
-            )
-        except CaptchaUnresolvedError:
-            return False
+        async with self._captcha_lock:
+            if self._captcha_block_confirmed:
+                return False
+            try:
+                await captcha_manager.handle_challenge(
+                    platform="bestbuy", job_id=self.cfg.job_id, page_text=await self._text(page),
+                    headless=self.cfg.headless, wait_for_clear=_clear_check,
+                    wait_seconds=self.cfg.captcha_wait_seconds,
+                )
+            except CaptchaUnresolvedError:
+                self._captcha_block_confirmed = True
+                return False
         return True
 
     async def _text(self, page: Page) -> str:

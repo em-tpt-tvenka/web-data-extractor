@@ -48,6 +48,12 @@ class AmazonAdapter(PlatformAdapter):
         warnings = [f"{f['asin']}: {f['error']}" for f in engine.failures]
         if engine.aborted:
             warnings.append(f"run stopped early ({engine.aborted}); partial results kept")
+        elif engine._blocked:
+            warnings.append(
+                "a CAPTCHA/sign-in wall could not be resolved (headless, nothing to hand off to); "
+                "remaining products were skipped rather than repeatedly hitting the same wall - "
+                "partial results kept, and the next run is cooled down to avoid immediately repeating it"
+            )
         if engine.review_login_required:
             warnings.append(
                 f"review pages required sign-in for {engine.review_login_required} product(s); "

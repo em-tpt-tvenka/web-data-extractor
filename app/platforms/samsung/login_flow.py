@@ -36,6 +36,7 @@ from app.captcha.state_repository import state_repository
 from app.core import identifiers
 from app.core.config import settings
 from app.core.logging import get_logger
+from app.platforms import browser_profile_manager
 from app.platforms.browser_launch import (
     clear_gpu_shader_caches,
     clear_stale_singleton_lock,
@@ -108,13 +109,31 @@ async def _run(timeout_seconds: float) -> None:
     engine = SamsungEngine(cfg)
     cleared = False
     target_url = await _blocked_url() or _BASE_URL
+    profile_dir = cfg.chrome_profile_dir
+    # Non-blocking: a running scrape job's own launch (through
+    # app.platforms.browser_launch.with_chrome_fallback) could win the
+    # profile in the gap between start_interactive_verification()'s cheap
+    # pids_holding_profile() pre-check and this launch. Acquiring the SAME
+    # lock here, atomically, immediately before the only thing that actually
+    # touches the profile, closes that race.
+    token = await browser_profile_manager.try_acquire(profile_dir, owner="samsung-verify-window")
+    if token is None:
+        busy_job = await _active_samsung_job()
+        _state.update(active=False, message=(
+            f"a running scrape job ({busy_job}) currently has the Samsung browser profile open "
+            "in the background -- stop that job or wait for it to finish, then try Verify now again"
+            if busy_job else
+            "another process is already using the Samsung browser profile -- stop it, then try "
+            "Verify now again"
+        ))
+        return
     try:
-        recover_quarantined_profile(cfg.chrome_profile_dir)
-        clear_stale_singleton_lock(cfg.chrome_profile_dir)
-        clear_gpu_shader_caches(cfg.chrome_profile_dir)
+        recover_quarantined_profile(profile_dir)
+        clear_stale_singleton_lock(profile_dir)
+        clear_gpu_shader_caches(profile_dir)
         async with async_playwright() as pw:
             ctx = await pw.chromium.launch_persistent_context(
-                cfg.chrome_profile_dir, channel=cfg.browser_channel, headless=False,
+                profile_dir, channel=cfg.browser_channel, headless=False,
                 args=["--disable-blink-features=AutomationControlled", "--start-maximized"],
             )
             try:
@@ -149,6 +168,8 @@ async def _run(timeout_seconds: float) -> None:
     except Exception as exc:
         _log.exception("event=samsung_login_flow_failed")
         _state.update(active=False, message=f"failed to open the verification window: {describe_launch_error(exc)}")
+    finally:
+        await browser_profile_manager.release(profile_dir, token)
 
 
 async def _blocked_url() -> str | None:

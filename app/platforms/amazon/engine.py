@@ -245,6 +245,14 @@ class AmazonEngine:
         self.review_login_required = 0
         self.reviews_incomplete = 0  # products whose extracted reviews < the reported count
         self.aborted: str | None = None  # why the run stopped early, if it did
+        # A CAPTCHA/interstitial confirmed un-resolvable (headless, nothing to
+        # hand off to) blocks the whole session -- amazon.* is a single
+        # domain, so unlike Alibaba's per-seller subdomains there is no
+        # "unaffected" product left to try. This stops further attempts
+        # cleanly (no repeated retries against the same wall) while keeping
+        # whatever products were already scraped, instead of treating the
+        # block as a fatal run-abort (see self.aborted/BrowserClosedError).
+        self._blocked = False
         self._closed = False
         # One request budget per run, shared by every concurrent product worker:
         # page loads and "Show 10 more reviews" requests each keep their own
@@ -1232,11 +1240,23 @@ class AmazonEngine:
             return data
         except Exception as exc:
             ps.finish("failed")
-            if isinstance(exc, (BrowserClosedError, BlockedError)) or _is_closed_error(exc):
-                # Fatal for the whole run: stop cleanly and keep what we have.
+            if isinstance(exc, BrowserClosedError) or (_is_closed_error(exc) and not isinstance(exc, BlockedError)):
+                # The browser itself is gone: genuinely fatal, nothing else
+                # in this run can proceed either.
                 self.aborted = self.aborted or f"{exc.__class__.__name__}: {exc}"
-                self._closed = self._closed or not isinstance(exc, BlockedError)
+                self._closed = True
                 _log.error("event=run_aborted asin=%s reason=%s", asin, self.aborted)
+            elif isinstance(exc, BlockedError):
+                # A CAPTCHA/sign-in wall, confirmed unresolvable this run
+                # (headless): amazon.* is single-domain, so every remaining
+                # product would hit the same wall. Stop attempting more
+                # (self._blocked below) but keep this run's already-scraped
+                # products rather than discarding them as a hard abort, and
+                # record the existing cross-run cooldown so the next run
+                # doesn't immediately repeat the same block.
+                self._blocked = True
+                self._record_rate_limit(f"{exc.__class__.__name__}: {exc}")
+                _log.error("event=product_blocked asin=%s reason=%s", asin, exc)
             else:
                 _log.error("event=product_failed asin=%s error=%s", asin, exc)
             self.failures.append({"asin": asin, "error": str(exc)[:300]})
@@ -1354,7 +1374,7 @@ class AmazonEngine:
 
                     async def _one(card):
                         async with sem:
-                            if (cfg.max_products > 0 and len(models) >= cfg.max_products) or self.aborted:
+                            if (cfg.max_products > 0 and len(models) >= cfg.max_products) or self.aborted or self._blocked:
                                 return
                             # A safe boundary -- nothing for this product has
                             # opened yet. The orchestrator's own cancellation
@@ -1373,9 +1393,9 @@ class AmazonEngine:
 
                     await asyncio.gather(*[_one(c) for c in candidates])
                     _log.info("event=page_done page=%d total=%d", page_num, len(models))
-                    if self.aborted:
+                    if self.aborted or self._blocked:
                         _log.warning("event=run_stopped_early products=%d reason=%s",
-                                     len(models), self.aborted)
+                                     len(models), self.aborted or "blocked (CAPTCHA/sign-in wall)")
                         break
                     url = next_url or build_search_url(cfg, page_num + 1)
             finally:
