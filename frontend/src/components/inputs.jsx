@@ -1,8 +1,9 @@
 import { forwardRef } from "react";
 import { SearchIcon } from "./icons.jsx";
 
-const CONTROL =
-  "rounded-lg border border-violet/40 bg-white text-sm text-plum placeholder:text-muted/80 transition-colors " +
+/** The look shared by every input; each control adds its own size. */
+export const CONTROL =
+  "rounded-lg border border-violet/40 bg-white text-plum placeholder:text-muted/80 transition-colors " +
   "hover:border-violet-500 focus:outline-none focus:border-violet-500 focus:ring-2 focus:ring-violet/40 " +
   "disabled:bg-lilac disabled:text-muted disabled:border-violet/20 disabled:cursor-not-allowed";
 
@@ -21,15 +22,11 @@ export function Field({ label, htmlFor, required, hint, className = "", children
 }
 
 export const TextInput = forwardRef(function TextInput({ className = "", type = "text", ...props }, ref) {
-  return <input ref={ref} type={type} className={`${CONTROL} w-full h-10 px-3 ${className}`} {...props} />;
+  return <input ref={ref} type={type} className={`${CONTROL} w-full h-10 px-3 text-sm ${className}`} {...props} />;
 });
 
 export function TextArea({ className = "", ...props }) {
-  return <textarea className={`${CONTROL} w-full px-3 py-2 min-h-[72px] ${className}`} {...props} />;
-}
-
-export function Select({ className = "w-full", children, ...props }) {
-  return <select className={`${CONTROL} h-10 px-3 ${className}`} {...props}>{children}</select>;
+  return <textarea className={`${CONTROL} w-full px-3 py-2 text-sm min-h-[72px] ${className}`} {...props} />;
 }
 
 /** Search box with an icon and a clear button. `shortcut` shows a key hint

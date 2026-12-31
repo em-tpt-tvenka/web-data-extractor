@@ -1,3 +1,5 @@
+import Select from "./Select.jsx";
+
 /** Page controls for a client-side paginated list: "Showing 11–20 of 57",
  * a rows-per-page picker, and Prev / numbered pages / Next. */
 
@@ -15,7 +17,7 @@ function pageItems(page, pageCount) {
 }
 
 const btn =
-  "min-w-[2.25rem] h-9 px-2.5 rounded-lg text-sm font-semibold transition-colors " +
+  "min-w-[2rem] h-8 px-2 sm:min-w-[1.75rem] sm:h-7 rounded-md text-xs font-semibold transition-colors " +
   "focus:outline-none focus-visible:ring-2 focus-visible:ring-violet/50 disabled:opacity-40 disabled:cursor-not-allowed";
 
 export default function Pagination({
@@ -26,27 +28,29 @@ export default function Pagination({
   const to = Math.min(total, page * pageSize);
 
   return (
-    <div className="flex flex-wrap items-center justify-between gap-3 pt-4 mt-1 border-t border-violet/15">
-      <div className="flex items-center gap-3 text-sm text-plum/70">
+    <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 pt-3 mt-1 border-t border-violet/15">
+      <div className="flex items-center gap-3 text-xs text-plum/70">
         <span>
           Showing <span className="font-semibold text-plum">{from}–{to}</span> of{" "}
           <span className="font-semibold text-plum">{total}</span>
         </span>
         {onPageSizeChange && (
-          <label className="flex items-center gap-2">
+          <div className="flex items-center gap-2">
             <span className="text-muted">Rows</span>
-            <select
+            <Select
+              size="sm"
+              className="w-auto"
+              aria-label="Rows per page"
               value={pageSize}
               onChange={(e) => onPageSizeChange(Number(e.target.value))}
-              className="h-9 rounded-lg border border-violet/25 bg-white px-2 text-sm text-plum focus:outline-none focus:ring-2 focus:ring-violet/40"
             >
               {pageSizeOptions.map((n) => <option key={n} value={n}>{n}</option>)}
-            </select>
-          </label>
+            </Select>
+          </div>
         )}
       </div>
 
-      <nav className="flex items-center gap-1" aria-label="Pagination">
+      <nav className="flex flex-wrap items-center gap-1" aria-label="Pagination">
         <button
           type="button"
           className={`${btn} text-plum/70 hover:bg-plum/5`}
@@ -54,7 +58,7 @@ export default function Pagination({
           disabled={page <= 1}
           aria-label="Previous page"
         >
-          ‹ Prev
+          ‹<span className="hidden sm:inline"> Prev</span>
         </button>
         {pageItems(page, pageCount).map((p) =>
           typeof p === "string" ? (
@@ -78,7 +82,7 @@ export default function Pagination({
           disabled={page >= pageCount}
           aria-label="Next page"
         >
-          Next ›
+          <span className="hidden sm:inline">Next </span>›
         </button>
       </nav>
     </div>

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import PageHeader from "../components/PageHeader.jsx";
+import PageLayout from "../components/PageLayout.jsx";
 import Card from "../components/Card.jsx";
 import DataTable from "../components/DataTable.jsx";
 import Badge from "../components/Badge.jsx";
@@ -11,7 +11,8 @@ import LiveText from "../components/LiveText.jsx";
 import PlatformTag from "../components/PlatformTag.jsx";
 import Pagination from "../components/Pagination.jsx";
 import JobDetailsDrawer from "../components/JobDetailsDrawer.jsx";
-import { SearchInput, Select } from "../components/inputs.jsx";
+import { SearchInput } from "../components/inputs.jsx";
+import Select from "../components/Select.jsx";
 import { useTrackedJobs } from "../lib/useJobPolling.js";
 import { cancelJob, CANCELABLE_STATUSES, STATUS_GROUPS } from "../api/jobs.js";
 import { formatDuration } from "../lib/formatTime.js";
@@ -181,15 +182,13 @@ export default function JobsMonitor() {
   ];
 
   return (
-    <div>
-      <PageHeader title="Jobs Monitor" description="Follow, inspect and cancel extraction jobs." />
-
-      {error && <Alert tone="error" className="mb-4">Could not refresh jobs, showing the last known list: {error}</Alert>}
+    <PageLayout title="Jobs Monitor" description="Follow, inspect and cancel extraction jobs.">
+      {error && <Alert tone="error">Could not refresh jobs, showing the last known list: {error}</Alert>}
 
       <Card
         title="Extraction jobs"
         subtitle={`${jobs.length} job${jobs.length === 1 ? "" : "s"} · ${activeCount} active · updates every ${POLL_MS / 1000}s`}
-        className="mb-4"
+        fill
         actions={
           <Button variant="secondary" size="sm" onClick={handleRefresh} disabled={refreshing}>
             <span className={refreshing ? "inline-block animate-spin" : "inline-block"} aria-hidden="true">↻</span>
@@ -204,7 +203,7 @@ export default function JobsMonitor() {
             value={query}
             onChange={setQuery}
             label="Search jobs"
-            placeholder="Search by job name or platform name, e.g. smart phones or Instagram"
+            placeholder="Search by job name or platform name"
             shortcut="/"
             className="flex-1 min-w-[240px]"
           />
@@ -252,7 +251,7 @@ export default function JobsMonitor() {
           </div>
         ) : (
           <>
-            <DataTable keyField="job_id" columns={columns} rows={pageRows} />
+            <DataTable key={page} keyField="job_id" columns={columns} rows={pageRows} />
             <Pagination
               page={page}
               pageSize={pageSize}
@@ -270,6 +269,6 @@ export default function JobsMonitor() {
         onCancel={handleCancel}
         cancelling={selectedJob ? cancelling === selectedJob.job_id : false}
       />
-    </div>
+    </PageLayout>
   );
 }

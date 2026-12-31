@@ -11,6 +11,7 @@ const SKELETON_ROWS = 5;
  * longer than its cell is cut off; hovering it shows the full text.
  * `loading`: placeholder rows before the first data arrives.
  * `stale`: the rows are being replaced; they stay visible, dimmed.
+ * In a `<Card fill>` only the rows scroll; the column names stay on top.
  * `paginate`: rows per page, for a list that is already fully loaded. */
 export default function DataTable({
   columns, rows, keyField = "id", emptyMessage = "No data yet.", loading = false, stale = false, paginate,
@@ -29,10 +30,10 @@ export default function DataTable({
 
   return (
     <>
-      <div className={`overflow-x-auto -mx-5 transition-opacity ${stale ? "opacity-50" : ""}`} aria-busy={loading || stale}>
+      <div key={page} className={`relative flex-1 min-h-0 overflow-auto -mx-5 transition-opacity ${stale ? "opacity-50" : ""}`} aria-busy={loading || stale}>
         <table className="w-full text-sm text-plum">
-          <thead>
-            <tr className="text-muted text-xs bg-lilac/70 border-y border-violet/15">
+          <thead className="sticky top-0 z-10">
+            <tr className="text-muted text-xs bg-lilac shadow-[inset_0_1px_0_#EEE6F3,inset_0_-1px_0_#EEE6F3]">
               {columns.map((col) => (
                 <th key={col.key} className={`px-3 first:pl-5 last:pr-5 py-2.5 font-semibold whitespace-nowrap ${alignOf(col)}`}>
                   {col.label}

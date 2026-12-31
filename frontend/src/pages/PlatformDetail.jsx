@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
-import PageHeader from "../components/PageHeader.jsx";
+import PageLayout from "../components/PageLayout.jsx";
 import Alert from "../components/Alert.jsx";
 import Badge from "../components/Badge.jsx";
 import Card from "../components/Card.jsx";
@@ -68,17 +68,16 @@ export default function PlatformDetail() {
   }, [platform]);
 
   return (
-    <div>
-      <PageHeader
-        title={platformLabel(platform)}
-        back={
-          <Link to="/platforms" className="inline-block mb-1 text-sm text-violet-600 font-medium hover:underline underline-offset-2">
-            ← All platforms
-          </Link>
-        }
-      />
-
+    <PageLayout
+      title={platformLabel(platform)}
+      back={
+        <Link to="/platforms" className="block w-fit text-xs text-violet-600 font-medium hover:underline underline-offset-2">
+          ← All platforms
+        </Link>
+      }
+    >
       <Card
+        fill
         title="Configurable options"
         subtitle="These are the per-platform settings available when you start a New Extraction for this platform."
       >
@@ -86,11 +85,11 @@ export default function PlatformDetail() {
         {!schema && !error && <LoadingSpinner label="Loading configuration…" />}
         {schema?.fields.length === 0 && <EmptyState message="This platform has no extra configurable options." />}
         {schema?.fields.length > 0 && (
-          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+          <div className="flex-1 min-h-0 overflow-y-auto grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3 content-start">
             {schema.fields.map((field) => <OptionCard key={field.name} field={field} />)}
           </div>
         )}
       </Card>
-    </div>
+    </PageLayout>
   );
 }

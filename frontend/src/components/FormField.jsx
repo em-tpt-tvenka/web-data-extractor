@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { Field, Select, TextInput } from "./inputs.jsx";
+import { Field, TextInput } from "./inputs.jsx";
+import Select from "./Select.jsx";
 
 const toList = (text) => text.split(",").map((s) => s.trim()).filter(Boolean);
 const toText = (value) => (Array.isArray(value) ? value.join(", ") : value ?? "");

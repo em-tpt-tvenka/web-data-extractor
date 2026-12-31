@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
-import PageHeader from "../components/PageHeader.jsx";
+import PageLayout from "../components/PageLayout.jsx";
 import Alert from "../components/Alert.jsx";
 import Button from "../components/Button.jsx";
 import Card from "../components/Card.jsx";
@@ -69,8 +69,7 @@ export default function Platforms() {
   useEffect(() => { load(); }, [load]);
 
   return (
-    <div>
-      <PageHeader title="Platforms" description="Where data can be collected from. Open one to see its options." />
+    <PageLayout title="Platforms" description="Where data can be collected from. Open one to see its options.">
       {error && (
         <Alert tone="error" action={<Button size="sm" variant="secondary" onClick={load}>Try again</Button>}>
           Could not load platforms: {error}
@@ -78,7 +77,7 @@ export default function Platforms() {
       )}
       {!platforms && !error && <LoadingSpinner label="Loading platforms…" />}
       {platforms && GROUPS.map((group) => (
-        <Card key={group} title={group} className="mb-4">
+        <Card key={group} title={group}>
           <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3">
             {platforms.filter((p) => categoryOf(p) === group).map((name) => (
               <PlatformCard key={name} name={name} status={statuses[name]} />
@@ -86,6 +85,6 @@ export default function Platforms() {
           </div>
         </Card>
       ))}
-    </div>
+    </PageLayout>
   );
 }

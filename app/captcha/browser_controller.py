@@ -106,9 +106,8 @@ class LocalDesktopBrowserAccess(BrowserAccessProvider):
                 f"The {challenge.platform} browser window is already open on this machine "
                 "(headed mode). Switch to it and complete the request there -- type any "
                 "username/password/OTP directly into that window, never here. This app "
-                "never sees, stores, or logs what you type. Once it's done, come back and "
-                "click \"Mark resolved\" (CAPTCHA & Access, or `python -m "
-                "app.tools.captcha_review` from the CLI)."
+                "never sees, stores, or logs what you type. Once it's done, the job "
+                "notices and continues on its own."
             ),
         }
 
