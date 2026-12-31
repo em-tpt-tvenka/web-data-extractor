@@ -297,6 +297,43 @@ async def _manual_auth_via_captcha_manager(
     return True
 
 
+async def _click_step_submit(page: Page, *, timeout_ms: int = 15_000) -> bool:
+    """Submits the current step of X's onboarding/login flow (the "jf-"
+    prefixed React app behind /i/flow/login as of late 2026) by clicking its
+    native ``<button type="submit">``, instead of pressing Enter in the
+    focused field. Pressing Enter -- what every step here used to do --
+    silently does nothing on this flow: the field stays focused, filled, and
+    the page never advances, which looked exactly like "the login flow
+    doesn't progress" (an indistinguishable symptom from a genuine rejected
+    login). X also renders TWO copies of each step's submit button (and of
+    "Use password"-style links) at once, one hidden (``display:none``, an
+    off-viewport zero-size ancestor -- a leftover from its step/variant
+    switcher, not this step's actual control) and one visible -- clicking
+    ``.first`` in document order can land on the hidden one and silently
+    no-op. Polls briefly since the duplicate can still be mid-render for the
+    first second or so after a fill(). Returns False (never raises) if no
+    visible, enabled submit button is found within ``timeout_ms`` -- the
+    caller falls back to the old Enter-based submit for any older/different
+    flow variant that might still rely on it."""
+    deadline = asyncio.get_event_loop().time() + (timeout_ms / 1000)
+    buttons = page.locator('button[type="submit"]')
+    while asyncio.get_event_loop().time() < deadline:
+        try:
+            count = await buttons.count()
+        except Exception:
+            count = 0
+        for i in range(count):
+            candidate = buttons.nth(i)
+            try:
+                if await candidate.is_visible() and await candidate.is_enabled():
+                    await candidate.click(timeout=2000)
+                    return True
+            except Exception:
+                continue
+        await asyncio.sleep(0.3)
+    return False
+
+
 async def _confirmation_value(page: Page, *, username: str, email: str | None) -> str:
     """X's account-confirmation interstitial states on-screen which identifier
     it wants (e.g. "Username" vs "Phone or email") -- read that text and
@@ -344,7 +381,8 @@ async def login_with_credentials(
     ).first
     await user_input.wait_for(state="visible", timeout=20_000)
     await user_input.fill(username)
-    await user_input.press("Enter")
+    if not await _click_step_submit(page):
+        await user_input.press("Enter")  # older/different flow variant
     await page.wait_for_timeout(2000)
 
     # X sometimes prompts for identity confirmation before password -- and
@@ -355,7 +393,13 @@ async def login_with_credentials(
     # of the password step, which looks like the login flow silently never
     # progressing. Loop a few times since X can chain more than one such
     # screen (e.g. username confirmation, then a separate phone/email one).
-    challenge_selector = 'input[data-testid="ocfEnterTextTextInput"]:not([inert])'
+    # ``challenge_response`` is the current flow's field name; the old
+    # ``ocfEnterTextTextInput`` testid is kept as a fallback in case an
+    # older/different flow variant is served instead.
+    challenge_selector = (
+        'input[name="challenge_response"]:not([inert]), '
+        'input[data-testid="ocfEnterTextTextInput"]:not([inert])'
+    )
     for _ in range(3):
         challenge_input = page.locator(challenge_selector).first
         try:
@@ -365,8 +409,24 @@ async def login_with_credentials(
             break
         confirm_value = await _confirmation_value(page, username=username, email=email)
         await challenge_input.fill(confirm_value)
-        await challenge_input.press("Enter")
+        if not await _click_step_submit(page):
+            await challenge_input.press("Enter")
         await page.wait_for_timeout(2000)
+        try:
+            body_now = await page.inner_text("body")
+        except Exception:
+            body_now = ""
+        if "incorrect answer" in body_now.lower():
+            # Confirmed wrong (not just "not yet progressed") -- the
+            # configured identifier doesn't satisfy this specific challenge
+            # (e.g. X wants the real @handle but only a login e-mail is
+            # configured). Retrying the same value twice more wastes time
+            # for a guaranteed-identical rejection; stop here and let the
+            # password-field wait below time out into the existing
+            # unresolved-login handoff instead.
+            _log.warning("event=twitter_confirmation_challenge_rejected value_source=%r",
+                         "username" if confirm_value == username else "email")
+            break
 
     # `:not([inert])` matters here -- X's SPA router leaves a stale copy of
     # the previous step's DOM around (marked `inert`, non-interactive) during
@@ -382,7 +442,8 @@ async def login_with_credentials(
     try:
         await pass_input.wait_for(state="visible", timeout=15_000)
         await pass_input.fill(password, timeout=15_000)
-        await pass_input.press("Enter")
+        if not await _click_step_submit(page):
+            await pass_input.press("Enter")
     except Exception:
         # Either the password field never showed up (X rejected/interrupted
         # the flow at the identifier step) or it showed up but genuinely
