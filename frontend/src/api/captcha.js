@@ -5,7 +5,6 @@ export const listPendingChallenges = (jobId) =>
 export const listChallengeHistory = (limit) =>
   get(`/captcha/history${limit ? `?limit=${limit}` : ""}`);
 export const getChallenge = (id) => get(`/captcha/${id}`);
-export const resolveChallenge = (id, note) => post(`/captcha/${id}/resolve`, note ? { note } : {});
 export const failChallenge = (id, note) => post(`/captcha/${id}/fail`, note ? { note } : {});
 
 export const getInstagramLoginStatus = () => get(`/captcha/instagram/login/status`);

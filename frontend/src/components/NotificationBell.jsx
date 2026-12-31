@@ -1,20 +1,23 @@
 import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import Button from "./Button.jsx";
-import LiveText from "./LiveText.jsx";
+import NotificationItem from "./NotificationItem.jsx";
 import { BellIcon } from "./icons.jsx";
-import { formatDuration } from "../lib/formatTime.js";
-import { interventionTypeLabel } from "../lib/interventionLabels.js";
-import { platformLabel } from "../lib/labels.js";
 
-/** Header bell: opens a list of the jobs waiting for a person. Choosing one
- * goes to CAPTCHA & Access, where it can be resolved. */
-export default function NotificationBell({ interventions }) {
+// The list shows this many unread notifications; the Notifications page has
+// all of them, read ones included.
+const LIMIT = 10;
+
+/** Header bell: opens a list of the unread notifications. Choosing one marks
+ * it read, which removes it from this list, and goes to the page it is about.
+ * `feed`: what App.jsx's useNotifications returns. */
+export default function NotificationBell({ feed }) {
   const [open, setOpen] = useState(false);
   const rootRef = useRef(null);
   const buttonRef = useRef(null);
   const navigate = useNavigate();
-  const count = interventions.length;
+  const { notifications, unreadCount: count, loading, failedSources, markRead } = feed;
+  const unread = notifications.filter((n) => !n.read);
 
   // Click outside or Esc closes the list.
   useEffect(() => {
@@ -33,9 +36,14 @@ export default function NotificationBell({ interventions }) {
     };
   }, [open]);
 
-  function openCaptchaPage() {
+  function goTo(path) {
     setOpen(false);
-    navigate("/captcha");
+    navigate(path);
+  }
+
+  function openNotification(notification) {
+    markRead(notification.id);
+    goTo(notification.to);
   }
 
   return (
@@ -44,7 +52,7 @@ export default function NotificationBell({ interventions }) {
         ref={buttonRef}
         type="button"
         aria-expanded={open}
-        aria-label={count ? `Notifications, ${count} waiting` : "Notifications"}
+        aria-label={count ? `Notifications, ${count} unread` : "Notifications"}
         onClick={() => setOpen((v) => !v)}
         className={`relative w-9 h-9 rounded-lg flex items-center justify-center hover:bg-lilac hover:text-plum focus:outline-none focus-visible:ring-2 focus-visible:ring-violet-500 ${
           open ? "bg-lilac text-plum" : "text-muted"
@@ -62,35 +70,30 @@ export default function NotificationBell({ interventions }) {
         <div
           role="region"
           aria-label="Notifications"
-          className="absolute right-0 top-11 z-[910] w-80 max-w-[calc(100vw-2rem)] rounded-xl bg-white border border-violet/30 shadow-xl shadow-plum/20"
+          className="absolute right-0 top-11 z-[910] w-96 max-w-[calc(100vw-2rem)] rounded-xl bg-white border border-violet/30 shadow-xl shadow-plum/20"
         >
           <p className="px-4 py-3 text-sm font-semibold text-plum border-b border-violet/15">Notifications</p>
           {count === 0 ? (
-            <p className="px-4 py-8 text-sm text-muted text-center">No new notifications.</p>
+            <p className="px-4 py-8 text-sm text-muted text-center">
+              {loading ? "Loading…" : failedSources.length ? "Could not load notifications." : "No unread notifications."}
+            </p>
           ) : (
-            <>
-              <ul className="max-h-80 overflow-y-auto divide-y divide-violet/10">
-                {interventions.map((c) => (
-                  <li key={c.challenge_id}>
-                    <button
-                      type="button"
-                      onClick={openCaptchaPage}
-                      className="w-full text-left px-4 py-3 hover:bg-violet-50 focus:outline-none focus-visible:bg-violet-50"
-                    >
-                      <span className="block text-sm font-medium text-plum">
-                        {platformLabel(c.platform)}: {interventionTypeLabel(c.challenge_type)}
-                      </span>
-                      <span className="block text-xs text-muted mt-0.5 tabular-nums">
-                        Job paused, waiting for you for <LiveText render={() => formatDuration(c.detected_at)} />
-                      </span>
-                    </button>
-                  </li>
-                ))}
-              </ul>
-              <div className="px-4 py-3 border-t border-violet/15">
-                <Button size="sm" className="w-full" onClick={openCaptchaPage}>Open CAPTCHA & Access</Button>
-              </div>
-            </>
+            <ul className="max-h-[min(28rem,60vh)] overflow-y-auto divide-y divide-violet/10">
+              {unread.slice(0, LIMIT).map((n) => (
+                <li key={n.id}><NotificationItem notification={n} onOpen={openNotification} /></li>
+              ))}
+            </ul>
+          )}
+          {notifications.length > 0 && (
+            <div className="px-4 py-3 border-t border-violet/15">
+              {/* Below the limit this is the way to the read ones. */}
+              <Button
+                size="sm" className="w-full" variant={count >= LIMIT ? "primary" : "ghost"}
+                onClick={() => goTo("/notifications")}
+              >
+                {count >= LIMIT ? "Read more" : "View all notifications"}
+              </Button>
+            </div>
           )}
         </div>
       )}

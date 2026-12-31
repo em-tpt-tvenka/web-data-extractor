@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import PageHeader from "../components/PageHeader.jsx";
+import PageLayout from "../components/PageLayout.jsx";
 import Alert from "../components/Alert.jsx";
 import BarChart from "../components/BarChart.jsx";
 import Card from "../components/Card.jsx";
@@ -62,20 +62,18 @@ export default function Overview() {
   const shown = (v) => (loading ? "—" : v);
 
   return (
-    <div>
-      <PageHeader
-        title="Overview"
-        description="Collect, explore and understand data from multiple platforms."
-        actions={
-          <Button onClick={() => navigate("/new-extraction")}>
-            <PlusCircleIcon aria-hidden="true" /> New extraction
-          </Button>
-        }
-      />
+    <PageLayout
+      title="Overview"
+      description="Collect, explore and understand data from multiple platforms."
+      actions={
+        <Button onClick={() => navigate("/new-extraction")}>
+          <PlusCircleIcon aria-hidden="true" /> New extraction
+        </Button>
+      }
+    >
+      {error && <Alert tone="error">Could not load jobs: {error}</Alert>}
 
-      {error && <Alert tone="error" className="mb-4">Could not load jobs: {error}</Alert>}
-
-      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4 mb-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
         <StatCard icon={ActivityIcon} tone="sky" value={shown(active)} label="Active jobs" hint={scope} />
         <StatCard icon={ListCheckIcon} tone="emerald" value={shown(completed)} label="Completed jobs" hint={scope} />
         <StatCard
@@ -115,6 +113,6 @@ export default function Overview() {
           />
         </Card>
       </div>
-    </div>
+    </PageLayout>
   );
 }

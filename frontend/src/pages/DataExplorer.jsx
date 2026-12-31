@@ -1,12 +1,13 @@
 import { useEffect, useState } from "react";
-import PageHeader from "../components/PageHeader.jsx";
+import PageLayout from "../components/PageLayout.jsx";
 import Alert from "../components/Alert.jsx";
 import Card from "../components/Card.jsx";
 import DataTable from "../components/DataTable.jsx";
 import DateTime from "../components/DateTime.jsx";
 import Pagination from "../components/Pagination.jsx";
 import PlatformTag from "../components/PlatformTag.jsx";
-import { SearchInput, Select } from "../components/inputs.jsx";
+import { SearchInput } from "../components/inputs.jsx";
+import Select from "../components/Select.jsx";
 import { listRecords } from "../api/records.js";
 import { ECOMMERCE_PLATFORMS, NEWS_PLATFORMS, SOCIAL_PLATFORMS } from "../api/platforms.js";
 import { platformLabel } from "../lib/labels.js";
@@ -64,16 +65,14 @@ export default function DataExplorer() {
   const filtered = q !== "" || platform !== "all";
 
   return (
-    <div>
-      <PageHeader title="Data Explorer" description="Browse, search and filter the records you have collected." />
-
-      <Card>
+    <PageLayout title="Data Explorer" description="Browse, search and filter the records you have collected.">
+      <Card fill>
         <div className="flex flex-wrap gap-2 mb-4">
           <SearchInput
             value={query}
             onChange={setQuery}
             label="Search records"
-            placeholder="Search by product name or post title, e.g. LG air conditioner"
+            placeholder="Search by product name or post title"
             className="flex-1 min-w-[220px]"
           />
           <Select
@@ -93,6 +92,7 @@ export default function DataExplorer() {
         {error && <Alert tone="error" className="mb-4">Could not load records: {error}</Alert>}
         {(data || !error) && (
           <DataTable
+            key={page}
             loading={!data}
             stale={loading && Boolean(data)}
             emptyMessage={
@@ -117,6 +117,6 @@ export default function DataExplorer() {
           />
         )}
       </Card>
-    </div>
+    </PageLayout>
   );
 }

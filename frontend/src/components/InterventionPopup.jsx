@@ -17,8 +17,8 @@ function timeLeft(deadlineAt) {
  * OTP prompt, CAPTCHA, ...). Shown once per challenge_id -- dismissing it
  * only hides the toast locally; the request stays fully live and actionable
  * from the CAPTCHA & Access page, which has the instructions and the action
- * buttons -- this toast is just a heads-up, so it stays small enough not to
- * cover the page. */
+ * buttons -- this toast is just a heads-up. On large screens it sits at the
+ * end of the sidebar, where it covers none of the page. */
 export default function InterventionPopup({ interventions }) {
   const navigate = useNavigate();
   const [, rerender] = useState(0);
@@ -36,7 +36,7 @@ export default function InterventionPopup({ interventions }) {
   return (
     <div
       role="status"
-      className="fixed bottom-4 right-4 z-[900] w-[320px] max-w-[calc(100vw-2rem)] rounded-xl bg-white border border-violet/30 border-l-4 border-l-coral shadow-xl shadow-plum/20 pl-4 pr-3 py-3"
+      className="fixed bottom-4 right-4 lg:right-auto lg:left-2 z-[900] w-[320px] lg:w-56 max-w-[calc(100vw-2rem)] rounded-xl bg-white border border-violet/30 border-l-4 border-l-coral shadow-xl shadow-plum/20 pl-4 pr-3 py-3"
     >
       <div className="flex items-start justify-between gap-2">
         <div>

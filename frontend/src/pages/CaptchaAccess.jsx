@@ -1,5 +1,5 @@
 import { useCallback, useState } from "react";
-import PageHeader from "../components/PageHeader.jsx";
+import PageLayout from "../components/PageLayout.jsx";
 import Alert from "../components/Alert.jsx";
 import Badge from "../components/Badge.jsx";
 import Button from "../components/Button.jsx";
@@ -15,7 +15,6 @@ import { humanize } from "../lib/labels.js";
 import { usePolledState, usePolling } from "../lib/usePolling.js";
 import {
   listChallengeHistory,
-  resolveChallenge,
   failChallenge,
   listAnomalies,
   acknowledgeAnomaly,
@@ -179,12 +178,6 @@ export default function CaptchaAccess({ challenges, onRefresh }) {
               </Button>
             )}
             <Button
-              size="sm" variant="secondary" disabled={busy === r._id}
-              onClick={() => run(r._id, () => resolveChallenge(r._id, "Resolved from CAPTCHA & Access screen"), onRefresh)}
-            >
-              Resolved
-            </Button>
-            <Button
               size="sm" variant="danger" disabled={busy === r._id}
               onClick={() => run(r._id, () => failChallenge(r._id, "Marked failed from CAPTCHA & Access screen"), onRefresh)}
             >
@@ -241,12 +234,10 @@ export default function CaptchaAccess({ challenges, onRefresh }) {
   ];
 
   return (
-    <div>
-      <PageHeader title="CAPTCHA & Access" description="Jobs that need you to log in or pass a check, and blocking patterns." />
-
-      {error && <Alert tone="error" className="mb-3">{error}</Alert>}
+    <PageLayout title="CAPTCHA & Access" description="Jobs that need you to log in or pass a check, and blocking patterns.">
+      {error && <Alert tone="error">{error}</Alert>}
       {Object.entries(statuses).map(([platform, status]) => status?.message && (
-        <Alert key={platform} className="mb-3">
+        <Alert key={platform}>
           <span className="font-semibold">
             {BROWSER_FLOWS[platform].title}{status.marketplace ? ` (${status.marketplace})` : ""}:
           </span>{" "}
@@ -257,7 +248,7 @@ export default function CaptchaAccess({ challenges, onRefresh }) {
       <Card
         title="Verification requests"
         subtitle="Jobs paused until a person logs in or passes a check"
-        className="mb-4"
+        className="flex flex-col shrink-0 min-h-[14rem]"
         actions={
           <SegmentedControl
             label="Requests to show"
@@ -291,6 +282,7 @@ export default function CaptchaAccess({ challenges, onRefresh }) {
         )}
       </Card>
 
+      {/* Not `fill`: it shows every row of its page, and the page scrolls. */}
       <Card title="Access anomalies" subtitle="Unusual block or rate-limit patterns by platform">
         <DataTable
           keyField="_id"
@@ -301,6 +293,6 @@ export default function CaptchaAccess({ challenges, onRefresh }) {
           rows={anomalies}
         />
       </Card>
-    </div>
+    </PageLayout>
   );
 }

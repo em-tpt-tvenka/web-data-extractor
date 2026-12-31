@@ -1,13 +1,14 @@
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import PageHeader from "../components/PageHeader.jsx";
+import PageLayout from "../components/PageLayout.jsx";
 import Alert from "../components/Alert.jsx";
 import Button from "../components/Button.jsx";
 import Card from "../components/Card.jsx";
 import FormField from "../components/FormField.jsx";
 import LoadingSpinner from "../components/LoadingSpinner.jsx";
 import SegmentedControl from "../components/SegmentedControl.jsx";
-import { CheckboxChips, Field, Select, TextInput } from "../components/inputs.jsx";
+import { CheckboxChips, Field, TextInput } from "../components/inputs.jsx";
+import Select from "../components/Select.jsx";
 import {
   listPlatforms,
   getConfigSchema,
@@ -44,7 +45,7 @@ function todayISO() {
 /** What will be run, next to the form, with the submit button. */
 function Summary({ rows, children }) {
   return (
-    <Card title="Summary" className="xl:sticky xl:top-0">
+    <Card title="Summary" className="xl:sticky xl:top-5">
       <dl className="text-sm divide-y divide-violet/15 mb-4">
         {rows.map(([label, value]) => (
           <div key={label} className="flex justify-between gap-4 py-2 first:pt-0">
@@ -199,23 +200,21 @@ export default function NewExtraction() {
   ];
 
   return (
-    <div>
-      <PageHeader title="New Extraction" description="Choose a platform, describe what to look for, and start collecting." />
-
+    <PageLayout title="New Extraction" description="Choose a platform, describe what to look for, and start collecting.">
       <form onSubmit={handleSubmit} className="grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_320px] gap-4 items-start">
         <div className="min-w-0 space-y-4">
           <Card title="Platform" subtitle="Choose where to collect data from">
             <SegmentedControl label="Category" options={CATEGORIES} value={category} onChange={setCategory} className="mb-4" />
             {platformsError && <Alert tone="error">Could not load platforms: {platformsError}</Alert>}
             {!allPlatforms && !platformsError && <LoadingSpinner label="Loading platforms…" />}
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+            <div className="flex flex-wrap gap-2">
               {platformsInCategory.map((p) => (
                 <button
                   type="button"
                   key={p}
                   aria-pressed={platform === p}
                   onClick={() => setPlatform(p)}
-                  className={`h-11 px-3.5 rounded-xl text-sm font-medium text-left border transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-violet-500 ${
+                  className={`h-8 px-3 rounded-lg text-xs font-medium border transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-violet-500 ${
                     platform === p
                       ? "border-violet-600 bg-violet-50 text-violet-700 ring-1 ring-violet-600"
                       : "border-violet/30 text-plum hover:border-violet-500"
@@ -390,6 +389,6 @@ export default function NewExtraction() {
           {missing && <p className="text-xs text-muted text-center mt-2">{missing}</p>}
         </Summary>
       </form>
-    </div>
+    </PageLayout>
   );
 }

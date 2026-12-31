@@ -178,12 +178,17 @@ class JobManager:
         is flagged for the orchestrator to observe cooperatively; its status
         only becomes `cancelled` once it actually stops at a safe boundary,
         so `get_job` may still briefly report `running` right after this
-        call returns."""
+        call returns.
+
+        Whatever the job's status, its open verification requests are closed:
+        a headless worker's job finishes right after raising one, so the
+        request outlives the job and nothing else would ever close it."""
         doc = await self.jobs.get(job_id)
         if doc is None:
             raise JobNotFoundError(f"job '{job_id}' not found")
         status = JobStatus(doc["status"])
         if status in TERMINAL_JOB_STATUSES:
+            await self._cancel_open_challenges(job_id)
             return await self.get_job(job_id)
         if status in (JobStatus.pending, JobStatus.queued):
             await self.jobs.mark_status(
@@ -204,7 +209,21 @@ class JobManager:
         else:
             await request_cancel(job_id)
             _log.info("event=job_cancel_requested job_id=%s", job_id)
+        await self._cancel_open_challenges(job_id)
         return await self.get_job(job_id)
+
+    @staticmethod
+    async def _cancel_open_challenges(job_id: str) -> None:
+        from app.captcha.models import ChallengeState, utcnow  # noqa: PLC0415  (avoids import cycle)
+        from app.captcha.state_repository import state_repository  # noqa: PLC0415
+
+        for challenge in await state_repository.pending(job_id=job_id):
+            await state_repository.set_state(
+                challenge.challenge_id, ChallengeState.CANCELLED.value,
+                resolved_at=utcnow(), notes="job cancelled",
+            )
+            _log.info("event=captcha_cancelled_with_job job_id=%s challenge_id=%s",
+                      job_id, challenge.challenge_id)
 
     @staticmethod
     def _is_orphaned(doc: dict) -> bool:

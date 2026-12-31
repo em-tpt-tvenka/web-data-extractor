@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import PageHeader from "../components/PageHeader.jsx";
+import PageLayout from "../components/PageLayout.jsx";
 import Alert from "../components/Alert.jsx";
 import Badge from "../components/Badge.jsx";
 import Button from "../components/Button.jsx";
@@ -9,7 +9,8 @@ import DateTime from "../components/DateTime.jsx";
 import EmptyState from "../components/EmptyState.jsx";
 import LoadingSpinner from "../components/LoadingSpinner.jsx";
 import { ChevronDownIcon } from "../components/icons.jsx";
-import { Field, Select, TextInput } from "../components/inputs.jsx";
+import { Field, TextInput } from "../components/inputs.jsx";
+import Select from "../components/Select.jsx";
 import { getReportConfigSchema } from "../api/reports.js";
 import {
   uploadGuidanceDocument,
@@ -173,15 +174,12 @@ export default function ReportGuidance() {
   const loadFailed = error && documents === null;
 
   return (
-    <div>
-      <PageHeader title="Report Guidance" description="Teach reports your preferred structure from a past report or template." />
-
-      {error && <Alert tone="error" className="mb-4">{error}</Alert>}
+    <PageLayout title="Report Guidance" description="Teach reports your preferred structure from a past report or template.">
+      {error && <Alert tone="error">{error}</Alert>}
 
       <Card
         title="Upload a reference report"
         subtitle="Its structure (sections, KPI definitions, methodology) is drafted into a spec you review and approve below. Numbers are never taken from it; those always come from scraped data."
-        className="mb-4"
       >
         <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-x-4">
           <Field label="Report type" htmlFor="guidance-type" required>
@@ -226,7 +224,6 @@ export default function ReportGuidance() {
             </Button>
           </div>
         }
-        className="mb-4"
       >
         {notice && <Alert className="mb-3">{notice}</Alert>}
         {!loadFailed && (
@@ -265,6 +262,6 @@ export default function ReportGuidance() {
           </div>
         ))}
       </Card>
-    </div>
+    </PageLayout>
   );
 }
